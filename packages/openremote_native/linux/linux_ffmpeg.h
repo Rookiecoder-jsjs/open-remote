@@ -16,6 +16,14 @@
 
 namespace openremote_linux {
 
+// Small adjustments need more hysteresis than a steep bandwidth drop.
+constexpr int VaapiRateDelayMs(int current, int target) {
+  if (int64_t(target) * 4 <= int64_t(current) * 3) return 300;
+  if (int64_t(target) * 100 >= int64_t(current) * 85 &&
+      int64_t(target) * 100 <= int64_t(current) * 115) return 1500;
+  return 750;
+}
+
 struct EncoderProbeResult {
   bool ffmpeg_loaded = false;
   std::string ffmpeg_dir;
@@ -50,12 +58,17 @@ class LinuxFfmpegEncoder {
   int height() const;
 
   bool EncodeBGRA(const uint8_t* bgra, int stride, int64_t pts, bool force_idr, const Output& output);
+  // VAAPI changes are staged until the next EncodeBGRA returns a decodable IDR.
+  // Check bitrate() after encoding before acknowledging a staged target.
   bool SetBitrate(int bitrate);
+  int bitrate() const;
+  bool uses_vaapi() const;
 
  private:
   struct Impl;
   explicit LinuxFfmpegEncoder(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
+  std::unique_ptr<Impl> pending_;
 };
 
 // Exposed for unit tests.

@@ -6,6 +6,7 @@
 // Unit tests for Linux native worker pure logic (JSON, Base64, input mapping,
 // cursor PNG encoding, display ID sanitization, FFmpeg aspect/NAL helpers).
 #include "linux_ffmpeg.h"
+#include "linux_nv12.h"
 #include "linux_json.h"
 #include "linux_x11_capture.h"
 #include "linux_x11_cursor.h"
@@ -13,6 +14,7 @@
 
 #include <X11/keysym.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -158,6 +160,82 @@ void TestDesktopSelection() {
   CHECK(!IsWaylandSession());
 }
 
+void TestBorrowedNV12() {
+  constexpr int width = 32, height = 8, pitch = width * 4 + 13, out_pitch = width + 7;
+  std::vector<uint8_t> pixels(height * pitch);
+  for (size_t i = 0; i < pixels.size(); ++i) pixels[i] = (i * 31 + (i >> 4)) & 255;
+  std::vector<uint8_t> y(out_pitch * height, 0xff), uv(out_pitch * height / 2, 0xff);
+  CapturedFrame frame;
+  for (bool flip : {false, true}) {
+    frame.Borrow(pixels.data(), width, height, pitch, flip);
+    CHECK(frame.bgra.empty());
+    CHECK(frame.stride == (flip ? -pitch : pitch));
+    CHECK(frame.pixels() == pixels.data() + (flip ? (height - 1) * pitch : 0));
+    auto convert = [&](int w, int h, int stride) {
+      return nv12::Convert(frame.pixels(), stride, w, h, y.data(), out_pitch, uv.data(), out_pitch);
+    };
+    CHECK(!convert(width - 2, height, frame.stride));
+    CHECK(!convert(width, height - 1, frame.stride));
+    CHECK(!convert(width, height, 4 * width - 1));
+    CHECK(convert(width, height, frame.stride) == nv12::Available());
+    if (!nv12::Available()) continue;
+    for (int row = 0; row < height; row += 2) {
+      for (int col = 0; col < width; col += 2) {
+        double cb = 128, cr = 128;
+        for (int j = 0; j < 2; ++j) {
+          for (int i = 0; i < 2; ++i) {
+            const auto* p = frame.pixels() + (row + j) * frame.stride + (col + i) * 4;
+            const double luma = .2126 * p[2] + .7152 * p[1] + .0722 * p[0];
+            const auto sample = y[(row + j) * out_pitch + col + i];
+            CHECK(std::abs(sample - (16 + 219 * luma / 255)) < .52);
+            cb += 224 * (p[0] - luma) / (8 * (1 - .0722) * 255);
+            cr += 224 * (p[2] - luma) / (8 * (1 - .2126) * 255);
+          }
+        }
+        const auto offset = row / 2 * out_pitch + col;
+        CHECK(std::abs(uv[offset] - cb) < .52);
+        CHECK(std::abs(uv[offset + 1] - cr) < .52);
+      }
+      for (int i = width; i < out_pitch; ++i) {
+        CHECK(y[row * out_pitch + i] == 0xff && y[(row + 1) * out_pitch + i] == 0xff);
+        CHECK(uv[row / 2 * out_pitch + i] == 0xff);
+      }
+    }
+  }
+}
+
+void TestVaapiRateChange() {
+  CHECK(VaapiRateDelayMs(10000000, 2000000) < VaapiRateDelayMs(10000000, 50000000));
+  CHECK(VaapiRateDelayMs(10000000, 10200000) > VaapiRateDelayMs(10000000, 50000000));
+  // Hardware integration is opt-in so ordinary builds need no render device.
+  if (!std::getenv("OPENREMOTE_TEST_VAAPI")) return;
+  constexpr int width = 256, height = 256;
+  const std::vector<uint8_t> pixels(width * height * 4, 128);
+  for (const bool hevc : {false, true}) {
+    auto enc = LinuxFfmpegEncoder::Open(width, height, width, height, 60, 1000000, hevc);
+    CHECK(enc && enc->uses_vaapi());
+    int frames = 0;
+    auto check_key = [&](const uint8_t* data, size_t size, bool key) {
+      CHECK(key && StartsWithParameterSets(data, size, hevc));
+      ++frames;
+    };
+    CHECK(enc->EncodeBGRA(pixels.data(), width * 4, 0, true, check_key));
+    CHECK(!enc->SetBitrate(1));
+    CHECK(enc->SetBitrate(3000000));
+    CHECK(enc->bitrate() == 1000000);
+    // A failed trial must not publish data or invalidate the old encoder.
+    CHECK(!enc->EncodeBGRA(pixels.data(), 1, 1500, false, check_key));
+    CHECK(enc->bitrate() == 1000000 && frames == 1);
+    CHECK(enc->EncodeBGRA(pixels.data(), width * 4, 3000, true, check_key));
+    CHECK(enc->SetBitrate(4000000));
+    CHECK(enc->EncodeBGRA(pixels.data(), width * 4, 4500, false, check_key));
+    CHECK(enc->bitrate() == 4000000 && frames == 3);
+    CHECK(enc->SetBitrate(800000));
+    CHECK(enc->EncodeBGRA(pixels.data(), width * 4, 6000, false, check_key));
+    CHECK(enc->bitrate() == 800000 && frames == 4);
+  }
+}
+
 void TestDisplaySanitize() {
   CHECK(SanitizeDisplayId("Virtual-1", 0) == "Virtual-1");
   CHECK(SanitizeDisplayId("HDMI:0/1", 0) == "HDMI_0_1");
@@ -172,6 +250,8 @@ int main() {
   TestInputMapping();
   TestCursorPng();
   TestFfmpegHelpers();
+  TestBorrowedNV12();
+  TestVaapiRateChange();
   TestDisplaySanitize();
   TestDesktopSelection();
   std::printf("linux_worker_test: all assertions passed\n");

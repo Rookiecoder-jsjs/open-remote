@@ -30,7 +30,8 @@ class X11Capture final : public DesktopCapture {
 
   // Waits up to timeout_ms for XDamage/RandR events on the X11 socket.
   // Returns true if damage or layout change arrived (or DAMAGE is unavailable).
-  bool WaitForDamage(int timeout_ms, bool* layout_changed = nullptr) override;
+  bool WaitForDamage(int timeout_ms, bool* layout_changed = nullptr,
+                     bool draw_cursor = false, bool force = false) override;
 
   // Grabs the active monitor into out_frame (32-bit BGRA).
   // When draw_cursor is true, composites the current XFixes cursor onto the image.

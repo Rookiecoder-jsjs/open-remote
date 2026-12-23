@@ -359,7 +359,7 @@ MonitorInfo X11Capture::ActiveMonitor() const {
   return impl_->monitors.front();
 }
 
-bool X11Capture::WaitForDamage(int timeout_ms, bool* layout_changed) {
+bool X11Capture::WaitForDamage(int timeout_ms, bool* layout_changed, bool, bool force) {
   if (layout_changed) *layout_changed = false;
   if (!IsOpen()) return false;
 
@@ -381,7 +381,9 @@ bool X11Capture::WaitForDamage(int timeout_ms, bool* layout_changed) {
   };
 
   drain();
-  if (impl_->dirty || !impl_->has_damage) return true;
+  if (force || impl_->dirty || !impl_->has_damage) return true;
+  // When the deadline has passed with no damage, keep blocking on events.
+  if (timeout_ms == 0) timeout_ms = 16;
 
   if (timeout_ms > 0) {
     struct pollfd pfd{};
@@ -396,6 +398,7 @@ bool X11Capture::WaitForDamage(int timeout_ms, bool* layout_changed) {
 
 bool X11Capture::Grab(CapturedFrame& out_frame, bool draw_cursor) {
   if (!IsOpen()) return false;
+  out_frame.borrowed = nullptr;
   const MonitorInfo mon = ActiveMonitor();
   if (mon.width <= 0 || mon.height <= 0) return false;
 

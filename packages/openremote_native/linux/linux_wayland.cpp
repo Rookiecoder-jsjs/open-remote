@@ -100,9 +100,8 @@ struct Connection {
     };
     bind(c.shm, wl_shm_interface, 1);
     bind(c.seat, wl_seat_interface, 1);
-    // Version 1 only advertises SHM buffers. The buffer event is sufficient
-    // to issue copy; there is no dmabuf negotiation or buffer_done event.
-    bind(c.copy, zwlr_screencopy_manager_v1_interface, 1);
+    // v2 adds copy_with_damage while keeping the v1 SHM buffer handshake.
+    bind(c.copy, zwlr_screencopy_manager_v1_interface, std::min(version, 2u));
     bind(c.pointers, zwlr_virtual_pointer_manager_v1_interface, 2);
     bind(c.keyboards, zwp_virtual_keyboard_manager_v1_interface, 1);
     if (version >= 4 && !std::strcmp(name, "wl_output")) {
@@ -209,10 +208,63 @@ class Capture final : public DesktopCapture {
   std::string selected;
   MonitorInfo active;
   const std::string label = "Wayland wlr-screencopy";
+  zwlr_screencopy_frame_v1* request = nullptr;
+  bool use_damage = false;
+  bool conditional = false;
+  bool request_cursor = false;
+  bool done = false;
+  bool ready = false;
+  bool inverted = false;
+
+  void Cancel() {
+    if (!request) return;
+    zwlr_screencopy_frame_v1_destroy(request);
+    request = nullptr;
+    // A cancelled request may still write to the old mapping on the server.
+    // Allocate a different backing file for its successor.
+    if (!ready) shm.Reset();
+    done = ready = false;
+  }
+
+  bool Start(bool cursor, bool wait_for_change) {
+    auto* out = conn.Find(selected);
+    if (!out || wl_display_get_error(conn.display)) return false;
+    conditional = wait_for_change;
+    request_cursor = cursor;
+    done = ready = inverted = false;
+    static const zwlr_screencopy_frame_v1_listener events = {
+        [](void* data, auto* frame, uint32_t fmt, uint32_t w, uint32_t h, uint32_t stride) {
+          auto& self = *static_cast<Capture*>(data);
+          if (!self.shm.Prepare(self.conn.shm, fmt, w, h, stride)) {
+            self.done = true;
+          } else if (self.conditional) {
+            zwlr_screencopy_frame_v1_copy_with_damage(frame, self.shm.buffer);
+          } else {
+            zwlr_screencopy_frame_v1_copy(frame, self.shm.buffer);
+          }
+        },
+        [](void* data, auto*, uint32_t flags) {
+          static_cast<Capture*>(data)->inverted = flags & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT;
+        },
+        [](void* data, auto*, uint32_t, uint32_t, uint32_t) {
+          auto& self = *static_cast<Capture*>(data);
+          self.done = self.ready = true;
+        },
+        [](void* data, auto*) { static_cast<Capture*>(data)->done = true; },
+        [](void*, auto*, uint32_t, uint32_t, uint32_t, uint32_t) {},
+        nullptr, nullptr};
+    request = zwlr_screencopy_manager_v1_capture_output(conn.copy, cursor, out->proxy);
+    if (!request) return false;
+    zwlr_screencopy_frame_v1_add_listener(request, &events, this);
+    return true;
+  }
 
  public:
+  ~Capture() override { Cancel(); }
+
   bool Open(const std::string&) override {
     if (!conn.Open() || !SelectMonitor("")) return false;
+    use_damage = zwlr_screencopy_manager_v1_get_version(conn.copy) >= 2;
     for (auto& [_, out] : conn.outputs) out.changed = false;
     return true;
   }
@@ -233,71 +285,63 @@ class Capture final : public DesktopCapture {
   bool SelectMonitor(const std::string& id) override {
     auto* out = conn.Find(id);
     if (!out) return false;
+    Cancel();
     active = out->info;
     selected = active.id;
     return true;
   }
 
-  bool WaitForDamage(int timeout, bool* layout) override {
-    // The worker already limits the frame rate. Unconditional copies also
-    // provide keyframes on a static screen and when only the cursor moves.
+  bool WaitForDamage(int timeout, bool* layout, bool cursor, bool force) override {
     if (timeout > 0) std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
-    if (!conn.Pump(0)) return true;  // Grab will report connection loss.
+    if (!conn.Pump(0)) return true;
     for (auto& [_, out] : conn.outputs) {
       if (out.changed) conn.changed = true;
       out.changed = false;
     }
-    if (conn.changed && SelectMonitor(selected)) {
-      if (layout) *layout = true;
-      conn.changed = false;
+    if (conn.changed) {
+      Cancel();
+      if (SelectMonitor(selected)) {
+        if (layout) *layout = true;
+        conn.changed = false;
+      }
+      return true;
     }
-    return true;
+    if (force || !use_damage || cursor != request_cursor) {
+      Cancel();
+      return true;
+    }
+    // One outstanding copy. A quiet desktop is not a capture failure. Poll in
+    // bounded slices so pause, IDR, monitor changes and shutdown still run.
+    if (!request && !Start(cursor, true)) return true;
+    if (!done && !conn.Pump(16)) {
+      Cancel();
+      return true;
+    }
+    if (done && !ready) {
+      Cancel();
+      use_damage = false;
+      return true;
+    }
+    return ready;
   }
 
   bool Grab(CapturedFrame& dst, bool cursor) override {
+    if (!ready || request_cursor != cursor) {
+      Cancel();
+      if (!Start(cursor, false) || !conn.Wait(done) || !ready) {
+        Cancel();
+        return false;
+      }
+    }
+    // Re-check after dispatch. Never move an existing session to another output.
     auto* out = conn.Find(selected);
-    if (!out || wl_display_get_error(conn.display)) return false;  // Never silently start sharing a different monitor.
-    const bool flip_y = out->flip_y;
-    struct Request {
-      Capture& owner;
-      bool done = false, ready = false, inverted = false;
-    } request{*this};
-    static const zwlr_screencopy_frame_v1_listener events = {
-        [](void* data, auto* frame, uint32_t fmt, uint32_t w, uint32_t h, uint32_t stride) {
-          auto& req = *static_cast<Request*>(data);
-          auto& buf = req.owner.shm;
-          if (buf.Prepare(req.owner.conn.shm, fmt, w, h, stride)) {
-            zwlr_screencopy_frame_v1_copy(frame, buf.buffer);
-          } else {
-            req.done = true;
-          }
-        },
-        [](void* data, auto*, uint32_t flags) {
-          static_cast<Request*>(data)->inverted = flags & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT;
-        },
-        [](void* data, auto*, uint32_t, uint32_t, uint32_t) {
-          auto& req = *static_cast<Request*>(data);
-          req.done = req.ready = true;
-        },
-        [](void* data, auto*) { static_cast<Request*>(data)->done = true; },
-        nullptr, nullptr, nullptr};
-    auto* frame = zwlr_screencopy_manager_v1_capture_output(conn.copy, cursor, out->proxy);
-    zwlr_screencopy_frame_v1_add_listener(frame, &events, &request);
-    bool ok = conn.Wait(request.done) && request.ready;
-    zwlr_screencopy_frame_v1_destroy(frame);
-    if (!ok) {
-      shm.Reset();
+    if (!out || wl_display_get_error(conn.display)) {
+      Cancel();
       return false;
     }
-    dst.width = shm.width;
-    dst.height = shm.height;
-    dst.stride = shm.width * 4;
-    dst.bgra.resize(dst.stride * dst.height);
-    for (int y = 0; y < dst.height; ++y) {
-      int src_y = request.inverted != flip_y ? dst.height - y - 1 : y;
-      std::memcpy(dst.bgra.data() + y * dst.stride,
-                  static_cast<const uint8_t*>(shm.pixels) + src_y * shm.stride, dst.stride);
-    }
+    dst.Borrow(static_cast<const uint8_t*>(shm.pixels), shm.width, shm.height,
+               shm.stride, inverted != out->flip_y);
+    Cancel();
     return true;
   }
 };

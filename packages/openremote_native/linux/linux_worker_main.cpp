@@ -165,8 +165,13 @@ class WorkerSession {
         }
         return;
       }
-      std::lock_guard<std::mutex> lock(ctrl_mu_);
-      pending_bitrate_ = PendingBitrate{id, bps};
+      std::optional<PendingBitrate> replaced;
+      {
+        std::lock_guard<std::mutex> lock(ctrl_mu_);
+        replaced.swap(pending_bitrate_);
+        pending_bitrate_ = PendingBitrate{id, bps};
+      }
+      if (replaced && replaced->id != id) ReplyRate(*replaced, false, true);
     } else if (kind == "video-format-set") {
       const std::string id = json::Str(ev, "id");
       const int lw = json::Int(ev, "limitWidth", 1920);
@@ -229,10 +234,16 @@ class WorkerSession {
       cursor_.Stop();
     } else if (kind == "input") {
       if (const auto* in = json::Map(ev, "input")) {
-        if (json::Str(*in, "kind") == "cursor") {
+        const auto op = json::Str(*in, "kind");
+        if (op == "cursor") {
           remote_cursor_.store(json::Flag(*in, "down"), std::memory_order_release);
-        } else {
-          if (input_) input_->Handle(*in);
+        } else if (input_) {
+          input_->Handle(*in);
+          // Hardware cursor movement alone may not damage the compositor's
+          // output. Coalesce remote pointer events at the capture cadence.
+          if (op == "move" || op == "move-relative" || op == "click" || op == "wheel") {
+            pointer_moved_.store(true, std::memory_order_release);
+          }
         }
       }
     } else if (kind == "clipboard") {
@@ -286,6 +297,20 @@ class WorkerSession {
   }
 
  private:
+  void ReplyRate(const PendingBitrate& req, bool ok, bool superseded = false) {
+    if (req.id.empty()) return;
+    JsonObject reply{{"kind", "quality-applied"}, {"id", req.id}};
+    if (ok) {
+      reply["bitrate"] = req.bitrate;
+    } else if (superseded) {
+      reply["error"] = "Capture changed";
+      reply["transient"] = true;
+    } else {
+      reply["error"] = "The encoder rejected this bitrate";
+    }
+    writer_.WriteJson(reply);
+  }
+
   void HandlePrepareVideo(const JsonObject& ev) {
     StopCaptureThread();
     if (input_) input_->Stop();
@@ -362,10 +387,10 @@ class WorkerSession {
   void HandleConnected(const JsonObject& ev) {
     const bool prepared_control = mode_ == "control";
     mode_ = json::Str(ev, "mode", mode_);
-    const int bps = json::Int(ev, "bitrate", bitrate_);
-    if (bps >= 300000 && bps <= 50000000 && bps != bitrate_) {
+    const int bps = json::Int(ev, "bitrate", 0);
+    if (bps >= 300000 && bps <= 50000000) {
       std::lock_guard<std::mutex> lock(ctrl_mu_);
-      pending_bitrate_ = PendingBitrate{"", bps};
+      if (!pending_bitrate_) pending_bitrate_ = PendingBitrate{"", bps};
     }
 
     MonitorInfo active;
@@ -420,6 +445,11 @@ class WorkerSession {
   void StopCaptureThread() {
     running_.store(false, std::memory_order_release);
     if (capture_thread_.joinable()) capture_thread_.join();
+    std::lock_guard<std::mutex> lock(ctrl_mu_);
+    pending_bitrate_.reset();
+    pending_codec_.reset();
+    pending_format_.reset();
+    pending_display_.reset();
   }
 
   void CaptureLoop(std::unique_ptr<DesktopCapture> cap, std::unique_ptr<LinuxFfmpegEncoder> enc) {
@@ -432,7 +462,10 @@ class WorkerSession {
     double encode_ms_sum = 0.0;
     int encode_count = 0;
     bool pending_damage = true;
+    bool last_cursor = false;
     auto last_grab = started_at;
+    auto last_switch = started_at - std::chrono::seconds(3);
+    std::optional<PendingBitrate> rate;
     int enc_src_w = 0;
     int enc_src_h = 0;
     {
@@ -456,14 +489,18 @@ class WorkerSession {
       }
 
       if (req_bitrate) {
-        const bool ok = enc && enc->SetBitrate(req_bitrate->bitrate);
-        if (ok) bitrate_ = req_bitrate->bitrate;
-        if (!req_bitrate->id.empty()) {
-          JsonObject reply{{"kind", "quality-applied"}, {"id", req_bitrate->id}};
-          if (ok) reply["bitrate"] = req_bitrate->bitrate;
-          else reply["error"] = "The encoder rejected this bitrate";
-          writer_.WriteJson(reply);
-        }
+        if (rate && rate->id != req_bitrate->id) ReplyRate(*rate, false, true);
+        rate = std::move(req_bitrate);
+      }
+      if (req_codec && rate) {
+        ReplyRate(*rate, false, true);
+        rate.reset();
+      }
+      if (rate && (!enc->uses_vaapi() || rate->bitrate == bitrate_)) {
+        const bool ok = enc->SetBitrate(rate->bitrate);
+        if (ok) bitrate_ = rate->bitrate;
+        ReplyRate(*rate, ok);
+        rate.reset();
       }
 
       if (req_format) {
@@ -591,7 +628,7 @@ class WorkerSession {
         writer_.WriteJson(BuildDisplayListJson(monitors, mon.id));
       }
 
-      const auto frame_interval = std::chrono::milliseconds(std::max(4, 1000 / std::max(1, fps_)));
+      const auto frame_interval = std::chrono::nanoseconds(1000000000 / fps_);
       const auto before_wait = clock::now();
       int wait_ms = 0;
       if (!need_keyframe_.load(std::memory_order_acquire) && before_wait < next_frame_at) {
@@ -599,8 +636,19 @@ class WorkerSession {
             std::chrono::duration_cast<std::chrono::milliseconds>(next_frame_at - before_wait).count());
         wait_ms = std::clamp(wait_ms, 1, 50);
       }
+      // Reopening VAAPI emits an IDR. Bound the frequency and replace an
+      // obsolete target with the newest one. Large reductions are urgent.
+      const bool switch_due = rate && before_wait - last_switch >=
+          std::chrono::milliseconds(VaapiRateDelayMs(bitrate_, rate->bitrate));
+      const bool draw_cursor = remote_cursor_.load(std::memory_order_acquire) &&
+                               !cursor_overlay_.load(std::memory_order_acquire);
+      const bool moved = pointer_moved_.exchange(false, std::memory_order_acq_rel);
+      const bool refresh = need_keyframe_.load(std::memory_order_acquire) || switch_due ||
+                           draw_cursor != last_cursor || (draw_cursor && moved) ||
+                           before_wait - last_encode_at >= std::chrono::seconds(1);
       bool layout_changed = false;
-      const bool damaged = cap->WaitForDamage(wait_ms, &layout_changed);
+      const bool damaged = cap->WaitForDamage(wait_ms, &layout_changed, draw_cursor,
+                                               refresh || pending_damage || video_paused_.load());
       if (damaged) pending_damage = true;
 
       if (layout_changed) {
@@ -634,23 +682,16 @@ class WorkerSession {
         continue;
       }
 
-      const auto now = clock::now();
       const bool want_key = need_keyframe_.load(std::memory_order_acquire);
-      if (!want_key && now < next_frame_at) {
-        if (pending_damage) {
-          const auto rem = std::min<clock::duration>(next_frame_at - now, std::chrono::milliseconds(20));
-          std::this_thread::sleep_for(rem);
-        }
-        continue;
-      }
-      next_frame_at = std::max(now, next_frame_at + frame_interval);
-      const bool keepalive = (now - last_encode_at) >= std::chrono::milliseconds(1000);
-      if (!pending_damage && !want_key && !keepalive) {
-        continue;
-      }
-
-      const bool draw_cursor = remote_cursor_.load(std::memory_order_acquire) &&
-                               !cursor_overlay_.load(std::memory_order_acquire);
+      if (!pending_damage && !want_key && !refresh) continue;
+      // If the compositor woke early, retain its ready buffer until the
+      // presentation deadline. Do not submit a second capture for this frame.
+      if (!want_key && clock::now() < next_frame_at) std::this_thread::sleep_until(next_frame_at);
+      if (!running_.load(std::memory_order_acquire)) break;
+      if (video_paused_.load(std::memory_order_acquire)) continue;
+      const auto now = clock::now();
+      next_frame_at = (want_key || next_frame_at + frame_interval <= now)
+                          ? now + frame_interval : next_frame_at + frame_interval;
       if (!cap->Grab(frame, draw_cursor)) {
         if (wayland_ && clock::now() - last_grab > std::chrono::seconds(3)) {
           input_->Stop();
@@ -661,6 +702,7 @@ class WorkerSession {
         continue;
       }
       last_grab = clock::now();
+      last_cursor = draw_cursor;
       pending_damage = false;
 
       // Guard against mid-grab resolution mismatch.
@@ -686,12 +728,23 @@ class WorkerSession {
       const bool force_idr = need_keyframe_.exchange(false, std::memory_order_acq_rel);
       const int64_t pts = std::chrono::duration_cast<std::chrono::microseconds>(now - started_at).count() * 9 / 100;
       const auto enc_start = clock::now();
+      bool prepared = false;
+      if (switch_due) {
+        last_switch = enc_start;
+        prepared = enc->SetBitrate(rate->bitrate);
+      }
       const bool encoded = enc->EncodeBGRA(
-          frame.bgra.data(), frame.stride, pts, force_idr,
+          frame.pixels(), frame.stride, pts, force_idr,
           [this](const uint8_t* data, size_t size, bool) {
             writer_.WriteFrame(kFrameVideo, data, size);
           });
       const auto enc_end = clock::now();
+      if (switch_due) {
+        const bool ok = prepared && encoded && enc->bitrate() == rate->bitrate;
+        if (ok) bitrate_ = rate->bitrate;
+        ReplyRate(*rate, ok);
+        rate.reset();
+      }
       if (encoded) {
         last_encode_at = enc_end;
         encode_ms_sum += std::chrono::duration<double, std::milli>(enc_end - enc_start).count();
@@ -740,6 +793,7 @@ class WorkerSession {
   std::atomic<bool> need_keyframe_{true};
   std::atomic<bool> video_paused_{false};
   std::atomic<bool> remote_cursor_{true};
+  std::atomic<bool> pointer_moved_{false};
   std::atomic<bool> cursor_overlay_{false};
   std::atomic<bool> want_display_refresh_{false};
 

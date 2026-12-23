@@ -4,6 +4,7 @@
 // Third-party materials retain their own licenses. See THIRD_PARTY.md.
 
 #include "linux_ffmpeg.h"
+#include "linux_nv12.h"
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -572,11 +573,6 @@ struct LinuxFfmpegEncoder::Impl {
       force_next_idr = true;
       return true;
     }
-    if (kind == Backend::Vaapi) {
-      bitrate = target;
-      codec->bit_rate = codec->rc_max_rate = bitrate;
-      return true;
-    }
     return false;
   }
 
@@ -584,9 +580,15 @@ struct LinuxFfmpegEncoder::Impl {
     if (!codec || !sws || !sw_frame || !packet) return false;
     if (api.av_frame_make_writable(sw_frame) < 0) return false;
 
-    const uint8_t* src_slices[1] = {bgra};
-    const int src_strides[1] = {stride};
-    api.sws_scale(sws, src_slices, src_strides, 0, src_h, sw_frame->data, sw_frame->linesize);
+    if (!bgra || (stride > -4LL * src_w && stride < 4LL * src_w)) return false;
+    if (sw_fmt != AV_PIX_FMT_NV12 || src_w != out_w || src_h != out_h ||
+        !nv12::Convert(bgra, stride, src_w, src_h, sw_frame->data[0], sw_frame->linesize[0],
+                       sw_frame->data[1], sw_frame->linesize[1])) {
+      const uint8_t* src_slices[4] = {bgra};
+      const int src_strides[4] = {stride};
+      if (api.sws_scale(sws, src_slices, src_strides, 0, src_h,
+                        sw_frame->data, sw_frame->linesize) != out_h) return false;
+    }
 
     AVFrame* submit = sw_frame;
     if (kind == Backend::Vaapi) {
@@ -721,9 +723,48 @@ bool LinuxFfmpegEncoder::hardware() const {
 int LinuxFfmpegEncoder::width() const { return impl_->out_w; }
 int LinuxFfmpegEncoder::height() const { return impl_->out_h; }
 bool LinuxFfmpegEncoder::EncodeBGRA(const uint8_t* bgra, int stride, int64_t pts, bool force_idr, const Output& output) {
+  if (pending_) {
+    // Keep the previous encoder and its references intact until a complete
+    // independent first picture is available. Never send a failed trial.
+    auto trial = std::move(pending_);
+    bool accepted = false;
+    trial->EncodeBGRA(bgra, stride, pts, true, [&](const uint8_t* data, size_t size, bool key) {
+      if (!accepted && key && StartsWithParameterSets(data, size, trial->hevc) &&
+          ContainsIDR(data, size, trial->hevc)) {
+        accepted = true;
+        output(data, size, true);
+      }
+    });
+    if (accepted) {
+      impl_ = std::move(trial);
+      return true;
+    }
+  }
   return impl_->EncodeBGRA(bgra, stride, pts, force_idr, output);
 }
-bool LinuxFfmpegEncoder::SetBitrate(int bitrate) { return impl_->SetBitrate(bitrate); }
+
+int LinuxFfmpegEncoder::bitrate() const { return impl_->bitrate; }
+bool LinuxFfmpegEncoder::uses_vaapi() const { return impl_->kind == Impl::Backend::Vaapi; }
+
+bool LinuxFfmpegEncoder::SetBitrate(int bitrate) {
+  pending_.reset();
+  if (!uses_vaapi()) return impl_->SetBitrate(bitrate);
+  if (bitrate == impl_->bitrate) return true;
+  if (bitrate < 300000 || bitrate > 100000000) return false;
+  // FFmpeg initialises the VA rate control buffers when opening the codec.
+  // Merely changing AVCodecContext::bit_rate after open has no effect.
+  auto trial = std::make_unique<Impl>();
+  trial->src_w = impl_->src_w;
+  trial->src_h = impl_->src_h;
+  trial->out_w = impl_->out_w;
+  trial->out_h = impl_->out_h;
+  trial->fps = impl_->fps;
+  trial->bitrate = bitrate;
+  trial->hevc = impl_->hevc;
+  if (!trial->api.Load() || !trial->TryOpenVaapi()) return false;
+  pending_ = std::move(trial);
+  return true;
+}
 
 #else
 
@@ -740,6 +781,8 @@ int LinuxFfmpegEncoder::width() const { return 0; }
 int LinuxFfmpegEncoder::height() const { return 0; }
 bool LinuxFfmpegEncoder::EncodeBGRA(const uint8_t*, int, int64_t, bool, const Output&) { return false; }
 bool LinuxFfmpegEncoder::SetBitrate(int) { return false; }
+int LinuxFfmpegEncoder::bitrate() const { return 0; }
+bool LinuxFfmpegEncoder::uses_vaapi() const { return false; }
 
 #endif
 
