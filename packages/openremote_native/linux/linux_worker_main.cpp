@@ -3,16 +3,15 @@
 // See LICENSE and NOTICE (GPLv3 section 7(b) attribution). No warranty.
 // Third-party materials retain their own licenses. See THIRD_PARTY.md.
 
-// Open Remote Linux X11 native host worker.
+// Open Remote Linux native host worker.
 // Reads newline-delimited JSON commands on stdin (agent.Event format) and
 // writes length-prefixed hostio.Frame records on stdout.
 #include "linux_audio.h"
 #include "linux_ffmpeg.h"
 #include "linux_json.h"
-#include "linux_x11_capture.h"
+#include "linux_desktop.h"
 #include "linux_x11_clipboard.h"
 #include "linux_x11_cursor.h"
-#include "linux_x11_input.h"
 
 #include <X11/Xlib.h>
 #include <signal.h>
@@ -217,6 +216,7 @@ class WorkerSession {
     } else if (kind == "session-set") {
       writer_.WriteJson(BuildSessionState(json::Str(ev, "id")));
     } else if (kind == "cursor-stream-start") {
+      if (wayland_) return;  // Screencopy embeds the cursor.
       cursor_overlay_.store(true, std::memory_order_release);
       MonitorInfo mon;
       {
@@ -232,7 +232,7 @@ class WorkerSession {
         if (json::Str(*in, "kind") == "cursor") {
           remote_cursor_.store(json::Flag(*in, "down"), std::memory_order_release);
         } else {
-          input_.Handle(*in);
+          if (input_) input_->Handle(*in);
         }
       }
     } else if (kind == "clipboard") {
@@ -265,7 +265,7 @@ class WorkerSession {
           {"kind", "microphone-error"},
           {"error", "linux-microphone-unsupported"}});
     } else if (kind == "route-release") {
-      input_.ReleaseAll();
+      if (input_) input_->ReleaseAll();
       const std::string id = json::Str(ev, "id");
       if (!id.empty()) {
         writer_.WriteJson(JsonObject{{"kind", "route-released"}, {"id", id}});
@@ -280,7 +280,7 @@ class WorkerSession {
     if (capture_thread_.joinable()) capture_thread_.join();
     audio_.Stop();
     cursor_.Stop();
-    input_.Stop();
+    if (input_) input_->Stop();
     clipboard_.Stop();
     clipboard_allowed_ = false;
   }
@@ -288,6 +288,7 @@ class WorkerSession {
  private:
   void HandlePrepareVideo(const JsonObject& ev) {
     StopCaptureThread();
+    if (input_) input_->Stop();
 
     const std::string id = json::Str(ev, "id");
     const std::string codec = json::Str(ev, "codec", "h264");
@@ -304,13 +305,13 @@ class WorkerSession {
       return;
     }
 
-    auto cap = std::make_unique<X11Capture>();
-    if (!cap->Open()) {
+    auto cap = CreateCapture();
+    if (!cap || !cap->Open()) {
       writer_.WriteJson(JsonObject{
           {"kind", "video-prepare-failed"},
           {"id", id},
           {"codec", codec},
-          {"error", "Cannot connect to X11 display"}});
+          {"error", wayland_ ? "Wayland screencopy or virtual input unavailable" : "Cannot connect to X11 display"}});
       return;
     }
     const auto monitors = cap->Monitors();
@@ -339,6 +340,15 @@ class WorkerSession {
       hevc_ = hevc;
     }
 
+    // Validate control support before announcing success, but do not enable
+    // input until the agent confirms the connection and its approved mode.
+    if (wayland_ && mode_ == "control" && (!input_ || !input_->Start())) {
+      writer_.WriteJson(JsonObject{
+          {"kind", "video-prepare-failed"}, {"id", id}, {"codec", codec},
+          {"error", "Cannot initialize Wayland virtual input"}});
+      return;
+    }
+
     writer_.WriteJson(JsonObject{{"kind", "video-prepared"}, {"id", id}, {"codec", codec}});
 
     running_.store(true, std::memory_order_release);
@@ -350,6 +360,7 @@ class WorkerSession {
   }
 
   void HandleConnected(const JsonObject& ev) {
+    const bool prepared_control = mode_ == "control";
     mode_ = json::Str(ev, "mode", mode_);
     const int bps = json::Int(ev, "bitrate", bitrate_);
     if (bps >= 300000 && bps <= 50000000 && bps != bitrate_) {
@@ -371,12 +382,13 @@ class WorkerSession {
       cap_name = capture_name_;
     }
 
-    if (mode_ == "control") {
-      input_.Start();
-      input_.SetMonitor(active);
-      input_.SetEnabled(true);
+    if (mode_ == "control" && input_ && (wayland_ ? prepared_control : input_->Start())) {
+      input_->SetMonitor(active);
+      input_->SetEnabled(true);
+    } else if (input_) {
+      input_->Stop();
     }
-    if (json::Flag(ev, "clipboard")) {
+    if (!wayland_ && json::Flag(ev, "clipboard")) {
       clipboard_allowed_ = clipboard_.Start();
     }
     if (json::Flag(ev, "audio")) {
@@ -410,7 +422,7 @@ class WorkerSession {
     if (capture_thread_.joinable()) capture_thread_.join();
   }
 
-  void CaptureLoop(std::unique_ptr<X11Capture> cap, std::unique_ptr<LinuxFfmpegEncoder> enc) {
+  void CaptureLoop(std::unique_ptr<DesktopCapture> cap, std::unique_ptr<LinuxFfmpegEncoder> enc) {
     using clock = std::chrono::steady_clock;
     CapturedFrame frame;
     const auto started_at = clock::now();
@@ -420,6 +432,7 @@ class WorkerSession {
     double encode_ms_sum = 0.0;
     int encode_count = 0;
     bool pending_damage = true;
+    auto last_grab = started_at;
     int enc_src_w = 0;
     int enc_src_h = 0;
     {
@@ -553,7 +566,7 @@ class WorkerSession {
               out_h_ = oh;
               encoder_name_ = enc->display_name();
             }
-            input_.SetMonitor(mon);
+            input_->SetMonitor(mon);
             cursor_.SetMonitor(mon);
             need_keyframe_.store(true, std::memory_order_release);
             pending_damage = true;
@@ -608,7 +621,7 @@ class WorkerSession {
             encoder_name_ = enc->display_name();
           }
         }
-        input_.SetMonitor(mon);
+        input_->SetMonitor(mon);
         cursor_.SetMonitor(mon);
         writer_.WriteJson(BuildDisplayListJson(monitors, mon.id));
         need_keyframe_.store(true, std::memory_order_release);
@@ -639,9 +652,15 @@ class WorkerSession {
       const bool draw_cursor = remote_cursor_.load(std::memory_order_acquire) &&
                                !cursor_overlay_.load(std::memory_order_acquire);
       if (!cap->Grab(frame, draw_cursor)) {
+        if (wayland_ && clock::now() - last_grab > std::chrono::seconds(3)) {
+          input_->Stop();
+          writer_.WriteJson(JsonObject{{"kind", "end-session"}, {"error", "Wayland capture stopped"}});
+          break;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         continue;
       }
+      last_grab = clock::now();
       pending_damage = false;
 
       // Guard against mid-grab resolution mismatch.
@@ -696,7 +715,8 @@ class WorkerSession {
   }
 
   FrameWriter& writer_;
-  X11Input input_;
+  const bool wayland_ = IsWaylandSession();
+  std::unique_ptr<DesktopInput> input_ = CreateInput();
   X11Cursor cursor_;
   X11Clipboard clipboard_;
   LinuxAudioCapture audio_;
@@ -732,13 +752,14 @@ class WorkerSession {
   std::thread capture_thread_;
 };
 
-int RunProbe() {
+int RunProbe(bool display_only) {
+  auto cap = CreateCapture();
+  const bool ok = cap && cap->Open();
+  if (display_only) return ok ? 0 : 1;
   const auto enc = LinuxFfmpegEncoder::Probe();
-  X11Capture cap;
-  const bool x11_ok = cap.Open();
   JsonArray displays;
-  if (x11_ok) {
-    for (const auto& m : cap.Monitors()) {
+  if (ok) {
+    for (const auto& m : cap->Monitors()) {
       displays.push_back(JsonObject{
           {"id", m.id},
           {"name", m.name},
@@ -753,8 +774,9 @@ int RunProbe() {
   for (const auto& c : enc.codecs) codecs.push_back(c);
 
   JsonObject report{
-      {"x11", x11_ok},
-      {"capture", x11_ok ? cap.capture_name() : ""},
+      {"x11", ok && !IsWaylandSession()},
+      {"wayland", ok && IsWaylandSession()},
+      {"capture", ok ? cap->capture_name() : ""},
       {"ffmpegLoaded", enc.ffmpeg_loaded},
       {"ffmpegDir", enc.ffmpeg_dir},
       {"h264Vaapi", enc.h264_vaapi},
@@ -770,7 +792,7 @@ int RunProbe() {
       {"hostEnv", BuildHostEnv()},
   };
   std::printf("%s\n", json::Stringify(JsonValue(std::move(report))).c_str());
-  return (x11_ok && !enc.codecs.empty()) ? 0 : 1;
+  return (ok && !enc.codecs.empty()) ? 0 : 1;
 }
 
 }  // namespace
@@ -781,7 +803,10 @@ int main(int argc, char** argv) {
   XInitThreads();
 
   if (argc > 1 && std::strcmp(argv[1], "--probe") == 0) {
-    return openremote_linux::RunProbe();
+    return openremote_linux::RunProbe(false);
+  }
+  if (argc > 1 && std::strcmp(argv[1], "--probe-display") == 0) {
+    return openremote_linux::RunProbe(true);
   }
 
   openremote_linux::FrameWriter writer(STDOUT_FILENO);

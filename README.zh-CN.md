@@ -102,12 +102,12 @@ OpenRemote 是一款开源远程桌面软件，支持 macOS、Windows、Linux、
 | --- | :---: | :---: | --- |
 | macOS 12 或以上 | ✅ | ✅ | Apple 芯片 |
 | Windows | ✅ | ✅ | x64 |
-| Linux | ✅ | ✅ 仅 X11 | x64 `.deb` |
+| Linux | ✅ | ✅ X11，niri Wayland（实验性） | x64 `.deb` |
 | Android 7.0 或以上 | ✅ | — | APK |
 | iOS / iPadOS 15 或以上 | ✅ | — | 未签名 IPA，需自行签名 |
 | 网页 | ✅ | — | 由自建服务器提供 |
 
-Linux 是最新加入的桌面平台，测试少于 macOS 和 Windows。
+Linux 是最新加入的桌面平台，测试少于 macOS 和 Windows。Wayland 被控所需的协议和已知限制见 [Linux 构建说明](docs/BUILD.zh-CN.md#linux-x64)。
 
 ## 快速开始
 

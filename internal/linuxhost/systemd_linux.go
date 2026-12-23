@@ -28,7 +28,7 @@ func SystemdUnitPath() (string, error) {
 func RenderSystemdUserUnit(binaryPath, workerPath, configPath string) string {
 	var b strings.Builder
 	b.WriteString("[Unit]\n")
-	b.WriteString("Description=Open Remote Linux Host (X11)\n")
+	b.WriteString("Description=Open Remote Linux Host (X11 or Wayland)\n")
 	b.WriteString("After=graphical-session.target network-online.target\n")
 	b.WriteString("Wants=network-online.target\n\n")
 	b.WriteString("[Service]\n")

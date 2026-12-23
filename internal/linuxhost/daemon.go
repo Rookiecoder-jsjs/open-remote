@@ -30,6 +30,7 @@ import (
 
 // ProbeReport mirrors the JSON emitted by `open-remote-linux-worker --probe`.
 type ProbeReport struct {
+	Wayland      bool     `json:"wayland"`
 	X11          bool     `json:"x11"`
 	Capture      string   `json:"capture"`
 	FFmpegLoaded bool     `json:"ffmpegLoaded"`
@@ -105,8 +106,8 @@ func ProbeWorker(ctx context.Context, workerPath string) (ProbeReport, error) {
 		}
 		return ProbeReport{}, fmt.Errorf("invalid probe output: %w", jerr)
 	}
-	if !report.X11 || len(report.Codecs) == 0 {
-		return report, fmt.Errorf("worker probe incomplete (x11=%t ffmpeg=%t codecs=%v)", report.X11, report.FFmpegLoaded, report.Codecs)
+	if (!report.X11 && !report.Wayland) || len(report.Codecs) == 0 {
+		return report, fmt.Errorf("worker probe incomplete (x11=%t wayland=%t ffmpeg=%t codecs=%v)", report.X11, report.Wayland, report.FFmpegLoaded, report.Codecs)
 	}
 	return report, nil
 }
@@ -233,14 +234,14 @@ func RunDaemon(ctx context.Context, cfg Config, workerPath string) error {
 		RunTerminalHostLoop(ctx, cfg)
 	}()
 
-	// 4. Desktop Capture / Control Agent (waits for X11 graphical session if needed)
+	// 4. Desktop Capture / Control Agent (waits for a graphical session if needed)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		for ctx.Err() == nil {
 			probe, perr := ProbeWorker(ctx, worker)
 			if perr != nil {
-				log.Printf("linux-host desktop waiting for X11/FFmpeg: %v", perr)
+				log.Printf("linux-host waiting for desktop/FFmpeg: %v", perr)
 				select {
 				case <-ctx.Done():
 					return
@@ -392,8 +393,8 @@ func RunDesktopAgent(ctx context.Context, cfg Config, probe ProbeReport, launchW
 			approval := hostio.Approval{
 				Mode:          ev.Mode,
 				Audio:         probe.Audio,
-				Clipboard:     true,
-				ClipboardV2:   true,
+				Clipboard:     probe.X11,
+				ClipboardV2:   probe.X11,
 				FileDirectory: fileDir,
 			}
 			if err := writer.writeCommand(approval); err != nil {

@@ -48,14 +48,25 @@ The SDK root contains `include/`, `licenses/` and `bin/` with `avcodec-62.dll` a
 
 ## Linux x64
 
-Build on x86-64 Linux. The desktop host uses X11. Install the Flutter Linux toolchain, a C++20 compiler, CMake, Make, pkg-config, Python 3, dpkg, Git, curl, patch, tar and xz. On Debian or Ubuntu install development headers for zlib, VA-API, DRM, GTK 3, epoxy, Opus, X11, Xext, Xdamage, Xrandr, Xtst and Xfixes. NASM and patchelf are optional.
+Build on x86-64 Linux. Install the Flutter Linux toolchain, a C++20 compiler, CMake, Make, pkg-config, Python 3, dpkg, Git, curl, patch, tar and xz. On Debian or Ubuntu install development headers for zlib, VA-API, DRM, GTK 3, epoxy, Opus, X11, Xext, Xdamage, Xrandr, Xtst and Xfixes. NASM and patchelf are optional.
 
 ```bash
 ./scripts/build-linux-ffmpeg.sh "$PWD/.build/linux-ffmpeg"
 FFMPEG_DIR="$PWD/.build/linux-ffmpeg/out" ./scripts/package-linux-app.sh
 ```
 
-The first command creates `out/{include,lib,licenses}` and `ffmpeg-linux-amd64.tar.gz` inside the work directory. For a prebuilt SDK, set `FFMPEG_DIR` to the extracted root. The packaging script builds the Go helper and X11 worker, runs CTest and bundles the shared libraries with the app in `.build/linux-app-dist/`. For host-only packaging, use `scripts/package-linux-host.sh` with the same variable.
+The first command creates `out/{include,lib,licenses}` and `ffmpeg-linux-amd64.tar.gz` inside the work directory. For a prebuilt SDK, set `FFMPEG_DIR` to the extracted root. The packaging script builds the Go helper and Linux worker, runs CTest and bundles the shared libraries with the app in `.build/linux-app-dist/`. For host-only packaging, use `scripts/package-linux-host.sh` with the same variable.
+
+For experimental Wayland hosting install `libwayland-dev` (≥ 1.20), `libwayland-bin` and `libxkbcommon-dev`. Without these dependencies the build falls back to X11 only. Pass `-DOPENREMOTE_WAYLAND=OFF` to CMake to explicitly select that build. The CLI host build below does not require Flutter.
+
+Run `open-remote host probe` in the logged-in graphical session. Check for `wayland: true` and a nonempty codec list. The probe checks protocols, outputs and encoders without capturing pixels or sending input. User services need the session's `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR`.
+
+Tested on nested niri 26.04. Requires wl_output v4, wlr-screencopy, wlr-virtual-pointer v2 and virtual-keyboard. These direct compositor interfaces do not display a portal picker. Only authorize trusted peers. View-only sessions do not enable virtual input. Portal-only desktops, rotated screens, Wayland clipboard sync and text outside the US keymap are unsupported. Unplugging the selected output never switches sharing to another monitor automatically.
+
+```bash
+FFMPEG_DIR="$PWD/.build/linux-ffmpeg/out" bash scripts/package-linux-host.sh
+open-remote host probe
+```
 
 See the [redistribution checklist](open-source-release.md) before shipping FFmpeg binaries.
 

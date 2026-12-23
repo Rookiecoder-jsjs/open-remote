@@ -20,11 +20,11 @@ import (
 
 const HostUsage = `usage: open-remote host <command> [args]
 
-commands (Linux X11 host daemon):
+commands (Linux desktop host daemon):
   login      sign in and bind this Linux machine to an Open Remote account
   logout     sign out and remove saved credentials
   status     show configured server, account and device ID
-  probe      probe X11 display, FFmpeg encoders (VAAPI/NVENC/OpenH264) and audio
+  probe      probe desktop capture, FFmpeg encoders (VAAPI/NVENC/OpenH264) and audio
   run        run the Linux host daemon (desktop, files, terminal, port mapping)
   install    install and enable the systemd user service (open-remote-host.service)
   uninstall  disable and remove the systemd user service`

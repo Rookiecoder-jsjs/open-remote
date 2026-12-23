@@ -57,7 +57,7 @@ commands:
   signal             run the signaling, account, and admin web server
   relay              run the built-in TURN/STUN relay server
   generate-secret    generate a random secret for TURN_SECRET / HOST_KEY
-  host               run or manage the Linux X11 host daemon
+  host               run or manage the Linux desktop host daemon
   service            run or manage the Windows background service
   licenses           show GPLv3, source location and third-party notices
   version            print version and build information

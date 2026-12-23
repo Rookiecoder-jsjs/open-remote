@@ -102,12 +102,12 @@ Available features depend on the two platforms involved. See [Platform support](
 | --- | :---: | :---: | --- |
 | macOS 12 or later | ✅ | ✅ | Apple silicon |
 | Windows | ✅ | ✅ | x64 |
-| Linux | ✅ | ✅ X11 only | x64 `.deb` |
+| Linux | ✅ | ✅ X11, experimental niri Wayland | x64 `.deb` |
 | Android 7.0 or later | ✅ | — | APK |
 | iOS / iPadOS 15 or later | ✅ | — | Unsigned IPA, requires your own signing |
 | Web | ✅ | — | Served by your own server |
 
-Linux is the newest desktop platform and has had less testing than macOS and Windows.
+Linux is the newest desktop platform and has had less testing than macOS and Windows. For Wayland host requirements and limitations, see [Building on Linux](docs/BUILD.md#linux-x64).
 
 ## Getting started
 

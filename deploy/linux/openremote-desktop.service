@@ -4,7 +4,7 @@
 # Third-party materials retain their own licenses. See THIRD_PARTY.md.
 
 [Unit]
-Description=Open Remote desktop (X11)
+Description=Open Remote desktop (X11 or Wayland)
 PartOf=graphical-session.target
 After=graphical-session-pre.target
 Conflicts=open-remote-host.service

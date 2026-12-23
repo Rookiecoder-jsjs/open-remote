@@ -6,7 +6,7 @@
 
 set -euo pipefail
 
-# Open Remote Linux Host (X11) installer for the .tar.gz bundle.
+# Open Remote Linux Host (X11 or Wayland) installer for the .tar.gz bundle.
 # Usage:
 #   ./install.sh [--user | --system] [--no-service]
 #   ./install.sh --uninstall [--user | --system]
@@ -85,7 +85,7 @@ fi
 
 cat > "${UNIT_FILE}" <<EOF
 [Unit]
-Description=Open Remote Linux Host (X11)
+Description=Open Remote Linux Host (X11 or Wayland)
 After=graphical-session.target network-online.target
 Wants=network-online.target
 

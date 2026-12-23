@@ -281,6 +281,7 @@ class _Session {
   LinuxMicrophoneSession? microphone;
   Process? worker;
   bool muted = false, stopped = false, audio = false;
+  bool clipboard = false;
   String? pending, active;
   int sequence = 0;
   String mode = 'deny';
@@ -507,8 +508,8 @@ class _Session {
     command({
       'mode': grant,
       'audio': audio,
-      'clipboard': true,
-      'clipboardV2': true,
+      'clipboard': clipboard,
+      'clipboardV2': clipboard,
     });
     return mode;
   }
@@ -718,10 +719,12 @@ class _LinuxChannel extends MethodChannel {
           '--probe',
         ]).timeout(const Duration(seconds: 10));
         final info = jsonDecode(probe.stdout) as _Map;
-        if (info['x11'] != true || (info['codecs'] as List).isEmpty) {
+        if ((info['x11'] != true && info['wayland'] != true) ||
+            (info['codecs'] as List).isEmpty) {
           throw PlatformException(code: 'permission-screen');
         }
         s.audio = info['audio'] == true;
+        s.clipboard = info['x11'] == true;
         s.command({
           'token': a['token'],
           'device': {
@@ -752,19 +755,37 @@ class _LinuxChannel extends MethodChannel {
     }
   }
 
+  Future<bool> _displayAvailable() async {
+    if (!File(_worker).existsSync()) return false;
+    final env = Platform.environment;
+    final type = env['XDG_SESSION_TYPE'];
+    if (type == 'x11' ||
+        (type != 'wayland' && (env['WAYLAND_DISPLAY'] ?? '').isEmpty)) {
+      return (env['DISPLAY'] ?? '').isNotEmpty;
+    }
+    // Only the native worker knows which compositor protocols were advertised.
+    try {
+      final result = await Process.run(_worker, ['--probe-display'])
+          .timeout(const Duration(seconds: 5));
+      return result.exitCode == 0;
+    } on ProcessException {
+      return false;
+    } on TimeoutException {
+      return false;
+    }
+  }
+
   Future<Object?> dispatch(String method, _Map a) async {
     final s = sessions[a['id']];
-    final x11 =
-        Platform.environment['DISPLAY'] != null &&
-        Platform.environment['XDG_SESSION_TYPE'] != 'wayland';
     switch (method) {
       case 'available':
         return {
           'helper': File(_helper).existsSync(),
-          'host': x11 && File(_worker).existsSync(),
+          'host': await _displayAvailable(),
         };
       case 'hostPermissions':
-        return {'screen': x11, 'input': x11, 'fullDisk': true};
+        final ready = await _displayAvailable();
+        return {'screen': ready, 'input': ready, 'fullDisk': true};
       case 'hostStart':
       case 'viewerStart':
         return start(method == 'hostStart', a);

@@ -16,8 +16,8 @@ import (
 	"strings"
 )
 
-// ResolveGraphicalEnv ensures DISPLAY, XAUTHORITY, XDG_RUNTIME_DIR,
-// DBUS_SESSION_BUS_ADDRESS and PULSE_SERVER are populated for the native X11
+// ResolveGraphicalEnv resolves WAYLAND_DISPLAY, DISPLAY, XAUTHORITY, XDG_RUNTIME_DIR,
+// DBUS_SESSION_BUS_ADDRESS and PULSE_SERVER for the native desktop
 // worker when launched from a systemd user service or SSH shell.
 func ResolveGraphicalEnv(base []string) []string {
 	env := envSliceToMap(base)
@@ -44,10 +44,15 @@ func ResolveGraphicalEnv(base []string) []string {
 		}
 	}
 
-	// Try importing DISPLAY / XAUTHORITY from the active systemd user manager if missing.
-	if env["DISPLAY"] == "" || env["XAUTHORITY"] == "" {
+	// Try importing desktop connection details from the active systemd user manager if missing.
+	if env["DISPLAY"] == "" || env["XAUTHORITY"] == "" ||
+		(env["XDG_SESSION_TYPE"] == "wayland" && env["WAYLAND_DISPLAY"] == "") {
 		if imported := readSystemdUserEnv(); len(imported) > 0 {
-			for _, k := range []string{"DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP"} {
+			for _, k := range []string{"WAYLAND_DISPLAY", "DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP"} {
+				if k == "WAYLAND_DISPLAY" && (env["XDG_SESSION_TYPE"] == "x11" ||
+					(env["XDG_SESSION_TYPE"] == "" && env["DISPLAY"] != "")) {
+					continue
+				}
 				if env[k] == "" && imported[k] != "" {
 					env[k] = imported[k]
 				}

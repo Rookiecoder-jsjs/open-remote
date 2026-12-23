@@ -48,7 +48,7 @@ if [ "$SKIP_BUILD" != "1" ]; then
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$BIN_PATH" ./cmd/open-remote
   )
 
-  echo "==> Building C++20 X11 worker (open-remote-linux-worker)"
+  echo "==> Building C++20 desktop worker (open-remote-linux-worker)"
   cmake -S "$ROOT/packages/openremote_native/linux" \
         -B "$BUILD_DIR/cmake-worker" \
         -DCMAKE_BUILD_TYPE=Release \
@@ -115,11 +115,11 @@ Section: net
 Priority: optional
 Architecture: amd64
 Maintainer: Open Remote Maintainers <maintainers@openremote.local>
-Depends: libc6, libstdc++6, libx11-6, libxext6, libxdamage1, libxrandr2, libxtst6, libxfixes3, zlib1g, libopus0, pulseaudio-utils | pipewire-bin
+Depends: libc6, libstdc++6, libx11-6, libxext6, libxdamage1, libxrandr2, libxtst6, libxfixes3, libwayland-client0, libxkbcommon0, xkb-data, zlib1g, libopus0, pulseaudio-utils | pipewire-bin
 Recommends: libva2, libva-drm2, libdrm2
-Description: Open Remote Linux Host (Ubuntu 24.04 / X11)
+Description: Open Remote Linux Host (X11 or compatible Wayland)
  Remote desktop, file transfer, PTY terminal, clipboard, audio, and port
- forwarding host daemon for Linux X11 sessions. Bundles LGPL FFmpeg shared
+ forwarding host daemon for Linux desktop sessions. Bundles LGPL FFmpeg shared
  libraries with VAAPI, NVENC, and OpenH264 software encoding fallback.
 EOF
 

@@ -48,14 +48,25 @@ SDK 根目录应包含 `include/`、`licenses/` 和 `bin/`，其中 `bin/` 下�
 
 ## Linux x64
 
-请在 x86-64 Linux 上构建，被控端使用 X11。准备 Flutter Linux 工具链、C++20 编译器、CMake、Make、pkg-config、Python 3、dpkg、Git、curl、patch、tar 和 xz。在 Debian 或 Ubuntu 上，还需要 zlib、VA-API、DRM、GTK 3、epoxy、Opus、X11、Xext、Xdamage、Xrandr、Xtst 和 Xfixes 的开发包。NASM 和 patchelf 可选。
+请在 x86-64 Linux 上构建。准备 Flutter Linux 工具链、C++20 编译器、CMake、Make、pkg-config、Python 3、dpkg、Git、curl、patch、tar 和 xz。在 Debian 或 Ubuntu 上，还需要 zlib、VA-API、DRM、GTK 3、epoxy、Opus、X11、Xext、Xdamage、Xrandr、Xtst 和 Xfixes 的开发包。NASM 和 patchelf 可选。
 
 ```bash
 ./scripts/build-linux-ffmpeg.sh "$PWD/.build/linux-ffmpeg"
 FFMPEG_DIR="$PWD/.build/linux-ffmpeg/out" ./scripts/package-linux-app.sh
 ```
 
-第一条命令会在工作目录内生成 `out/{include,lib,licenses}` 和 `ffmpeg-linux-amd64.tar.gz`。也可以直接将 `FFMPEG_DIR` 指向预编译 SDK 的解压根目录。打包脚本会编译 Go 传输程序和 X11 被控进程，运行 CTest，并将共享库与应用一起打包到 `.build/linux-app-dist/`。只打包被控端时，使用相同环境变量运行 `scripts/package-linux-host.sh`。
+第一条命令会在工作目录内生成 `out/{include,lib,licenses}` 和 `ffmpeg-linux-amd64.tar.gz`。也可以直接将 `FFMPEG_DIR` 指向预编译 SDK 的解压根目录。打包脚本会编译 Go 传输程序和 Linux 被控进程，运行 CTest，并将共享库与应用一起打包到 `.build/linux-app-dist/`。只打包被控端时，使用相同环境变量运行 `scripts/package-linux-host.sh`。
+
+Wayland 被控端还需要 `libwayland-dev`（≥ 1.20）、`libwayland-bin` 和 `libxkbcommon-dev`。构建时缺少这些依赖会退回仅支持 X11 的版本，也可以显式指定 `-DOPENREMOTE_WAYLAND=OFF`。无需 Flutter 的命令行被控端可用下方的打包命令构建。安装命令行版后再运行探测命令。
+
+在已登录的图形会话中运行 `open-remote host probe`。Wayland 可用时，输出中的 `wayland` 为 true，且 `codecs` 非空。探测只检查协议、显示器和编码器，不截屏、不模拟输入。使用用户服务时，用户管理器需要拿到本次会话的 `WAYLAND_DISPLAY` 和 `XDG_RUNTIME_DIR`。
+
+此实现针对 niri 26.04，要求合成器提供 wl_output v4、wlr-screencopy、wlr-virtual-pointer v2 和 virtual-keyboard。它使用合成器直接开放的接口，不会弹出门户选屏窗口。请只向可信设备授权。仅观看时不启用虚拟输入。暂不支持只提供门户的桌面、旋转屏幕、Wayland 剪贴板同步或美式键盘布局以外的直接文本输入。断开选中的屏幕后不会自动共享其他屏幕。
+
+```bash
+FFMPEG_DIR="$PWD/.build/linux-ffmpeg/out" bash scripts/package-linux-host.sh
+open-remote host probe
+```
 
 分发包含 FFmpeg 的安装包前，请查阅[再分发检查清单](open-source-release.md)。
 

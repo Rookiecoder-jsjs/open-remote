@@ -4,7 +4,7 @@
 # Third-party materials retain their own licenses. See THIRD_PARTY.md.
 
 [Unit]
-Description=Open Remote Linux Host (X11)
+Description=Open Remote Linux Host (X11 or Wayland)
 Documentation=https://github.com/pepedd864/open-remote
 After=graphical-session.target network-online.target
 Wants=network-online.target

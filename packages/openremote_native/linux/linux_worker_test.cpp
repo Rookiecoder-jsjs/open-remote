@@ -133,6 +133,31 @@ void TestFfmpegHelpers() {
   CHECK(StartsWithParameterSets(hevc_vps, sizeof(hevc_vps), true));
 }
 
+void TestDesktopSelection() {
+  setenv("XDG_SESSION_TYPE", "wayland", 1);
+  setenv("WAYLAND_DISPLAY", "/dev/null/openremote-missing", 1);
+  unsetenv("WAYLAND_SOCKET");
+  setenv("DISPLAY", ":0", 1);
+  CHECK(IsWaylandSession());
+  auto capture = CreateCapture();
+  CHECK(!capture || capture->capture_name().starts_with("Wayland"));
+  CHECK(!capture || !capture->Open());
+  auto input = CreateInput();
+  CHECK(!input || !input->Start());
+  if (input) {
+    input->ReleaseAll();
+    input->Stop();
+  }
+  unsetenv("XDG_SESSION_TYPE");
+  CHECK(IsWaylandSession());
+  setenv("XDG_SESSION_TYPE", "x11", 1);
+  CHECK(!IsWaylandSession());
+  CHECK(CreateCapture()->capture_name() == "X11");
+  unsetenv("XDG_SESSION_TYPE");
+  unsetenv("WAYLAND_DISPLAY");
+  CHECK(!IsWaylandSession());
+}
+
 void TestDisplaySanitize() {
   CHECK(SanitizeDisplayId("Virtual-1", 0) == "Virtual-1");
   CHECK(SanitizeDisplayId("HDMI:0/1", 0) == "HDMI_0_1");
@@ -148,6 +173,7 @@ int main() {
   TestCursorPng();
   TestFfmpegHelpers();
   TestDisplaySanitize();
+  TestDesktopSelection();
   std::printf("linux_worker_test: all assertions passed\n");
   return 0;
 }

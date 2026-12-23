@@ -14,7 +14,7 @@
 
 namespace openremote_linux {
 
-class X11Input {
+class X11Input final : public DesktopInput {
  public:
   X11Input();
   ~X11Input();
@@ -22,18 +22,20 @@ class X11Input {
   X11Input(const X11Input&) = delete;
   X11Input& operator=(const X11Input&) = delete;
 
-  bool Start(const std::string& display_name = {});
-  void Stop();
+  bool Start(const std::string& display_name = {}) override;
+  void Stop() override;
 
-  void SetMonitor(const MonitorInfo& monitor);
-  void SetEnabled(bool enabled);
-  void Handle(const JsonObject& input);
-  void ReleaseAll();
+  void SetMonitor(const MonitorInfo& monitor) override;
+  void SetEnabled(bool enabled) override;
+  void Handle(const JsonObject& input) override;
+  void ReleaseAll() override;
 
  private:
   struct Impl;
   Impl* impl_ = nullptr;
 };
+
+std::vector<uint32_t> DecodeUtf8(const std::string& utf8);
 
 // Pure helpers exposed for unit tests.
 uint32_t BrowserCodeToX11KeySym(const std::string& code);
