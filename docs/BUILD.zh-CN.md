@@ -65,6 +65,10 @@ Wayland 被控端还需要 `libwayland-dev`（≥ 1.20）、`libwayland-bin` 和
 
 在已登录的图形会话中运行 `open-remote host probe`。Wayland 可用时，输出中的 `wayland` 为 true，且 `codecs` 非空。探测只检查协议、显示器和编码器，不截屏、不模拟输入。使用用户服务时，用户管理器需要拿到本次会话的 `WAYLAND_DISPLAY` 和 `XDG_RUNTIME_DIR`。
 
+Wayland 采集默认探测 DMA-BUF 构建依赖。Debian 可安装 `wayland-protocols`（需含 stable/linux-dmabuf）、`libgbm-dev`、`libegl-dev`、`libgles-dev`、`libdrm-dev` 和 `libva-dev`。需要 wlr-screencopy v3、可导入的线性缓冲区和 VAAPI。条件不满足时沿用共享内存。用 `-DOPENREMOTE_DMABUF=OFF` 禁用构建，或在启动客户端前设置 `OPENREMOTE_DMABUF=0` 做对照。实际使用情况看被控端日志中 `linux-video` 的 `dma` 帧数。
+
+图形版的 Go 助手、原生 worker 和 Flutter 界面需配套更新。自动模式协商 H.265 或 H.264。手动真彩 4:4:4 默认不编译。单独构建原生 worker 时，可安装 `libx265-dev` 并给 CMake 传入 `-DOPENREMOTE_X265_444=ON`。运行时需要与头文件 ABI 匹配的系统 x265，且对端必须支持相应 HEVC 档次。它使用 CPU，可能降低帧率。不要将 x265 编入项目的 LGPL FFmpeg SDK。
+
 此实现针对 niri 26.04，要求合成器提供 wl_output v4、wlr-screencopy、wlr-virtual-pointer v2 和 virtual-keyboard。它使用合成器直接开放的接口，不会弹出门户选屏窗口。请只向可信设备授权。仅观看时不启用虚拟输入。暂不支持只提供门户的桌面、旋转屏幕、Wayland 剪贴板同步或美式键盘布局以外的直接文本输入。断开选中的屏幕后不会自动共享其他屏幕。
 
 ```bash

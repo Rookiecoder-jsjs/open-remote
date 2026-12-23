@@ -24,6 +24,9 @@ constexpr int VaapiRateDelayMs(int current, int target) {
   return 750;
 }
 
+struct FrameTiming;
+struct DmaImage;
+
 struct EncoderProbeResult {
   bool ffmpeg_loaded = false;
   std::string ffmpeg_dir;
@@ -47,7 +50,7 @@ class LinuxFfmpegEncoder {
   // For H.264 tries VAAPI -> NVENC -> libopenh264 unless OPENREMOTE_LINUX_ENCODER
   // forces one of: vaapi, nvenc, openh264. For HEVC tries hevc_vaapi.
   static std::unique_ptr<LinuxFfmpegEncoder> Open(int src_w, int src_h, int out_w, int out_h,
-                                                  int fps, int bitrate, bool hevc);
+                                                  int fps, int bitrate, bool hevc, bool color444 = false);
 
   ~LinuxFfmpegEncoder();
 
@@ -57,7 +60,10 @@ class LinuxFfmpegEncoder {
   int width() const;
   int height() const;
 
-  bool EncodeBGRA(const uint8_t* bgra, int stride, int64_t pts, bool force_idr, const Output& output);
+  bool EncodeBGRA(const uint8_t* bgra, int stride, int64_t pts, bool force_idr, const Output& output,
+                  const DmaImage* dma = nullptr, FrameTiming* timing = nullptr,
+                  bool refine = false, bool idle = false);
+  std::string dma_device() const;
   // VAAPI changes are staged until the next EncodeBGRA returns a decodable IDR.
   // Check bitrate() after encoding before acknowledging a staged target.
   bool SetBitrate(int bitrate);
@@ -69,6 +75,7 @@ class LinuxFfmpegEncoder {
   explicit LinuxFfmpegEncoder(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
   std::unique_ptr<Impl> pending_;
+  std::unique_ptr<Impl> still_;
 };
 
 // Exposed for unit tests.

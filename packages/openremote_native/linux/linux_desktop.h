@@ -24,13 +24,22 @@ struct MonitorInfo {
   int refresh_millihz = 60000;
 };
 
+struct DmaImage {
+  int fd = -1;
+  uint32_t format = 0, stride = 0, width = 0, height = 0;
+  uint64_t modifier = 0;
+  bool flipped = false;
+};
+
 struct CapturedFrame {
+  DmaImage dma;
   int width = 0;
   int height = 0;
   int stride = 0;
   std::vector<uint8_t> bgra;
-  // Wayland lends the completed SHM surface until the next capture operation.
-  // Only the synchronous encoder may read it. X11 owns its writable storage.
+  // The previous Wayland slot stays readable through the next successful
+  // Grab. Its consumer must finish before requesting a third frame.
+  double capture_ms = -1;
   const uint8_t* borrowed = nullptr;
   const uint8_t* pixels() const { return borrowed ? borrowed : bgra.data(); }
   void Borrow(const uint8_t* base, int w, int h, int pitch, bool inverted) {
@@ -49,6 +58,7 @@ class DesktopCapture {
   virtual std::vector<MonitorInfo> Monitors() = 0;
   virtual bool SelectMonitor(const std::string& id) = 0;
   virtual MonitorInfo ActiveMonitor() const = 0;
+  virtual void SetDmaDevice(const std::string&) {}
   virtual bool WaitForDamage(int timeout_ms, bool* layout_changed,
                              bool draw_cursor, bool force) = 0;
   virtual bool Grab(CapturedFrame& out_frame, bool draw_cursor) = 0;

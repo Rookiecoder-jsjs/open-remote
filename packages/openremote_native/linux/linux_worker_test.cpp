@@ -7,6 +7,7 @@
 // cursor PNG encoding, display ID sanitization, FFmpeg aspect/NAL helpers).
 #include "linux_ffmpeg.h"
 #include "linux_nv12.h"
+#include "linux_pipeline.h"
 #include "linux_json.h"
 #include "linux_x11_capture.h"
 #include "linux_x11_cursor.h"
@@ -204,6 +205,35 @@ void TestBorrowedNV12() {
   }
 }
 
+void TestEncodeLane() {
+  int submitted = 0;
+  {
+    EncodeLane lane;
+    for (int i=0; i<256; ++i) {
+      lane.Submit([&,i] { CHECK(submitted == i); ++submitted; });
+    }
+  }
+  CHECK(submitted == 256);
+}
+
+void TestSoftwareColor() {
+#ifdef OPENREMOTE_X265_444
+  if (!std::getenv("OPENREMOTE_TEST_444")) return;
+  auto enc = LinuxFfmpegEncoder::Open(256,256,256,256,60,4000000,true,true);
+  CHECK(enc && !enc->hardware());
+  std::vector<uint8_t> pixels(256*256*4,120);
+  int count = 0;
+  auto check = [&](const uint8_t* p, size_t size, bool key) {
+    CHECK(key && StartsWithParameterSets(p,size,true));
+    ++count;
+  };
+  CHECK(enc->EncodeBGRA(pixels.data(),1024,0,true,check));
+  CHECK(enc->SetBitrate(2000000));
+  CHECK(enc->EncodeBGRA(pixels.data(),1024,1500,true,check));
+  CHECK(count == 2);
+#endif
+}
+
 void TestVaapiRateChange() {
   CHECK(VaapiRateDelayMs(10000000, 2000000) < VaapiRateDelayMs(10000000, 50000000));
   CHECK(VaapiRateDelayMs(10000000, 10200000) > VaapiRateDelayMs(10000000, 50000000));
@@ -230,9 +260,12 @@ void TestVaapiRateChange() {
     CHECK(enc->SetBitrate(4000000));
     CHECK(enc->EncodeBGRA(pixels.data(), width * 4, 4500, false, check_key));
     CHECK(enc->bitrate() == 4000000 && frames == 3);
+    CHECK(enc->EncodeBGRA(pixels.data(),width*4,4800,false,check_key,nullptr,nullptr,true,true));
+    // The first motion frame must reset references after the still picture.
+    CHECK(enc->EncodeBGRA(pixels.data(),width*4,5200,false,check_key));
     CHECK(enc->SetBitrate(800000));
     CHECK(enc->EncodeBGRA(pixels.data(), width * 4, 6000, false, check_key));
-    CHECK(enc->bitrate() == 800000 && frames == 4);
+    CHECK(enc->bitrate() == 800000 && frames == 6);
   }
 }
 
@@ -251,6 +284,8 @@ int main() {
   TestCursorPng();
   TestFfmpegHelpers();
   TestBorrowedNV12();
+  TestEncodeLane();
+  TestSoftwareColor();
   TestVaapiRateChange();
   TestDisplaySanitize();
   TestDesktopSelection();

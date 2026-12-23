@@ -65,6 +65,10 @@ For experimental Wayland hosting install `libwayland-dev` (≥ 1.20), `libwaylan
 
 Run `open-remote host probe` in the logged-in graphical session. Check for `wayland: true` and a nonempty codec list. The probe checks protocols, outputs and encoders without capturing pixels or sending input. User services need the session's `WAYLAND_DISPLAY` and `XDG_RUNTIME_DIR`.
 
+Wayland builds detect DMA-BUF dependencies by default. On Debian these are `wayland-protocols` (with stable/linux-dmabuf), `libgbm-dev`, `libegl-dev`, `libgles-dev`, `libdrm-dev` and `libva-dev`. This path requires wlr-screencopy v3, an importable linear buffer and VAAPI. Otherwise capture uses shared memory. Set `-DOPENREMOTE_DMABUF=OFF` at build time or launch with `OPENREMOTE_DMABUF=0` for a comparison. The `dma` count on each `linux-video` log line reports frames actually processed through DMA-BUF.
+
+Upgrade the Go helper, worker and Flutter desktop application together. Automatic selection negotiates H.265 or H.264. For optional manual HEVC 4:4:4, install `libx265-dev` and pass `-DOPENREMOTE_X265_444=ON` when building the native worker directly. This CPU encoder requires a matching system x265 ABI and a compatible viewer. It may reduce frame rate. Keep x265 out of the LGPL FFmpeg SDK.
+
 Tested on nested niri 26.04. Requires wl_output v4, wlr-screencopy, wlr-virtual-pointer v2 and virtual-keyboard. These direct compositor interfaces do not display a portal picker. Only authorize trusted peers. View-only sessions do not enable virtual input. Portal-only desktops, rotated screens, Wayland clipboard sync and text outside the US keymap are unsupported. Unplugging the selected output never switches sharing to another monitor automatically.
 
 ```bash

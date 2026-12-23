@@ -108,6 +108,13 @@ if command -v dpkg-deb >/dev/null 2>&1; then
   install -m 0644 "$ROOT/deploy/linux/open-remote-host.service" "$DEB_ROOT/usr/lib/systemd/user/open-remote-host.service"
   install -m 0644 "$ROOT/deploy/linux/THIRD_PARTY_LICENSES.txt" "$DEB_ROOT/usr/share/doc/open-remote-linux-host/THIRD_PARTY_LICENSES.txt"
 
+  # The optional GPU converter directly links these system libraries.
+  gpu_deps=""
+  if readelf -d "$WORKER_PATH" | grep -F "libgbm.so." >/dev/null; then
+    gpu_deps=", libgbm1, libegl1, libgles2, libva2, libdrm2"
+  fi
+  va_recommends="libva2, libva-drm2, libdrm2"
+  if [ -n "$gpu_deps" ]; then va_recommends="libva-drm2"; fi
   cat > "$DEB_ROOT/DEBIAN/control" <<EOF
 Package: open-remote-linux-host
 Version: ${DEB_VERSION}
@@ -115,8 +122,8 @@ Section: net
 Priority: optional
 Architecture: amd64
 Maintainer: Open Remote Maintainers <maintainers@openremote.local>
-Depends: libc6, libstdc++6, libx11-6, libxext6, libxdamage1, libxrandr2, libxtst6, libxfixes3, libwayland-client0, libxkbcommon0, xkb-data, zlib1g, libopus0, pulseaudio-utils | pipewire-bin
-Recommends: libva2, libva-drm2, libdrm2
+Depends: libc6, libstdc++6, libx11-6, libxext6, libxdamage1, libxrandr2, libxtst6, libxfixes3, libwayland-client0, libxkbcommon0, xkb-data, zlib1g, libopus0, pulseaudio-utils | pipewire-bin$gpu_deps
+Recommends: $va_recommends
 Description: Open Remote Linux Host (X11 or compatible Wayland)
  Remote desktop, file transfer, PTY terminal, clipboard, audio, and port
  forwarding host daemon for Linux desktop sessions. Bundles LGPL FFmpeg shared

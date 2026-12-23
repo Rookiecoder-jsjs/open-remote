@@ -109,3 +109,32 @@ if(OPENREMOTE_WAYLAND)
 endif()
 target_link_libraries(open-remote-linux-worker PRIVATE linux_desktop)
 target_link_libraries(linux_worker_test PRIVATE linux_desktop)
+
+option(OPENREMOTE_X265_444 "Allow local system x265 for manual HEVC 4:4:4" OFF)
+if(OPENREMOTE_X265_444)
+  find_path(X265_HEADERS x265.h REQUIRED)
+  foreach(target open-remote-linux-worker linux_worker_test)
+    target_compile_definitions(${target} PRIVATE OPENREMOTE_X265_444=1)
+    target_include_directories(${target} PRIVATE ${X265_HEADERS})
+  endforeach()
+endif()
+
+# Optional. A missing driver, GPU format or compositor capability uses SHM.
+option(OPENREMOTE_DMABUF "Enable Wayland DMA-BUF to VAAPI conversion" ON)
+if(OPENREMOTE_DMABUF AND OPENREMOTE_WAYLAND AND WAYLAND_FOUND AND WAYLAND_SCANNER AND OPENREMOTE_FFMPEG_SDK)
+  pkg_check_modules(GPU IMPORTED_TARGET gbm egl glesv2 libdrm)
+  find_path(VA_HEADERS va/va.h)
+  find_library(VA_LIB NAMES va libva.so.2)
+  find_file(DMABUF_XML linux-dmabuf-v1.xml PATH_SUFFIXES share/wayland-protocols/stable/linux-dmabuf)
+  if(GPU_FOUND AND VA_HEADERS AND VA_LIB AND DMABUF_XML)
+    add_custom_command(OUTPUT linux-dmabuf.h linux-dmabuf.c
+      COMMAND "${WAYLAND_SCANNER}" client-header "${DMABUF_XML}" linux-dmabuf.h
+      COMMAND "${WAYLAND_SCANNER}" private-code "${DMABUF_XML}" linux-dmabuf.c
+      DEPENDS "${DMABUF_XML}" VERBATIM)
+    target_sources(linux_desktop PRIVATE linux-dmabuf.h linux-dmabuf.c linux_dma.cpp)
+    target_include_directories(linux_desktop PRIVATE "${VA_HEADERS}")
+    target_compile_definitions(linux_desktop PUBLIC OPENREMOTE_DMABUF=1)
+    target_link_libraries(linux_desktop PUBLIC PkgConfig::GPU "${VA_LIB}")
+    message(STATUS "Wayland DMA-BUF / VAAPI enabled")
+  endif()
+endif()

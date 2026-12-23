@@ -43,6 +43,16 @@ local notices under About → Licenses and credits. The command
 - Linux also uses the system's X.Org libraries, zlib, libva, libdrm and, in the GUI,
   libpulse and the [Avahi](https://avahi.org/) client and GLib libraries (LGPL-2.1-or-later) for LAN discovery. See the platform notices linked above.
 
+- Optional Linux GPU conversion uses the system's [Mesa GBM](https://www.mesa3d.org/),
+  [EGL and GLES](https://gitlab.freedesktop.org/glvnd/libglvnd),
+  [libva](https://github.com/intel/libva) and the linux-dmabuf protocol from
+  [wayland-protocols](https://gitlab.freedesktop.org/wayland/wayland-protocols)
+  (MIT-style notices supplied by the respective projects).
+- The optional Linux HEVC 4:4:4 build loads the system
+  [x265](https://bitbucket.org/multicoreware/x265_git/) library (GPL-2.0-or-later).
+  It is disabled by default and is separate from the LGPL FFmpeg SDK.
+  No x265 source or binaries are bundled.
+
 ## Separately licensed integrations
 
 - Android barcode scanning via mobile_scanner uses [Google ML Kit](https://developers.google.com/ml-kit/terms).

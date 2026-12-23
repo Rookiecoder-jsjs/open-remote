@@ -4,7 +4,12 @@
 // Third-party materials retain their own licenses. See THIRD_PARTY.md.
 
 #include "linux_ffmpeg.h"
+#include "linux_pipeline.h"
+#include "linux_desktop.h"
 #include "linux_nv12.h"
+#ifdef OPENREMOTE_X265_444
+#include "linux_x265.h"
+#endif
 
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -30,6 +35,9 @@ extern "C" {
 #include <libavutil/error.h>
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
+#ifdef OPENREMOTE_DMABUF
+#include <libavutil/hwcontext_vaapi.h>
+#endif
 #include <libavutil/imgutils.h>
 #include <libavutil/log.h>
 #include <libavutil/opt.h>
@@ -38,6 +46,9 @@ extern "C" {
 #endif
 
 namespace openremote_linux {
+#ifdef OPENREMOTE_DMABUF
+bool DmaToVa(const std::string&,const DmaImage&,void*,uint32_t,int,int);
+#endif
 
 bool StartsWithParameterSets(const uint8_t* data, size_t size, bool hevc) {
   for (size_t i = 0; i + 3 < size; ++i) {
@@ -250,8 +261,11 @@ bool ContainsIDR(const uint8_t* data, size_t size, bool hevc) {
 }  // namespace
 
 struct LinuxFfmpegEncoder::Impl {
-  enum class Backend { None, Vaapi, Nvenc, OpenH264 };
+  enum class Backend { None, Vaapi, Nvenc, OpenH264, X265 };
 
+#ifdef OPENREMOTE_X265_444
+  Software444 software;
+#endif
   FfmpegApi api;
   Backend kind = Backend::None;
   bool hevc = false;
@@ -333,7 +347,7 @@ struct LinuxFfmpegEncoder::Impl {
     ctx->color_range = AVCOL_RANGE_MPEG;
   }
 
-  bool TryOpenVaapi() {
+  bool TryOpenVaapi(bool still = false) {
     const char* name = hevc ? "hevc_vaapi" : "h264_vaapi";
     const AVCodec* enc = api.avcodec_find_encoder_by_name(name);
     if (!enc) return false;
@@ -370,6 +384,10 @@ struct LinuxFfmpegEncoder::Impl {
           codec->profile = AV_PROFILE_HEVC_MAIN;
         }
         AVDictionary* opts = nullptr;
+        if (still) {
+          codec->bit_rate = codec->rc_max_rate = codec->rc_buffer_size = 0;
+          api.av_dict_set(&opts, "qp", "20", 0);
+        }
         if (rc_mode && *rc_mode) api.av_dict_set(&opts, "rc_mode", rc_mode, 0);
         api.av_dict_set(&opts, "async_depth", "1", 0);
         if (!hevc) api.av_dict_set(&opts, "aud", "0", 0);
@@ -378,7 +396,7 @@ struct LinuxFfmpegEncoder::Impl {
         return rc >= 0;
       };
 
-      if (open_attempt("CBR") || open_attempt("VBR") || open_attempt(nullptr)) {
+      if (still ? open_attempt("CQP") : (open_attempt("CBR") || open_attempt("VBR") || open_attempt(nullptr))) {
         if (!InitSwsAndBuffers(AV_PIX_FMT_NV12)) {
           CloseCodec();
           continue;
@@ -479,7 +497,7 @@ struct LinuxFfmpegEncoder::Impl {
     return true;
   }
 
-  bool Open(int sw, int sh, int ow, int oh, int target_fps, int target_bitrate, bool use_hevc) {
+  bool Open(int sw, int sh, int ow, int oh, int target_fps, int target_bitrate, bool use_hevc, bool color444) {
     src_w = sw;
     src_h = sh;
     out_w = std::max(2, ow & ~1);
@@ -492,6 +510,18 @@ struct LinuxFfmpegEncoder::Impl {
       return false;
     }
 
+    if (color444) {
+#ifdef OPENREMOTE_X265_444
+      if (!hevc || !software.Open(out_w, out_h, fps, bitrate) ||
+          !InitSwsAndBuffers(AV_PIX_FMT_YUV444P)) return false;
+      kind = Backend::X265;
+      backend_id = "x265";
+      display_name = "H.265 4:4:4 (x265 CPU)";
+      return true;
+#else
+      return false;
+#endif
+    }
     const std::string pref = RequestedEncoder();
     if (hevc) {
       if (TryOpenVaapi()) {
@@ -551,6 +581,13 @@ struct LinuxFfmpegEncoder::Impl {
   bool SetBitrate(int target) {
     target = std::clamp(target, 300000, 100000000);
     if (target == bitrate) return true;
+#ifdef OPENREMOTE_X265_444
+    if (kind == Backend::X265) {
+      if (!software.SetRate(target)) return false;
+      bitrate = target;
+      return true;
+    }
+#endif
     if (!codec) {
       bitrate = target;
       return false;
@@ -576,28 +613,55 @@ struct LinuxFfmpegEncoder::Impl {
     return false;
   }
 
-  bool EncodeBGRA(const uint8_t* bgra, int stride, int64_t pts, bool force_idr, const Output& output) {
-    if (!codec || !sws || !sw_frame || !packet) return false;
-    if (api.av_frame_make_writable(sw_frame) < 0) return false;
-
-    if (!bgra || (stride > -4LL * src_w && stride < 4LL * src_w)) return false;
-    if (sw_fmt != AV_PIX_FMT_NV12 || src_w != out_w || src_h != out_h ||
-        !nv12::Convert(bgra, stride, src_w, src_h, sw_frame->data[0], sw_frame->linesize[0],
-                       sw_frame->data[1], sw_frame->linesize[1])) {
-      const uint8_t* src_slices[4] = {bgra};
-      const int src_strides[4] = {stride};
-      if (api.sws_scale(sws, src_slices, src_strides, 0, src_h,
-                        sw_frame->data, sw_frame->linesize) != out_h) return false;
-    }
-
+  bool EncodeBGRA(const uint8_t* bgra, int stride, int64_t pts, bool force_idr, const Output& output,
+                  const DmaImage* dma, FrameTiming* timing) {
+    if ((!codec && kind != Backend::X265) || !sws || !sw_frame || !packet) return false;
+    const auto start = FrameClock::now();
     AVFrame* submit = sw_frame;
-    if (kind == Backend::Vaapi) {
+    if (dma) {
+#ifdef OPENREMOTE_DMABUF
+      if (kind != Backend::Vaapi) return false;
       api.av_frame_unref(hw_frame);
       if (api.av_hwframe_get_buffer(hw_frames, hw_frame, 0) < 0) return false;
-      if (api.av_hwframe_transfer_data(hw_frame, sw_frame, 0) < 0) return false;
+      auto* device = reinterpret_cast<AVHWDeviceContext*>(hw_device->data);
+      auto* va = static_cast<AVVAAPIDeviceContext*>(device->hwctx);
+      if (!DmaToVa(vaapi_device,*dma,va->display,reinterpret_cast<uintptr_t>(hw_frame->data[3]),
+                   out_w,out_h)) return false;
       submit = hw_frame;
-    }
+      if (timing) timing->convert += ElapsedMs(start);
+#else
+      return false;
+#endif
+    } else {
+      if (api.av_frame_make_writable(sw_frame) < 0) return false;
 
+      if (!bgra || (stride > -4LL * src_w && stride < 4LL * src_w)) return false;
+      if (sw_fmt != AV_PIX_FMT_NV12 || src_w != out_w || src_h != out_h ||
+          !nv12::Convert(bgra, stride, src_w, src_h, sw_frame->data[0], sw_frame->linesize[0],
+                         sw_frame->data[1], sw_frame->linesize[1])) {
+        const uint8_t* src_slices[4] = {bgra};
+        const int src_strides[4] = {stride};
+        if (api.sws_scale(sws, src_slices, src_strides, 0, src_h,
+                          sw_frame->data, sw_frame->linesize) != out_h) return false;
+      }
+      if (timing) timing->convert += ElapsedMs(start);
+#ifdef OPENREMOTE_X265_444
+      if (kind == Backend::X265) {
+        const bool ok = software.Encode(sw_frame->data, sw_frame->linesize, pts,
+                                        force_idr || force_next_idr, output);
+        force_next_idr = !ok;
+        return ok;
+      }
+#endif
+      if (kind == Backend::Vaapi) {
+        const auto upload = FrameClock::now();
+        api.av_frame_unref(hw_frame);
+        if (api.av_hwframe_get_buffer(hw_frames, hw_frame, 0) < 0) return false;
+        if (api.av_hwframe_transfer_data(hw_frame, sw_frame, 0) < 0) return false;
+        submit = hw_frame;
+        if (timing) timing->upload += ElapsedMs(upload);
+      }
+    }
     const bool idr = force_idr || force_next_idr;
     submit->pts = pts;
     submit->pict_type = idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
@@ -705,13 +769,23 @@ EncoderProbeResult LinuxFfmpegEncoder::Probe() {
     result.h264_hardware = false;
     result.codecs.push_back("h264");
   }
+#ifdef OPENREMOTE_X265_444
+  if (!result.codecs.empty()) {
+    auto trial = Open(128, 128, 128, 128, 30, 1000000, true, true);
+    std::vector<uint8_t> bgra(128*128*4);
+    if (trial) trial->EncodeBGRA(bgra.data(), 512, 0, true, [&](const uint8_t* p, size_t n, bool key) {
+      if (key && StartsWithParameterSets(p,n,true) && ContainsIDR(p,n,true))
+        result.codecs.push_back("h265-444");
+    });
+  }
+#endif
   return result;
 }
 
 std::unique_ptr<LinuxFfmpegEncoder> LinuxFfmpegEncoder::Open(int src_w, int src_h, int out_w, int out_h,
-                                                             int fps, int bitrate, bool hevc) {
+                                                             int fps, int bitrate, bool hevc, bool color444) {
   auto state = std::make_unique<Impl>();
-  if (!state->Open(src_w, src_h, out_w, out_h, fps, bitrate, hevc)) return nullptr;
+  if (!state->Open(src_w, src_h, out_w, out_h, fps, bitrate, hevc, color444)) return nullptr;
   return std::unique_ptr<LinuxFfmpegEncoder>(new LinuxFfmpegEncoder(std::move(state)));
 }
 
@@ -722,7 +796,38 @@ bool LinuxFfmpegEncoder::hardware() const {
 }
 int LinuxFfmpegEncoder::width() const { return impl_->out_w; }
 int LinuxFfmpegEncoder::height() const { return impl_->out_h; }
-bool LinuxFfmpegEncoder::EncodeBGRA(const uint8_t* bgra, int stride, int64_t pts, bool force_idr, const Output& output) {
+bool LinuxFfmpegEncoder::EncodeBGRA(const uint8_t* bgra, int stride, int64_t pts, bool force_idr, const Output& output,
+                                      const DmaImage* dma, FrameTiming* timing, bool refine, bool idle) {
+  // One rate-bounded high-quality intra picture after a motion burst.
+  // Keep its references for idle heartbeats. Never feed those references
+  // to the motion encoder, or publish a trial that exceeds its budget.
+  if (still_ && (!idle || force_idr || pending_)) still_.reset();
+  if (refine && !pending_ && !force_idr && !still_ && uses_vaapi() && impl_->bitrate >= 2000000) {
+    auto trial = std::make_unique<Impl>();
+    trial->src_w = impl_->src_w; trial->src_h = impl_->src_h;
+    trial->out_w = impl_->out_w; trial->out_h = impl_->out_h;
+    trial->fps = impl_->fps;
+    trial->bitrate = impl_->bitrate;
+    trial->hevc = impl_->hevc;
+    if (trial->api.Load() && trial->TryOpenVaapi(true)) still_ = std::move(trial);
+  }
+  if (still_) {
+    bool sent = false;
+    const bool first = still_->force_next_idr;
+    const size_t budget = std::min(512000, impl_->bitrate / 64);
+    still_->EncodeBGRA(bgra,stride,pts,first,[&](const uint8_t* data,size_t size,bool key) {
+      if (sent || size > budget || (first && (!key || !StartsWithParameterSets(data,size,impl_->hevc) ||
+          !ContainsIDR(data,size,impl_->hevc)))) return;
+      sent = true;
+      output(data,size,key);
+      if (first) std::fprintf(stderr,"linux-video still bytes=%zu\n",size);
+    },dma,timing);
+    if (sent) {
+      impl_->force_next_idr = true;
+      return true;
+    }
+    still_.reset();
+  }
   if (pending_) {
     // Keep the previous encoder and its references intact until a complete
     // independent first picture is available. Never send a failed trial.
@@ -734,15 +839,22 @@ bool LinuxFfmpegEncoder::EncodeBGRA(const uint8_t* bgra, int stride, int64_t pts
         accepted = true;
         output(data, size, true);
       }
-    });
+    },dma,timing);
     if (accepted) {
       impl_ = std::move(trial);
       return true;
     }
   }
-  return impl_->EncodeBGRA(bgra, stride, pts, force_idr, output);
+  return impl_->EncodeBGRA(bgra, stride, pts, force_idr, output,dma,timing);
 }
 
+std::string LinuxFfmpegEncoder::dma_device() const {
+#ifdef OPENREMOTE_DMABUF
+  const char* opt = std::getenv("OPENREMOTE_DMABUF");
+  if (uses_vaapi() && (!opt || std::string_view(opt)!="0")) return impl_->vaapi_device;
+#endif
+  return {};
+}
 int LinuxFfmpegEncoder::bitrate() const { return impl_->bitrate; }
 bool LinuxFfmpegEncoder::uses_vaapi() const { return impl_->kind == Impl::Backend::Vaapi; }
 
@@ -773,13 +885,14 @@ struct LinuxFfmpegEncoder::Impl {
 };
 
 EncoderProbeResult LinuxFfmpegEncoder::Probe() { return {}; }
-std::unique_ptr<LinuxFfmpegEncoder> LinuxFfmpegEncoder::Open(int, int, int, int, int, int, bool) { return nullptr; }
+std::unique_ptr<LinuxFfmpegEncoder> LinuxFfmpegEncoder::Open(int, int, int, int, int, int, bool, bool) { return nullptr; }
 const std::string& LinuxFfmpegEncoder::backend() const { return impl_->empty; }
 const std::string& LinuxFfmpegEncoder::display_name() const { return impl_->empty; }
 bool LinuxFfmpegEncoder::hardware() const { return false; }
 int LinuxFfmpegEncoder::width() const { return 0; }
 int LinuxFfmpegEncoder::height() const { return 0; }
-bool LinuxFfmpegEncoder::EncodeBGRA(const uint8_t*, int, int64_t, bool, const Output&) { return false; }
+bool LinuxFfmpegEncoder::EncodeBGRA(const uint8_t*, int, int64_t, bool, const Output&, const DmaImage*, FrameTiming*, bool, bool) { return false; }
+std::string LinuxFfmpegEncoder::dma_device() const { return {}; }
 bool LinuxFfmpegEncoder::SetBitrate(int) { return false; }
 int LinuxFfmpegEncoder::bitrate() const { return 0; }
 bool LinuxFfmpegEncoder::uses_vaapi() const { return false; }

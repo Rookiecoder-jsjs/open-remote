@@ -15,6 +15,14 @@ The Linux desktop GUI links the system Avahi client, common and GLib
 libraries (LGPL-2.1-or-later, https://avahi.org/) for multicast DNS service
 discovery. The distribution supplies the libraries and daemon separately.
 
+Optional Wayland DMA-BUF conversion uses system GBM (Mesa), EGL, GLES and
+libva libraries and the linux-dmabuf protocol from wayland-protocols.
+These components carry MIT-style licenses. See the system packages for
+their respective notices. An opt-in build for manual HEVC 4:4:4 encoding
+can load a separately installed x265 (MulticoreWare and contributors,
+GPL-2.0-or-later, https://bitbucket.org/multicoreware/x265_git/).
+This option is off by default. x265 is not part of the bundled FFmpeg SDK.
+
 ----------------------------------------------------------------------
 1. FFmpeg (8.1.4) — GNU Lesser General Public License v2.1 or later (LGPL-2.1+)
 ----------------------------------------------------------------------

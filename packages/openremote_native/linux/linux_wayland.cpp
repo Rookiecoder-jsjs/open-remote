@@ -7,6 +7,12 @@
 // capture queue with input, which must still work while a frame is pending.
 #include "linux_desktop.h"
 #include "linux_x11_input.h"  // Shared browser key, UTF-8 and wheel mappings.
+#ifdef OPENREMOTE_DMABUF
+#include "linux-dmabuf.h"
+#include <gbm.h>
+#include <drm_fourcc.h>
+#include <fcntl.h>
+#endif
 #include "virtual-keyboard.h"
 #include "wlr-screencopy.h"
 #include "wlr-virtual-pointer.h"
@@ -72,6 +78,10 @@ struct Connection {
   wl_display* display = nullptr;
   wl_registry* registry = nullptr;
   wl_shm* shm = nullptr;
+#ifdef OPENREMOTE_DMABUF
+  zwp_linux_dmabuf_v1* dmabuf = nullptr;
+  std::set<uint32_t> linear;
+#endif
   wl_seat* seat = nullptr;
   zwlr_screencopy_manager_v1* copy = nullptr;
   zwlr_virtual_pointer_manager_v1* pointers = nullptr;
@@ -85,6 +95,9 @@ struct Connection {
     if (pointers) zwlr_virtual_pointer_manager_v1_destroy(pointers);
     if (copy) zwlr_screencopy_manager_v1_destroy(copy);
     if (seat) wl_seat_destroy(seat);
+#ifdef OPENREMOTE_DMABUF
+    if (dmabuf) zwp_linux_dmabuf_v1_destroy(dmabuf);
+#endif
     if (shm) wl_shm_destroy(shm);
     if (registry) wl_registry_destroy(registry);
     if (display) wl_display_disconnect(display);
@@ -100,8 +113,20 @@ struct Connection {
     };
     bind(c.shm, wl_shm_interface, 1);
     bind(c.seat, wl_seat_interface, 1);
-    // v2 adds copy_with_damage while keeping the v1 SHM buffer handshake.
+#ifdef OPENREMOTE_DMABUF
+    if (!c.dmabuf && version >= 3 && !std::strcmp(name,"zwp_linux_dmabuf_v1")) {
+      bind(c.dmabuf, zwp_linux_dmabuf_v1_interface, 3);
+      static const zwp_linux_dmabuf_v1_listener formats = {
+        [](void*,auto*,uint32_t){},
+        [](void* data,auto*,uint32_t format,uint32_t hi,uint32_t lo) {
+          if (!hi && !lo) static_cast<Connection*>(data)->linear.insert(format);
+        }};
+      zwp_linux_dmabuf_v1_add_listener(c.dmabuf,&formats,&c);
+    }
+    bind(c.copy, zwlr_screencopy_manager_v1_interface, std::min(version, 3u));
+#else
     bind(c.copy, zwlr_screencopy_manager_v1_interface, std::min(version, 2u));
+#endif
     bind(c.pointers, zwlr_virtual_pointer_manager_v1_interface, 2);
     bind(c.keyboards, zwp_virtual_keyboard_manager_v1_interface, 1);
     if (version >= 4 && !std::strcmp(name, "wl_output")) {
@@ -202,9 +227,48 @@ struct ShmBuffer {
   }
 };
 
+#ifdef OPENREMOTE_DMABUF
+struct DmaSlot {
+  std::string device;
+  int node = -1;
+  gbm_device* gbm = nullptr;
+  gbm_bo* bo = nullptr;
+  wl_buffer* buffer = nullptr;
+  DmaImage image;
+  void Reset() {
+    if (buffer) wl_buffer_destroy(buffer);
+    if (image.fd >= 0) close(image.fd);
+    if (bo) gbm_bo_destroy(bo);
+    if (gbm) gbm_device_destroy(gbm);
+    if (node >= 0) close(node);
+    buffer = nullptr; image = {}; bo = nullptr; gbm = nullptr; node = -1;
+  }
+  ~DmaSlot() { Reset(); }
+  bool Prepare(const std::string& path, uint32_t fmt, uint32_t w, uint32_t h) {
+    if (buffer && device == path && image.width == w && image.height == h &&
+        image.format == fmt) return true;
+    Reset();
+    if (!w || !h || w > 16384 || h > 16384 || uint64_t(w)*h > 64*1024*1024 ||
+        (fmt != DRM_FORMAT_XRGB8888 && fmt != DRM_FORMAT_ARGB8888)) return false;
+    device = path;
+    node = open(path.c_str(), O_RDWR | O_CLOEXEC);
+    if (node < 0 || !(gbm = gbm_create_device(node))) return false;
+    const uint64_t modifier = DRM_FORMAT_MOD_LINEAR;
+    bo = gbm_bo_create_with_modifiers(gbm,w,h,fmt,&modifier,1);
+    if (!bo || gbm_bo_get_plane_count(bo)!=1 || gbm_bo_get_modifier(bo)!=DRM_FORMAT_MOD_LINEAR ||
+        gbm_bo_get_offset(bo,0)!=0) return false;
+    image = {gbm_bo_get_fd(bo),fmt,gbm_bo_get_stride(bo),w,h,DRM_FORMAT_MOD_LINEAR,false};
+    return image.fd >= 0;
+  }
+};
+#endif
+
 class Capture final : public DesktopCapture {
   Connection conn;
-  ShmBuffer shm;
+  ShmBuffer buffers[2];
+  unsigned slot = 0;
+  ShmBuffer& surface() { return buffers[slot]; }
+  double capture_ms = -1;
   std::string selected;
   MonitorInfo active;
   const std::string label = "Wayland wlr-screencopy";
@@ -216,13 +280,80 @@ class Capture final : public DesktopCapture {
   bool ready = false;
   bool inverted = false;
 
+  uint32_t format = 0, width = 0, height = 0, pitch = 0;
+#ifdef OPENREMOTE_DMABUF
+  DmaSlot gpu[2];
+  std::string device;
+  uint32_t dma_format = 0, dma_w = 0, dma_h = 0;
+  bool dma_sent = false, dma_failed = false;
+  zwp_linux_buffer_params_v1* params = nullptr;
+  void SetDmaDevice(const std::string& path) override {
+    if (path != device) { Cancel(); device = path; }
+  }
+#endif
+  void Copy(wl_buffer* target) {
+    if (conditional) zwlr_screencopy_frame_v1_copy_with_damage(request,target);
+    else zwlr_screencopy_frame_v1_copy(request,target);
+  }
+  void CopyShm() {
+    if (surface().Prepare(conn.shm, format, width, height, pitch)) Copy(surface().buffer);
+    else done = true;
+  }
+  void BuffersDone() {
+#ifdef OPENREMOTE_DMABUF
+    if (!device.empty() && !dma_failed && conn.dmabuf && conn.linear.count(dma_format)) {
+      auto& d = gpu[slot];
+      if (d.Prepare(device,dma_format,dma_w,dma_h)) {
+        if (d.buffer) { dma_sent = true; Copy(d.buffer); return; }
+        // Asynchronous creation lets the compositor reject an unsupported
+        // import without a fatal protocol error on the capture connection.
+        params = zwp_linux_dmabuf_v1_create_params(conn.dmabuf);
+        if (params) {
+          static const zwp_linux_buffer_params_v1_listener events = {
+            [](void* data,auto* params,wl_buffer* buffer) {
+              auto& c = *static_cast<Capture*>(data);
+              zwp_linux_buffer_params_v1_destroy(params);
+              c.params = nullptr;
+              c.gpu[c.slot].buffer = buffer;
+              c.dma_sent = true;
+              c.Copy(buffer);
+            },
+            [](void* data,auto* params) {
+              auto& c = *static_cast<Capture*>(data);
+              zwp_linux_buffer_params_v1_destroy(params);
+              c.params = nullptr;
+              c.dma_failed = true;
+              c.CopyShm();
+            }};
+          zwp_linux_buffer_params_v1_add_listener(params,&events,this);
+          zwp_linux_buffer_params_v1_add(params,d.image.fd,0,0,d.image.stride,0,0);
+          zwp_linux_buffer_params_v1_create(params,dma_w,dma_h,dma_format,0);
+          return;
+        }
+      }
+      dma_failed = true;
+    }
+#endif
+    CopyShm();
+  }
+
   void Cancel() {
     if (!request) return;
+#ifdef OPENREMOTE_DMABUF
+    if (params) { zwp_linux_buffer_params_v1_destroy(params); params=nullptr; }
+    if (!ready && dma_sent) {
+      if (done) dma_failed = true;
+      gpu[slot].Reset();
+    }
+    dma_sent = false;
+    dma_format = 0;
+#endif
+    width = height = pitch = 0;
     zwlr_screencopy_frame_v1_destroy(request);
     request = nullptr;
     // A cancelled request may still write to the old mapping on the server.
     // Allocate a different backing file for its successor.
-    if (!ready) shm.Reset();
+    if (!ready) surface().Reset();
     done = ready = false;
   }
 
@@ -235,24 +366,34 @@ class Capture final : public DesktopCapture {
     static const zwlr_screencopy_frame_v1_listener events = {
         [](void* data, auto* frame, uint32_t fmt, uint32_t w, uint32_t h, uint32_t stride) {
           auto& self = *static_cast<Capture*>(data);
-          if (!self.shm.Prepare(self.conn.shm, fmt, w, h, stride)) {
-            self.done = true;
-          } else if (self.conditional) {
-            zwlr_screencopy_frame_v1_copy_with_damage(frame, self.shm.buffer);
-          } else {
-            zwlr_screencopy_frame_v1_copy(frame, self.shm.buffer);
-          }
+          self.format = fmt; self.width = w; self.height = h; self.pitch = stride;
+          if (zwlr_screencopy_frame_v1_get_version(frame)<3) self.CopyShm();
         },
         [](void* data, auto*, uint32_t flags) {
           static_cast<Capture*>(data)->inverted = flags & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT;
         },
-        [](void* data, auto*, uint32_t, uint32_t, uint32_t) {
+        [](void* data, auto*, uint32_t hi, uint32_t lo, uint32_t ns) {
           auto& self = *static_cast<Capture*>(data);
+          // The protocol leaves the timebase unspecified. Use a presentation
+          // timestamp only if it agrees with the local monotonic clock.
+          timespec ts{};
+          clock_gettime(CLOCK_MONOTONIC, &ts);
+          const double age = (double(ts.tv_sec) - double((uint64_t(hi)<<32)|lo))*1000 +
+                             (double(ts.tv_nsec)-ns)/1e6;
+          self.capture_ms = age >= 0 && age < 2000 ? age : -1;
           self.done = self.ready = true;
         },
         [](void* data, auto*) { static_cast<Capture*>(data)->done = true; },
         [](void*, auto*, uint32_t, uint32_t, uint32_t, uint32_t) {},
-        nullptr, nullptr};
+        [](void* data,auto*,uint32_t fmt,uint32_t w,uint32_t h) {
+#ifdef OPENREMOTE_DMABUF
+          auto& c = *static_cast<Capture*>(data);
+          c.dma_format = fmt; c.dma_w = w; c.dma_h = h;
+#else
+          (void)data; (void)fmt; (void)w; (void)h;
+#endif
+        },
+        [](void* data,auto*){ static_cast<Capture*>(data)->BuffersDone(); }};
     request = zwlr_screencopy_manager_v1_capture_output(conn.copy, cursor, out->proxy);
     if (!request) return false;
     zwlr_screencopy_frame_v1_add_listener(request, &events, this);
@@ -292,7 +433,10 @@ class Capture final : public DesktopCapture {
   }
 
   bool WaitForDamage(int timeout, bool* layout, bool cursor, bool force) override {
-    if (timeout > 0) std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
+    // Start one damage request just ahead of the presentation deadline.
+    // The caller still paces submission, so an early wake cannot exceed FPS.
+    const int lead = !force && use_damage ? 4 : 0;
+    if (timeout > lead) std::this_thread::sleep_for(std::chrono::milliseconds(timeout-lead));
     if (!conn.Pump(0)) return true;
     for (auto& [_, out] : conn.outputs) {
       if (out.changed) conn.changed = true;
@@ -318,8 +462,14 @@ class Capture final : public DesktopCapture {
       return true;
     }
     if (done && !ready) {
+#ifdef OPENREMOTE_DMABUF
+      const bool retry_shm = dma_sent;
+#else
+      const bool retry_shm = false;
+#endif
       Cancel();
-      use_damage = false;
+      // A rejected GPU buffer must not disable SHM damage tracking.
+      if (!retry_shm) use_damage = false;
       return true;
     }
     return ready;
@@ -339,9 +489,25 @@ class Capture final : public DesktopCapture {
       Cancel();
       return false;
     }
-    dst.Borrow(static_cast<const uint8_t*>(shm.pixels), shm.width, shm.height,
-               shm.stride, inverted != out->flip_y);
+    auto& shm = surface();
+    dst.capture_ms = capture_ms;
+    dst.dma = {};
+#ifdef OPENREMOTE_DMABUF
+    if (dma_sent) {
+      dst.dma = gpu[slot].image;
+      dst.dma.flipped = inverted != out->flip_y;
+      dst.width = dst.dma.width;
+      dst.height = dst.dma.height;
+      dst.stride = dst.dma.stride;
+      dst.borrowed = nullptr;
+    } else
+#endif
+    {
+      dst.Borrow(static_cast<const uint8_t*>(shm.pixels), shm.width, shm.height,
+                 shm.stride, inverted != out->flip_y);
+    }
     Cancel();
+    slot ^= 1;
     return true;
   }
 };

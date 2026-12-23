@@ -8,6 +8,7 @@
 // writes length-prefixed hostio.Frame records on stdout.
 #include "linux_audio.h"
 #include "linux_ffmpeg.h"
+#include "linux_pipeline.h"
 #include "linux_json.h"
 #include "linux_desktop.h"
 #include "linux_x11_clipboard.h"
@@ -153,8 +154,10 @@ class WorkerSession {
     } else if (kind == "video-pause") {
       video_paused_.store(true, std::memory_order_release);
     } else if (kind == "video-resume") {
+      // A clean pacer pause drops no encoded references. A queue cut
+      // is followed by the sender's explicit keyframe request.
+      resumed_.store(true, std::memory_order_release);
       video_paused_.store(false, std::memory_order_release);
-      need_keyframe_.store(true, std::memory_order_release);
     } else if (kind == "bitrate" || kind == "quality-set") {
       const int bps = json::Int(ev, "bitrate");
       const std::string id = (kind == "quality-set") ? json::Str(ev, "id") : std::string();
@@ -317,14 +320,14 @@ class WorkerSession {
 
     const std::string id = json::Str(ev, "id");
     const std::string codec = json::Str(ev, "codec", "h264");
-    const bool hevc = (codec == "h265");
+    const bool hevc = codec == "h265" || codec == "h265-444";
     mode_ = json::Str(ev, "mode", "view");
     limit_w_ = json::Int(ev, "width", 1920);
     limit_h_ = json::Int(ev, "height", 1080);
     fps_ = std::clamp(json::Int(ev, "fps", 30), 15, 240);
     bitrate_ = std::clamp(json::Int(ev, "bitrate", 2000000), 300000, 50000000);
 
-    if (codec != "h264" && codec != "h265") {
+    if (codec != "h264" && !hevc) {
       writer_.WriteJson(JsonObject{
           {"kind", "video-prepare-failed"}, {"id", id}, {"codec", codec}, {"error", "Unsupported codec on Linux"}});
       return;
@@ -344,7 +347,7 @@ class WorkerSession {
     int out_w = 0, out_h = 0;
     FitAspectEven(active.width, active.height, limit_w_, limit_h_, out_w, out_h);
 
-    auto enc = LinuxFfmpegEncoder::Open(active.width, active.height, out_w, out_h, fps_, bitrate_, hevc);
+    auto enc = LinuxFfmpegEncoder::Open(active.width, active.height, out_w, out_h, fps_, bitrate_, hevc, codec == "h265-444");
     if (!enc) {
       writer_.WriteJson(JsonObject{
           {"kind", "video-prepare-failed"},
@@ -363,6 +366,7 @@ class WorkerSession {
       encoder_name_ = enc->display_name();
       capture_name_ = cap->capture_name();
       hevc_ = hevc;
+      color444_ = codec == "h265-444";
     }
 
     // Validate control support before announcing success, but do not enable
@@ -379,6 +383,7 @@ class WorkerSession {
     running_.store(true, std::memory_order_release);
     need_keyframe_.store(true, std::memory_order_release);
     video_paused_.store(false, std::memory_order_release);
+    resumed_.store(false);
     capture_thread_ = std::thread([this, cap = std::move(cap), enc = std::move(enc)]() mutable {
       CaptureLoop(std::move(cap), std::move(enc));
     });
@@ -458,9 +463,15 @@ class WorkerSession {
     const auto started_at = clock::now();
     auto last_encode_at = started_at - std::chrono::seconds(2);
     auto next_frame_at = started_at;
-    auto last_stats_at = started_at;
-    double encode_ms_sum = 0.0;
-    int encode_count = 0;
+    CapturedFrame encoding;
+    StageStats stats;
+    std::atomic<bool> disable_dma{false};
+    bool encoded = false;
+    int burst = 0;
+    auto last_motion = started_at;
+    auto last_refine = started_at - std::chrono::seconds(3);
+    // Declare last so outstanding work joins before its captured storage dies.
+    EncodeLane lane;
     bool pending_damage = true;
     bool last_cursor = false;
     auto last_grab = started_at;
@@ -488,6 +499,10 @@ class WorkerSession {
         req_display.swap(pending_display_);
       }
 
+      if (req_format || req_codec || req_display || req_bitrate) {
+        lane.Wait();
+        if (!req_bitrate || req_format || req_codec || req_display) burst = 0;
+      }
       if (req_bitrate) {
         if (rate && rate->id != req_bitrate->id) ReplyRate(*rate, false, true);
         rate = std::move(req_bitrate);
@@ -507,7 +522,7 @@ class WorkerSession {
         const MonitorInfo mon = cap->ActiveMonitor();
         int ow = 0, oh = 0;
         FitAspectEven(mon.width, mon.height, req_format->limit_w, req_format->limit_h, ow, oh);
-        auto next_enc = LinuxFfmpegEncoder::Open(mon.width, mon.height, ow, oh, req_format->fps, bitrate_, hevc_);
+        auto next_enc = LinuxFfmpegEncoder::Open(mon.width, mon.height, ow, oh, req_format->fps, bitrate_, hevc_, color444_);
         if (next_enc) {
           enc = std::move(next_enc);
           enc_src_w = mon.width;
@@ -549,15 +564,18 @@ class WorkerSession {
       }
 
       if (req_codec) {
-        const bool want_hevc = (req_codec->codec == "h265");
+        const bool want_444 = req_codec->codec == "h265-444";
+        const bool want_hevc = req_codec->codec == "h265" || want_444;
         const int target_bps = req_codec->bitrate > 0 ? req_codec->bitrate : bitrate_;
         const MonitorInfo mon = cap->ActiveMonitor();
         int ow = 0, oh = 0;
         FitAspectEven(mon.width, mon.height, limit_w_, limit_h_, ow, oh);
-        auto next_enc = LinuxFfmpegEncoder::Open(mon.width, mon.height, ow, oh, fps_, target_bps, want_hevc);
+        auto next_enc = (want_hevc || req_codec->codec == "h264") ?
+            LinuxFfmpegEncoder::Open(mon.width, mon.height, ow, oh, fps_, target_bps, want_hevc, want_444) : nullptr;
         if (next_enc) {
           enc = std::move(next_enc);
           hevc_ = want_hevc;
+          color444_ = want_444;
           bitrate_ = target_bps;
           {
             std::lock_guard<std::mutex> lock(state_mu_);
@@ -590,7 +608,7 @@ class WorkerSession {
           const auto monitors = cap->Monitors();
           int ow = 0, oh = 0;
           FitAspectEven(mon.width, mon.height, limit_w_, limit_h_, ow, oh);
-          auto next_enc = LinuxFfmpegEncoder::Open(mon.width, mon.height, ow, oh, fps_, bitrate_, hevc_);
+          auto next_enc = LinuxFfmpegEncoder::Open(mon.width, mon.height, ow, oh, fps_, bitrate_, hevc_, color444_);
           if (next_enc) {
             enc = std::move(next_enc);
             enc_src_w = mon.width;
@@ -643,21 +661,29 @@ class WorkerSession {
       const bool draw_cursor = remote_cursor_.load(std::memory_order_acquire) &&
                                !cursor_overlay_.load(std::memory_order_acquire);
       const bool moved = pointer_moved_.exchange(false, std::memory_order_acq_rel);
-      const bool refresh = need_keyframe_.load(std::memory_order_acquire) || switch_due ||
-                           draw_cursor != last_cursor || (draw_cursor && moved) ||
-                           before_wait - last_encode_at >= std::chrono::seconds(1);
+      cap->SetDmaDevice(disable_dma.load() ? std::string{} : enc->dma_device());
+      const bool cursor_update = draw_cursor != last_cursor || (draw_cursor && moved);
+      const bool resume = resumed_.exchange(false);
+      const bool urgent = need_keyframe_.load() || switch_due || cursor_update || resume;
+      const bool heartbeat = before_wait - last_encode_at >= std::chrono::seconds(1);
+      const bool refine = !urgent && !rate && !pending_damage && burst >= 3 && enc->uses_vaapi() &&
+                          bitrate_ >= 2000000 && before_wait-last_motion >= std::chrono::milliseconds(240) &&
+                          before_wait-last_refine >= std::chrono::seconds(2);
+      const bool refresh = urgent || heartbeat || refine;
       bool layout_changed = false;
       const bool damaged = cap->WaitForDamage(wait_ms, &layout_changed, draw_cursor,
                                                refresh || pending_damage || video_paused_.load());
       if (damaged) pending_damage = true;
 
       if (layout_changed) {
+        lane.Wait();
+        burst = 0;
         const auto monitors = cap->Monitors();
         const MonitorInfo mon = cap->ActiveMonitor();
         int ow = 0, oh = 0;
         FitAspectEven(mon.width, mon.height, limit_w_, limit_h_, ow, oh);
         if (ow != out_w_ || oh != out_h_ || mon.width != enc_src_w || mon.height != enc_src_h) {
-          if (auto next_enc = LinuxFfmpegEncoder::Open(mon.width, mon.height, ow, oh, fps_, bitrate_, hevc_)) {
+          if (auto next_enc = LinuxFfmpegEncoder::Open(mon.width, mon.height, ow, oh, fps_, bitrate_, hevc_, color444_)) {
             enc = std::move(next_enc);
             enc_src_w = mon.width;
             enc_src_h = mon.height;
@@ -677,7 +703,8 @@ class WorkerSession {
       }
 
       if (video_paused_.load(std::memory_order_acquire)) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        burst = 0;
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
         next_frame_at = clock::now();
         continue;
       }
@@ -692,6 +719,7 @@ class WorkerSession {
       const auto now = clock::now();
       next_frame_at = (want_key || next_frame_at + frame_interval <= now)
                           ? now + frame_interval : next_frame_at + frame_interval;
+      const auto grab_start = clock::now();
       if (!cap->Grab(frame, draw_cursor)) {
         if (wayland_ && clock::now() - last_grab > std::chrono::seconds(3)) {
           input_->Stop();
@@ -702,6 +730,20 @@ class WorkerSession {
         continue;
       }
       last_grab = clock::now();
+      if (!wayland_) frame.capture_ms = ElapsedMs(grab_start);
+      // Hold at most the ready slot and the previous encoder slot. Never
+      // rotate back into a surface that is still in use by the consumer.
+      lane.Wait();
+      if (!running_.load() || video_paused_.load()) continue;
+      if (frame.dma.fd >= 0 && disable_dma.load()) continue;
+      const bool motion = (!refresh && damaged) || cursor_update;
+      if (motion) {
+        burst = now-last_motion < std::chrono::milliseconds(160) ? std::min(3,burst+1) : 1;
+        last_motion = now;
+      } else if (refine || urgent) {
+        if (refine) last_refine = now;
+        burst = 0;
+      }
       last_cursor = draw_cursor;
       pending_damage = false;
 
@@ -709,7 +751,7 @@ class WorkerSession {
       if (frame.width != enc_src_w || frame.height != enc_src_h) {
         int ow = 0, oh = 0;
         FitAspectEven(frame.width, frame.height, limit_w_, limit_h_, ow, oh);
-        if (auto next_enc = LinuxFfmpegEncoder::Open(frame.width, frame.height, ow, oh, fps_, bitrate_, hevc_)) {
+        if (auto next_enc = LinuxFfmpegEncoder::Open(frame.width, frame.height, ow, oh, fps_, bitrate_, hevc_, color444_)) {
           enc = std::move(next_enc);
           enc_src_w = frame.width;
           enc_src_h = frame.height;
@@ -733,40 +775,42 @@ class WorkerSession {
         last_switch = enc_start;
         prepared = enc->SetBitrate(rate->bitrate);
       }
-      const bool encoded = enc->EncodeBGRA(
-          frame.pixels(), frame.stride, pts, force_idr,
-          [this](const uint8_t* data, size_t size, bool) {
-            writer_.WriteFrame(kFrameVideo, data, size);
-          });
-      const auto enc_end = clock::now();
+      const bool idle = !urgent && !motion && (heartbeat || refine);
+      std::swap(frame,encoding);
+      last_encode_at = now;
+      lane.Submit([&,this,pts,force_idr,refine,idle,last_grab] {
+        const auto begin = clock::now();
+        FrameTiming timing;
+        timing.capture = encoding.capture_ms;
+        timing.wait = ElapsedMs(last_grab);
+        const auto* dma = encoding.dma.fd >= 0 ? &encoding.dma : nullptr;
+        encoded = enc->EncodeBGRA(encoding.pixels(),encoding.stride,pts,force_idr,
+            [&](const uint8_t* data,size_t size,bool) {
+              const auto write_start = clock::now();
+              writer_.WriteFrame(kFrameVideo,data,size);
+              timing.write += ElapsedMs(write_start);
+            },dma,&timing,refine,idle);
+        if (!encoded) {
+          if (dma && !disable_dma.exchange(true))
+            std::fprintf(stderr,"linux-video DMA conversion failed, switching to SHM\n");
+          need_keyframe_.store(true);
+          return;
+        }
+        timing.encode = std::max(0.0,ElapsedMs(begin)-timing.convert-timing.upload-timing.write);
+        stats.Add(writer_,timing,dma!=nullptr);
+      });
+      // ACK a VAAPI rate only after validating and publishing the new IDR.
       if (switch_due) {
+        lane.Wait();
         const bool ok = prepared && encoded && enc->bitrate() == rate->bitrate;
         if (ok) bitrate_ = rate->bitrate;
         ReplyRate(*rate, ok);
         rate.reset();
       }
-      if (encoded) {
-        last_encode_at = enc_end;
-        encode_ms_sum += std::chrono::duration<double, std::milli>(enc_end - enc_start).count();
-        ++encode_count;
-      }
-
-      const double stats_sec = std::chrono::duration<double>(enc_end - last_stats_at).count();
-      if (stats_sec >= 1.0) {
-        const double fps_actual = static_cast<double>(encode_count) / stats_sec;
-        const double avg_enc_ms = encode_count > 0 ? (encode_ms_sum / encode_count) : 0.0;
-        writer_.WriteJson(JsonObject{
-            {"kind", "frame-stats"},
-            {"encodeMs", avg_enc_ms},
-            {"presentFps", fps_actual},
-        });
-        encode_ms_sum = 0.0;
-        encode_count = 0;
-        last_stats_at = enc_end;
-      }
     }
   }
 
+  std::atomic<bool> resumed_{false};
   FrameWriter& writer_;
   const bool wayland_ = IsWaylandSession();
   std::unique_ptr<DesktopInput> input_ = CreateInput();
@@ -785,6 +829,7 @@ class WorkerSession {
   int fps_ = 30;
   int bitrate_ = 2000000;
   bool hevc_ = false;
+  bool color444_ = false;
   std::string encoder_name_;
   std::string capture_name_;
   bool clipboard_allowed_ = false;
