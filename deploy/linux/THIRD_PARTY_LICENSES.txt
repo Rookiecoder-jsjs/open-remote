@@ -11,6 +11,10 @@ controller microphone input enumeration and capture via PulseAudio / PipeWire
 (`pipewire-pulse`); the headless host worker (`open-remote-linux-worker`) does
 not load or link `libpulse`.
 
+The Linux desktop GUI links the system Avahi client, common and GLib
+libraries (LGPL-2.1-or-later, https://avahi.org/) for multicast DNS service
+discovery. The distribution supplies the libraries and daemon separately.
+
 ----------------------------------------------------------------------
 1. FFmpeg (8.1.4) — GNU Lesser General Public License v2.1 or later (LGPL-2.1+)
 ----------------------------------------------------------------------
