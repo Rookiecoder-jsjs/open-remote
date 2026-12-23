@@ -7,6 +7,10 @@
 #include "linux_microphone_channel.h"
 #include "linux_viewer.h"
 
+#ifdef GDK_WINDOWING_WAYLAND
+#include <gdk/gdkwayland.h>
+#endif
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -131,6 +135,36 @@ struct Desktop {
     gtk_window_close(window);
   }
 
+  void menu_event(gint32 id, const gchar* event) {
+    if (quitting || strcmp(event, "clicked")) return;
+    if (id == 1) gtk_window_present(window);
+    if (id == 2) quit();
+  }
+
+  void on_show() {
+    if (!hidden) return;
+    hidden = false;
+#ifdef GDK_WINDOWING_WAYLAND
+    if (!GDK_IS_WAYLAND_DISPLAY(gtk_widget_get_display(view_widget))) return;
+    // GTK replaces the Wayland surface after a tray hide. On Flutter 3.50
+    // an unchanged allocation can leave the new subsurface empty, even after
+    // queue_draw. Invalidate the view metrics on the first mapped frame and
+    // restore them before paint, without resizing the compositor's window.
+    gtk_widget_add_tick_callback(view_widget, [](GtkWidget* view, GdkFrameClock*,
+                                                 gpointer) -> gboolean {
+      GtkAllocation allocation;
+      gtk_widget_get_allocation(view, &allocation);
+      if (allocation.width > 1 && gtk_widget_get_mapped(view)) {
+        GtkAllocation temporary = allocation;
+        --temporary.width;
+        gtk_widget_size_allocate(view, &temporary);
+        gtk_widget_size_allocate(view, &allocation);
+      }
+      return G_SOURCE_REMOVE;
+    }, nullptr, nullptr);
+#endif
+  }
+
   const char* title() const {
     if (controlled) return english ? "This computer is being controlled" : "本机被控中";
     return english ? "Open Remote" : "开源远控";
@@ -179,6 +213,13 @@ guint RegisterMenu(Desktop* d) {
       <arg type="a(ia{sv})" direction="out"/>
     </method>
     <method name="AboutToShow"><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
+    <method name="AboutToShowGroup">
+      <arg type="ai" direction="in"/>
+      <arg type="ai" direction="out"/><arg type="ai" direction="out"/>
+    </method>
+    <method name="EventGroup">
+      <arg type="a(isvu)" direction="in"/><arg type="ai" direction="out"/>
+    </method>
     <method name="Event">
       <arg type="i" direction="in"/><arg type="s" direction="in"/>
       <arg type="v" direction="in"/><arg type="u" direction="in"/>
@@ -214,13 +255,33 @@ guint RegisterMenu(Desktop* d) {
         result = g_variant_new("(a(ia{sv}))", &rows);
       } else if (!strcmp(method, "AboutToShow")) {
         result = g_variant_new("(b)", FALSE);
-      } else {
+      } else if (!strcmp(method, "Event")) {
         gint32 id;
         const gchar* event;
         g_variant_get_child(args, 0, "i", &id);
         g_variant_get_child(args, 1, "&s", &event);
-        if (id == 1 && !strcmp(event, "clicked")) gtk_window_present(app->window);
-        if (id == 2 && !strcmp(event, "clicked")) app->quit();
+        app->menu_event(id, event);
+      } else {
+        // libdbusmenu groups both menu opens and clicks for protocol v3.
+        const bool clicks = !strcmp(method, "EventGroup");
+        GVariantBuilder errors;
+        g_variant_builder_init(&errors, G_VARIANT_TYPE("ai"));
+        g_autoptr(GVariant) items = g_variant_get_child_value(args, 0);
+        GVariantIter iter;
+        g_variant_iter_init(&iter, items);
+        gint32 id;
+        const gchar* event = nullptr;
+        while (clicks ? g_variant_iter_next(&iter, "(i&svu)", &id, &event, nullptr, nullptr)
+                      : g_variant_iter_next(&iter, "i", &id)) {
+          if (id < 0 || id > 2) {
+            g_variant_builder_add(&errors, "i", id);
+          } else if (clicks) {
+            app->menu_event(id, event);
+          }
+        }
+        // The fixed layout needs no refresh in AboutToShowGroup.
+        result = clicks ? g_variant_new("(ai)", &errors)
+                        : g_variant_new("(aiai)", nullptr, &errors);
       }
       g_dbus_method_invocation_return_value(invocation, result);
     },
@@ -524,7 +585,7 @@ void AttachDesktop(GtkWindow* window,FlView* view,bool primary){
       return TRUE;
     }),d);
     g_signal_connect(window,"show",G_CALLBACK(+[](GtkWidget*,gpointer data){
-      static_cast<Desktop*>(data)->hidden=false;
+      static_cast<Desktop*>(data)->on_show();
     }),d);
   }
   auto* source = g_settings_schema_source_get_default();
