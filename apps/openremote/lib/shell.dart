@@ -322,6 +322,7 @@ class _AppShellState extends State<AppShell> {
   }
 
   Widget _sidebar(BuildContext context, S s, AppState g) {
+    final nearbyCount = g.supportsLan ? g.nearby.length : 0;
     return ORSidebar(
       selectedId: _selected,
       onSelect: (id) => setState(() => _selected = id),
@@ -375,9 +376,9 @@ class _AppShellState extends State<AppShell> {
                 id: 'lan-pairing',
                 label: s.lanPairTitle,
                 icon: Icons.lan_outlined,
-                trailing: g.nearby.isEmpty
+                trailing: nearbyCount == 0
                     ? null
-                    : Text('${g.nearby.length}', style: context.or.text.caption),
+                    : Text('$nearbyCount', style: context.or.text.caption),
               ),
           ],
         ),

@@ -52,7 +52,7 @@ SDK 根目录应包含 `include/`、`licenses/` 和 `bin/`，其中 `bin/` 下�
 
 构建图形版前请安装 `libavahi-client-dev` 和 `libavahi-glib-dev`。图形客户端通过系统 Avahi 服务在 IPv4 局域网中发布和查找 `_openremote._tcp.local`。独立命令行被控端无需 Avahi。
 
-启动图形版后可用 `open-remote ctl status --json` 检查 `lan.discoveryFailed`。在未配对状态下切换局域网可见性，用 `avahi-browse -rt _openremote._tcp`（avahi-utils）核对本机服务是否随之出现和撤销。被控端会过滤本机地址，验证设备发现时请使用同一局域网的另一台设备。
+启动图形版后可用 `open-remote ctl status --json` 检查 `lan.discoveryFailed`。在未配对状态下切换局域网可见性，用 `avahi-browse -rt _openremote._tcp`（avahi-utils）核对本机服务是否随之出现和撤销。被控端会过滤本机地址，验证设备发现时请使用同一局域网的另一台设备。局域网内发现的同账号电脑会显示在配对页，并计入侧栏和 `lan.nearby` 的待配对数量。两端核对配对码并确认后，该设备从待配对列表移除。可在 `open-remote ctl devices --json` 中分别检查 `nearby` 与 `paired`。
 
 ```bash
 ./scripts/build-linux-ffmpeg.sh "$PWD/.build/linux-ffmpeg"

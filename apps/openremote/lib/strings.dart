@@ -53,6 +53,8 @@ class S {
   );
   String get lanOnly => _t('仅局域网', 'LAN only');
   String get lanNearby => _t('附近的设备', 'Nearby devices');
+  String get lanSameAccountUnpaired =>
+      _t('同一账号 · 未配对', 'Same account · Not paired');
   String get lanPair => _t('配对', 'Pair');
   String get lanPairing => _t('配对中', 'Pairing');
   String get lanVisible =>

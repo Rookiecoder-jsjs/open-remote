@@ -311,17 +311,23 @@ class _LanList extends StatelessWidget {
     final canPair = lan.ready && lan.pairing == null;
     final mobile = context.or.metrics.isMobileLayout || canScanQr;
     final rows = <Widget>[
-      for (final p in peers)
+      for (final (:peer, :account) in peers)
         ORDeviceRow(
-          name: p.name,
-          platform: platformOf(p.platform),
+          name: account?.name ?? peer.name,
+          platform: platformOf(peer.platform),
           presence: ORPresence.online,
-          subtitle: mobile ? null : s.platformLabel(p.platform),
+          subtitle: account != null
+              ? s.lanSameAccountUnpaired
+              : mobile
+              ? null
+              : s.platformLabel(peer.platform),
           trailing: ORButton(
-            label: lan.pairing == p.id ? s.lanPairing : s.lanPair,
+            label: lan.pairing == peer.id ? s.lanPairing : s.lanPair,
             size: ORButtonSize.small,
             variant: mobile ? ORButtonVariant.ghost : ORButtonVariant.primary,
-            onPressed: canPair ? () => lan.pair(p) : null,
+            onPressed: canPair && peer.address != null
+                ? () => lan.pair(peer)
+                : null,
           ),
         ),
       if (peers.isEmpty || failed)
@@ -417,7 +423,7 @@ class _LanList extends StatelessWidget {
         if (peers.isNotEmpty && !failed) ...[
           const SizedBox(height: ORSpace.sm),
           Text(
-            s.lanChoose,
+            peers.any((p) => p.account != null) ? s.lanVerify : s.lanChoose,
             style: text.label,
             textAlign: mobile ? TextAlign.center : TextAlign.start,
           ),

@@ -52,7 +52,7 @@ Build on x86-64 Linux. Install the Flutter Linux toolchain, a C++20 compiler, CM
 
 For desktop LAN discovery, install `libavahi-client-dev` and `libavahi-glib-dev` before building. The desktop app uses the system Avahi daemon to publish and browse `_openremote._tcp.local` over IPv4. The standalone host does not need Avahi.
 
-To verify discovery, launch the GUI and check `lan.discoveryFailed` in `open-remote ctl status --json`. With no paired peers, toggle LAN visibility and check that the local service appears and disappears in `avahi-browse -rt _openremote._tcp` (avahi-utils). Use another device on the same LAN for end-to-end discovery. The host filters its own addresses.
+To verify discovery, launch the GUI and check `lan.discoveryFailed` in `open-remote ctl status --json`. With no paired peers, toggle LAN visibility and check that the local service appears and disappears in `avahi-browse -rt _openremote._tcp` (avahi-utils). Use another device on the same LAN for end-to-end discovery. The host filters its own addresses. The pairing page, sidebar and `lan.nearby` count include discovered desktop hosts on the same account until they are paired. Use `open-remote ctl devices --json` to check `nearby` and `paired` separately. Both devices must confirm the pairing code.
 
 ```bash
 ./scripts/build-linux-ffmpeg.sh "$PWD/.build/linux-ffmpeg"

@@ -16,11 +16,30 @@ extension LanState on AppState {
   bool lanOnly(String id) =>
       lan.paired.containsKey(id) && !hasAccountDevice(id);
   bool showLanBadge(String id) => loggedIn && lanOnly(id);
-  List<LanPeer> get nearby => [
-    for (final p in lan.seen.values)
-      if (p.desktop && !lan.paired.containsKey(p.id) && !hasAccountDevice(p.id))
-        p,
-  ];
+
+  // Account membership only supplies display metadata. LAN trust still
+  // requires a separate pairing, even when the device is already listed.
+  List<({LanPeer peer, MockDevice? account})> get nearby {
+    final accounts = {
+      if (loggedIn)
+        for (final d in _remoteDevices) d.id: d,
+    };
+    final candidates = <({LanPeer peer, MockDevice? account})>[];
+    for (final peer in lan.seen.values) {
+      if (!peer.desktop ||
+          peer.id == client.device?.id ||
+          lan.paired.containsKey(peer.id)) {
+        continue;
+      }
+      final account = accounts[peer.id];
+      if (account != null &&
+          (account.isThis || account.platform.name != peer.platform)) {
+        continue;
+      }
+      candidates.add((peer: peer, account: account));
+    }
+    return candidates;
+  }
 
   /// Account metadata stays authoritative while its directory is reachable.
   /// An expired snapshot must not prevent a trusted local connection.
