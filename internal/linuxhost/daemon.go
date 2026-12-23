@@ -18,7 +18,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/pepedd864/open-remote/internal/agent"
@@ -289,6 +288,7 @@ func RunDesktopAgent(ctx context.Context, cfg Config, probe ProbeReport, launchW
 		Codecs:          codecs,
 		PrepareVideo:    true,
 		HardwareH264:    probe.H264Hardware,
+		SoftwareHEVC444: true,
 	}
 
 	agentDone := make(chan error, 1)
@@ -316,13 +316,6 @@ func RunDesktopAgent(ctx context.Context, cfg Config, probe ProbeReport, launchW
 		return err
 	}
 
-	type activeWorker struct {
-		proc   WorkerProcess
-		cancel context.CancelFunc
-		done   chan struct{}
-		// stopping marks an intended exit. Any other one is a crash.
-		stopping atomic.Bool
-	}
 	var current *activeWorker
 
 	stopCurrent := func() {
@@ -361,31 +354,13 @@ func RunDesktopAgent(ctx context.Context, cfg Config, probe ProbeReport, launchW
 				_ = writer.writeCommand(hostio.Approval{Mode: "deny"})
 				continue
 			}
-			wctx, wcancel := context.WithCancel(ctx)
-			proc, err := launchWorker(wctx)
+			proc, err := startWorker(ctx, launchWorker, writer)
 			if err != nil {
-				wcancel()
 				log.Printf("linux-host desktop: launch worker failed: %v", err)
 				_ = writer.writeCommand(hostio.Approval{Mode: "deny"})
 				continue
 			}
-			done := make(chan struct{})
-			current = &activeWorker{proc: proc, cancel: wcancel, done: done}
-			go func(p WorkerProcess, d chan struct{}, active *activeWorker) {
-				defer close(d)
-				for {
-					frame, err := p.ReadFrame()
-					if err != nil {
-						if !active.stopping.Load() {
-							_ = writer.writeCommand(map[string]string{"kind": "end-session", "error": "The desktop capture process stopped"})
-						}
-						return
-					}
-					if err := writer.writeFrame(frame); err != nil {
-						return
-					}
-				}
-			}(proc, done, current)
+			current = proc
 			fileDir := cfg.FileDirectory
 			if fileDir == "" {
 				fileDir = DefaultFileDirectory()

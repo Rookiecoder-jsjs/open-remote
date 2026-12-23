@@ -87,7 +87,7 @@ Future<Process> _start(String exe, List<String> args) async {
       ...helperEnvironment,
     },
   );
-  captureHelper(p, exe==_worker ? 'worker' : args.first == 'viewer' ? 'viewer' : 'host');
+  captureHelper(p, args.first == 'viewer' ? 'viewer' : 'host');
   p.stdin.done.ignore();
   return p;
 }
@@ -279,7 +279,6 @@ class _Session {
   final Process process;
   final void Function(_Map) emit;
   LinuxMicrophoneSession? microphone;
-  Process? worker;
   bool muted = false, stopped = false, audio = false;
   bool clipboard = false;
   String? pending, active;
@@ -457,18 +456,10 @@ class _Session {
     command(c);
   }
 
-  void detach() {
-    final old = worker;
-    worker = null;
-    old?.stdin.close().ignore();
-    old?.kill();
-  }
-
   void stop() {
     if (stopped) return;
     microphone?.close();
     stopped = true;
-    detach();
     process.stdin.close().ignore();
     process.kill();
     for (final t in opened.keys.toList()) {
@@ -491,19 +482,7 @@ class _Session {
     var grant = a['mode'];
     if (grant == 'control' && mode != 'control') grant = 'view';
     if (grant != 'control' && grant != 'view') grant = 'deny';
-    if (grant != 'deny') {
-      try {
-        final child = await _start(_worker, []);
-        if (stopped || active != key) {
-          child.kill();
-          return 'deny';
-        }
-        worker = child;
-        unawaited(_relay(child));
-      } on ProcessException {
-        grant = 'deny';
-      }
-    }
+    if (stopped || active != key) return 'deny';
     mode = grant;
     command({
       'mode': grant,
@@ -512,23 +491,6 @@ class _Session {
       'clipboardV2': clipboard,
     });
     return mode;
-  }
-
-  Future<void> _relay(Process child) async {
-    try {
-      await for (final (kind, chunk) in mediaFrames(child.stdout)) {
-        if (worker != child) return;
-        // Never splice an end-session command into a partial worker frame.
-        final header = Uint8List(5)..[0] = kind;
-        ByteData.sublistView(header).setUint32(1, chunk.length);
-        process.stdin.add(header);
-        process.stdin.add(chunk);
-        await process.stdin.flush();
-      }
-    } catch (_) {
-      /* Close the session if the worker or agent disappears. */
-    }
-    if (worker == child) stop();
   }
 
   Future<void> serve() async {
@@ -546,7 +508,6 @@ class _Session {
           emit({...e, ...?e['requester'] as _Map?, 'requestId': pending});
         case 'session-ended':
           active = pending = null;
-          detach();
           command({'kind': 'host-clean'});
           _native.invokeMethod<void>('controlled', false).ignore();
           emit(e);
@@ -556,7 +517,6 @@ class _Session {
         case 'heartbeat':
           break;
         default:
-          worker?.stdin.writeln(line);
           if (e['kind'] == 'connected') {
             _native.invokeMethod<void>('controlled', true).ignore();
             emit({...e, 'mode': mode});
@@ -697,13 +657,42 @@ class _LinuxChannel extends MethodChannel {
 
   Future<Object?> start(bool host, _Map a) async {
     final id = '${++next}';
+    _Map info = {};
+    var codecs = ['h264'];
+    if (host) {
+      try {
+        final result = await Process.run(_worker, [
+          '--probe',
+        ]).timeout(const Duration(seconds: 10));
+        info = jsonDecode(result.stdout) as _Map;
+        final available = (info['codecs'] as List).toSet();
+        codecs = [
+          'h265',
+          'h264',
+          'h265-444',
+        ].where(available.contains).toList();
+        if (result.exitCode != 0 ||
+            (info['x11'] != true && info['wayland'] != true) ||
+            !codecs.contains('h264')) {
+          throw PlatformException(code: 'permission-screen');
+        }
+      } catch (_) {
+        throw PlatformException(code: 'permission-screen');
+      }
+    }
     final p = await _start(_helper, [
       host ? 'agent' : 'viewer',
       '-server',
       a['server'],
-      if (host) ...['-resident', '-account', '-prepare-video'],
+      if (host) ...[
+        '-resident',
+        '-account',
+        '-prepare-video',
+        '-linux-worker',
+        if (info['h264Hardware'] == true) '-h264-hardware',
+      ],
       '-codecs',
-      'h264',
+      codecs.join(','),
     ]);
     final s = _Session(id, host, p, (event) {
       handler?.call(
@@ -715,14 +704,6 @@ class _LinuxChannel extends MethodChannel {
     });
     try {
       if (host) {
-        final probe = await Process.run(_worker, [
-          '--probe',
-        ]).timeout(const Duration(seconds: 10));
-        final info = jsonDecode(probe.stdout) as _Map;
-        if ((info['x11'] != true && info['wayland'] != true) ||
-            (info['codecs'] as List).isEmpty) {
-          throw PlatformException(code: 'permission-screen');
-        }
         s.audio = info['audio'] == true;
         s.clipboard = info['x11'] == true;
         s.command({

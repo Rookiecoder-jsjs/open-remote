@@ -31,6 +31,8 @@ type Config struct {
 	HostKey         string
 	Account         bool
 	IncludeLoopback bool
+	// SoftwareHEVC444 marks the optional CPU encoder in codec options.
+	SoftwareHEVC444 bool
 	// DisplayWait is injectable for isolated tests; zero uses the normal interval.
 	DisplayWait time.Duration
 	// TODO(cleanup): ExperimentalRouteProbe and the route-v1 probe/switch
@@ -133,6 +135,8 @@ type hostSession struct {
 	multiScreenOpen chan struct{}
 	windowRemote    windowHost
 
+	lanRequest       bool
+	localPair        bool
 	approved         sigproto.Message
 	profile          sigproto.Profile
 	relayProfile     sigproto.Profile
@@ -700,6 +704,7 @@ func (w *hostWorker) runRequest(parent context.Context, request sigproto.Message
 		messages:       messages,
 		signalFail:     signalFailure,
 		approved:       approved,
+		lanRequest:     request.LAN,
 		startupAt:      startupAt,
 		startup:        hostio.StartupTiming{ApprovalSent: approvalSent, Accepted: acceptedAt},
 		clipboardV2:    approval.ClipboardV2 && approved.Clipboard && !config.ExperimentalRouteProbe,

@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	osSignal "os/signal"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"strconv"
@@ -157,11 +158,38 @@ func main() {
 		account := flags.Bool("account", false, "read account device and session token from stdin")
 		loopbackOnly := flags.Bool("experimental-loopback-only", false, "restrict agent ICE to loopback for isolated tests")
 		codecs := flags.String("codecs", "h264", "video codecs the native host can encode")
+		native := flags.Bool("linux-worker", false, "use a per-session Linux worker after GUI approval")
 		h264Hardware := flags.Bool("h264-hardware", false, "the host has an H.264 hardware encoder")
 		multiScreen := flags.Bool("multiscreen", false, "allow native capture of multiple displays")
 		windowRemote := flags.Bool("window-remote", false, "allow native capture of individual windows")
 		prepareVideo := flags.Bool("prepare-video", false, "initialize the native encoder before binding the video track")
 		flags.Parse(args)
+		if *native {
+			// Do not let a live desktop worker consume synthetic test sessions.
+			testOnly := flags.Lookup("experimental-loopback-only")
+			if runtime.GOOS != "linux" || !*resident || !*account || !*prepareVideo || (testOnly != nil && testOnly.Value.String() == "true") {
+				err = errors.New("linux-worker requires a resident Linux GUI host")
+			} else {
+				var path string
+				path, err = os.Executable()
+				if err == nil {
+					path, err = linuxhost.FindWorkerBinary(filepath.Join(filepath.Dir(path), "open-remote-linux-worker"))
+				}
+				if err == nil {
+					cfg := agent.Config{
+						Origin: *origin, Account: true, Resident: true, PrepareVideo: true,
+						IncludeLoopback: isLocalOrigin(*origin), Codecs: hostio.ParseCodecs(*codecs),
+						MultiScreen: *multiScreen, WindowRemote: *windowRemote,
+						HardwareH264: *h264Hardware, SoftwareHEVC444: true,
+					}
+					err = linuxhost.RunGUIAgent(ctx, cfg, os.Stdin, os.Stdout, linuxhost.ExecWorkerLauncher(path))
+				}
+			}
+			if err != nil && !errors.Is(err, context.Canceled) {
+				_ = json.NewEncoder(os.Stdout).Encode(agent.Event{Kind: "error", Error: err.Error()})
+			}
+			break
+		}
 		// The persistent Windows transport does no encoding. Limit the number
 		// of concurrent Go workers retaining per-thread Winsock and timer state
 		// across ICE gathers. Respect explicitly configured parallelism.

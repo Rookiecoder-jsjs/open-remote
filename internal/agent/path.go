@@ -27,7 +27,8 @@ func (s *hostSession) updatePath() {
 	}
 	if entry, ok := senderPacers.Load(pc); ok {
 		p := entry.(*measuredPacer)
-		selected := route(pc)
+		selected, localPair := routeInfo(pc)
+		s.localPair = localPair
 		if s.approved.RelayOnly {
 			selected = "relay"
 		}

@@ -125,7 +125,7 @@ func (s *hostSession) selectVideoCodec(answer *webrtc.SessionDescription) (strin
 	if s.videoTracks != nil && s.approved.Mode != "display" {
 		for _, codec := range []string{hostio.CodecHEVC444, hostio.CodecHEVCHDR} {
 			if s.codecTrackAccepted(answer, codec) {
-				s.codecOptions = append(s.codecOptions, hostio.VideoCodecOption{Codec: codec, Hardware: true})
+				s.codecOptions = append(s.codecOptions, hostio.VideoCodecOption{Codec: codec, Hardware: codec != hostio.CodecHEVC444 || !s.config.SoftwareHEVC444})
 			}
 		}
 	}
