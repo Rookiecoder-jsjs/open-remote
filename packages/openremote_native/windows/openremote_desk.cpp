@@ -9,7 +9,7 @@
 // controlled. Started by the OpenRemote service (`open-remote service`) for the
 // app's host session, which it serves over a named pipe:
 //
-//   OpenRemoteDesktopHelper.exe --protected-v2 <service pipe> <view|control> <service PID>
+//   OpenRemoteDesktopHelper.exe --protected-v3 <pipe> <scope> <service PID> <revocation event>
 //
 // Pipe frames are the helper protocol's (1 byte kind, 4 bytes big-endian
 // size): video (1) from here; commands (3) both ways, as JSON objects:
@@ -61,7 +61,14 @@ constexpr size_t kMaxFrame = 4 << 20;
 
 class Pipe {
  public:
-  explicit Pipe(HANDLE handle) : handle_(handle) {}
+  Pipe(HANDLE handle, HANDLE service, HANDLE revoked) : handle_(handle), service_(service), revoked_(revoked) {}
+  ~Pipe() {
+    if (service_) ::CloseHandle(service_);
+    if (revoked_) ::CloseHandle(revoked_);
+  }
+  bool Active() const {
+    return ::WaitForSingleObject(revoked_, 0) == WAIT_TIMEOUT && ::WaitForSingleObject(service_, 0) == WAIT_TIMEOUT;
+  }
 
   bool Read(uint8_t* kind, std::string* body) {
     uint8_t header[5];
@@ -77,10 +84,12 @@ class Pipe {
     uint8_t header[5] = {kind, static_cast<uint8_t>(size >> 24), static_cast<uint8_t>(size >> 16),
                          static_cast<uint8_t>(size >> 8), static_cast<uint8_t>(size)};
     std::lock_guard<std::mutex> lock(write_);
+    if (kind != kCommand && !Active()) return false;
     return WriteAll(header, 5) && WriteAll(data, size);
   }
 
   void Json(const EncodableMap& value) {
+    if (!Active() && json::Str(value, "kind") != "capture-drained") return;
     const std::string text = json::Stringify(EncodableValue(value));
     Write(kCommand, reinterpret_cast<const uint8_t*>(text.data()), text.size());
   }
@@ -90,6 +99,8 @@ class Pipe {
   bool WriteAll(const uint8_t* data, size_t size) { return PipeWrite(handle_, data, size); }
 
   HANDLE handle_;
+  HANDLE service_;
+  HANDLE revoked_;
   std::mutex write_;
 };
 
@@ -118,17 +129,21 @@ class InputThread {
  public:
   explicit InputThread(std::shared_ptr<Pipe> pipe) : pipe_(std::move(pipe)), thread_([this] { Run(); }) {}
   ~InputThread() { Stop(); }
-  void Stop() {
+  void Cancel() {
     {
       std::lock_guard<std::mutex> lock(mutex_);
       stop_ = true;
     }
     ready_.notify_one();
+  }
+  void Stop() {
+    Cancel();
     if (thread_.joinable()) thread_.join();
   }
   void Post(EncodableMap input, bool unlock = false) {
     {
       std::lock_guard<std::mutex> lock(mutex_);
+      if (stop_) return;
       if (unlock) {
         if (unlock_queued_) return;
         unlock_queued_ = true;
@@ -163,10 +178,11 @@ class InputThread {
         unlock = queue_.front().second;
         queue_.pop_front();
       }
+      if (!pipe_->Active()) return;
       AttachToInputDesktop();
       if (unlock) {
         input.Release();
-        auto result = remote_unlock::Run(next, [this] { return stop_.load(); });
+        auto result = remote_unlock::Run(next, [this] { return stop_.load() || !pipe_->Active(); });
         if (auto* secret = std::get_if<std::string>(&next[V("secret")]); secret && !secret->empty()) {
           ::SecureZeroMemory(secret->data(), secret->size());
         }
@@ -208,8 +224,9 @@ class InputThread {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
-  if (argc != 5 || wcscmp(argv[1], L"--protected-v2") != 0) return 2;
-  const bool control = wcscmp(argv[3], L"control") == 0;
+  if (argc != 6 || wcscmp(argv[1], L"--protected-v3") != 0) return 2;
+  const bool unlock = wcscmp(argv[3], L"control-unlock") == 0;
+  const bool control = unlock || wcscmp(argv[3], L"control") == 0;
   if (!control && wcscmp(argv[3], L"view") != 0) return 2;
   const DWORD service_pid = std::wcstoul(argv[4], nullptr, 10);
   if (!service_pid) return 2;
@@ -245,12 +262,19 @@ int wmain(int argc, wchar_t** argv) {
     if (com_ok) ::CoUninitialize();
     return 3;
   }
+  HANDLE service = ::OpenProcess(SYNCHRONIZE, FALSE, service_pid);
+  HANDLE revoked = ::OpenEventW(SYNCHRONIZE, FALSE, argv[5]);
+  auto pipe = std::make_shared<Pipe>(handle, service, revoked);
+  if (!service || !revoked || !pipe->Active()) {
+    ::CloseHandle(handle);
+    if (com_ok) ::CoUninitialize();
+    return 3;
+  }
   DeskLog("connected, input desktop " + InputDesktopName());
-  auto pipe = std::make_shared<Pipe>(handle);
   pipe->Json({{V("kind"), V("desk-capabilities")},
               {V("protocol"), EncodableValue(2)}, {V("control"), EncodableValue(control)},
               {V("displayTarget"), EncodableValue(true)}, {V("displaySwitch"), EncodableValue(true)},
-              {V("sessionUnlock"), EncodableValue(control)}, {V("av1"), EncodableValue(true)},
+              {V("sessionUnlock"), EncodableValue(unlock)}, {V("av1"), EncodableValue(true)},
               {V("bitrateConfirmation"), EncodableValue(true)}, {V("hevcColor"), EncodableValue(true)},
               {V("multiScreen"), EncodableValue(true)},
               {V("captureDrain"), EncodableValue(true)},
@@ -270,6 +294,12 @@ int wmain(int argc, wchar_t** argv) {
   std::thread watcher([&] {
     std::string last;
     while (!done) {
+      if (!pipe->Active()) {
+        input.Cancel();
+        if (::WaitForSingleObject(service, 0) != WAIT_TIMEOUT) ::CancelIoEx(handle, nullptr);
+        ::Sleep(100);
+        continue;
+      }
       const std::string name = InputDesktopName();
       if (name != last) {
         last = name;
@@ -287,7 +317,7 @@ int wmain(int argc, wchar_t** argv) {
     const auto* command = std::get_if<EncodableMap>(&*value);
     if (!command) continue;
     const std::string what = json::Str(*command, "kind");
-    if (!AllowsDeskCommand(control, what)) {
+    if (!AllowsLiveDeskCommand(pipe->Active(), control, unlock, what)) {
       ::SecureZeroMemory(body.data(), body.size());
       continue;
     }

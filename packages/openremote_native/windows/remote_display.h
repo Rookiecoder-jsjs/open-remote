@@ -64,9 +64,9 @@ inline bool Request(bool on, int width, int height, std::string* error, int coun
     }
     request += "]";
   }
-  const auto reply = service_pipe::Call(request + "}");
-  if (reply.find("\"error\"") != std::string::npos || reply.empty()) {
-    if (error) *error = reply.empty() ? "no reply" : reply.substr(0, reply.find('\n'));
+  const auto reply = service_pipe::Call(request + "}", nullptr, !on);
+  if (reply.empty()) {
+    if (error) *error = "display request not confirmed";
     return false;
   }
   return true;

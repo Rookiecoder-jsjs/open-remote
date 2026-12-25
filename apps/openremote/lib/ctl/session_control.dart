@@ -485,7 +485,8 @@ class SessionControl {
   static Map<String, Object?> info(String device, CtlScreen s) => {
         'device': device,
         'mode': s.ctlMode,
-        'phase': s.phase.name,
+        // Keep the existing CLI contract until a frame is available.
+        'phase': s.phase == RemotePhase.preparingVideo ? 'connecting' : s.phase.name,
         'error': s.error,
         'control': s.canControl,
         'video': _size(s.videoSize),

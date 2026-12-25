@@ -117,6 +117,7 @@ String _hostFailure(String raw) {
   if (has('No interactive desktop')) return '被控端没有可用的桌面，请先在电脑上登录';
   if (has('still closing')) return '被控端的上一次远程连接还没有完全结束，请稍后重试';
   if (has('snapshot or restore')) return '被控端无法读取显示器布局';
+  if (raw == '被控端创建虚拟屏超时' || raw == '无法创建虚拟屏，请检查被控端的虚拟显示器驱动') return raw;
   if (has('desktop helper')) return '被控端的系统助手已断开，请重试';
   if (has('permission-screen')) return '被控端没有录屏权限，请在电脑上允许';
   if (has('encoder|编码')) return '被控端无法启动视频编码器';

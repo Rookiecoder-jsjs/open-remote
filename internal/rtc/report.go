@@ -17,22 +17,28 @@ import (
 // ReportPath runs only on the host, after the server advertised support.
 // Stop before reusing a resident signaling connection for another session.
 func ReportPath(ctx context.Context, accepted proto.Message, current func() *webrtc.PeerConnection, send func(proto.Message) error) func() {
+	_, stop := StartPathReports(ctx, accepted, current, send)
+	return stop
+}
+
+// StartPathReports also returns a nonblocking wakeup for hosts that start
+// reporting before DTLS connects. Only the reporter goroutine reads stats
+// and writes to signaling. The ticker retries if the pair isn't ready yet.
+func StartPathReports(ctx context.Context, accepted proto.Message, current func() *webrtc.PeerConnection, send func(proto.Message) error) (wake, stop func()) {
 	if !accepted.PathReports {
-		return func() {}
+		return func() {}, func() {}
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
+	changed := make(chan struct{}, 1)
+	wake = func() {
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	}
 	go func() {
 		defer close(done)
-		// The host owns this ICE callback. Never wait for stats or signaling
-		// on Pion's ICE loop, and never retain a candidate in the queue.
-		changed := make(chan struct{}, 1)
-		wake := func(*webrtc.ICECandidatePair) {
-			select {
-			case changed <- struct{}{}:
-			default:
-			}
-		}
 		watch := time.NewTicker(time.Second)
 		defer watch.Stop()
 		var watched *webrtc.PeerConnection
@@ -55,7 +61,7 @@ func ReportPath(ctx context.Context, accepted proto.Message, current func() *web
 				if s == nil || s.Transport() == nil || s.Transport().ICETransport() == nil {
 					continue
 				}
-				s.Transport().ICETransport().OnSelectedCandidatePairChange(wake)
+				s.Transport().ICETransport().OnSelectedCandidatePairChange(func(*webrtc.ICECandidatePair) { wake() })
 				watched = pc
 				retry = true
 			}
@@ -78,7 +84,7 @@ func ReportPath(ctx context.Context, accepted proto.Message, current func() *web
 			}
 		}
 	}()
-	return func() { cancel(); <-done }
+	return wake, func() { cancel(); <-done }
 }
 
 type sample struct {

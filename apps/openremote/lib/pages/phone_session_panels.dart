@@ -903,7 +903,8 @@ class _OperationsSheet extends StatelessWidget {
               row(s.remoteDisplaysUnavailable)
             else
               row(s.readingRemoteDisplays),
-          if (displays.listTimedOut && session._phase == RemotePhase.connecting)
+          if (displays.listTimedOut &&
+              (session._phase == RemotePhase.connecting || session._phase == RemotePhase.preparingVideo))
             row(
               s.remoteDisplayReconnect,
               isAction: true,

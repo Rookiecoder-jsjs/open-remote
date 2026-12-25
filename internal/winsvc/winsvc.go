@@ -35,25 +35,72 @@ type Request struct {
 	Helper  uint32   `json:"helper,omitempty"`
 }
 
-// The envelope prevents old services from interpreting v2 operations.
+// Session operations require v3. A v2 service must reject them even if
+// it replaced the current service after the agent received its lease.
 type envelope struct {
-	Version int     `json:"version"`
-	Request Request `json:"request"`
+	Version int `json:"version"`
+	Request `json:"request"`
+	Lease   string `json:"lease,omitempty"`
+	// Keep optional diagnostics out of Request and its validation. Older v2
+	// peers omit this field, and an unexpected type must not break a call.
+	Observation json.RawMessage `json:"observation,omitempty"`
 }
 
-func parseRequest(data []byte) (Request, bool) {
+func parseRequest(data []byte) (envelope, bool) {
 	var msg envelope
-	if json.Unmarshal(data, &msg) != nil || msg.Version != 2 || !ValidRequest(msg.Request) {
-		return Request{}, false
+	if json.Unmarshal(data, &msg) != nil {
+		return envelope{}, false
 	}
-	return msg.Request, true
+	if (msg.Version != 2 && msg.Version != 3) || !ValidRequest(msg.Request) {
+		return envelope{Version: msg.Version}, false
+	}
+	return msg, true
 }
 
 type Reply struct {
-	Version int     `json:"version"`
-	PID     uint32  `json:"pid,omitempty"`
-	Handle  uintptr `json:"handle,omitempty"`
-	Error   string  `json:"error,omitempty"`
+	Version int          `json:"version"`
+	PID     uint32       `json:"pid,omitempty"`
+	Handle  uintptr      `json:"handle,omitempty"`
+	Error   string       `json:"error,omitempty"`
+	Code    string       `json:"code,omitempty"`
+	Shadow  shadowResult `json:"shadow,omitempty"`
+}
+
+// Only an authenticated caller can reach this point. Keep the error string
+// for v2 clients; newer clients use the code, never text matching.
+func checkRequest(line []byte, current, stopping func() bool) (envelope, Reply, bool) {
+	if len(line) == 0 || line[len(line)-1] != '\n' {
+		return envelope{}, Reply{Code: "invalid_request", Error: "Incomplete request"}, false
+	}
+	msg, valid := parseRequest(line)
+	switch {
+	case msg.Version > 0 && msg.Version != 2 && msg.Version != 3:
+		return envelope{}, Reply{Code: "incompatible_version", Error: "Update OpenRemote and the system helper together"}, false
+	case !valid:
+		return envelope{Version: msg.Version}, Reply{Code: "invalid_request", Error: "Invalid request"}, false
+	case !current():
+		return envelope{Version: msg.Version}, Reply{Code: "caller_not_current", Error: "Cannot confirm the current desktop caller"}, false
+	case stopping():
+		return envelope{Version: msg.Version}, Reply{Code: "stopping", Error: "System helper is stopping"}, false
+	case (msg.Display == "") != (msg.Version == 3):
+		return envelope{Version: msg.Version}, Reply{Code: "incompatible_version", Error: "Update OpenRemote and the system helper together"}, false
+	case msg.Display == "" && !validLeaseID(msg.Lease):
+		return envelope{Version: msg.Version}, Reply{Code: "session_required", Error: "Desktop authorization is missing"}, false
+	}
+	return msg, Reply{}, true
+}
+
+func (msg envelope) encodeReply(reply Reply) []byte {
+	reply.Version = 2
+	if msg.Version == 3 {
+		reply.Version = 3
+	}
+	// Observations never change errors or unrelated operations.
+	if len(msg.Observation) == 0 || reply.Error != "" || msg.Request.Display != "" {
+		reply.Shadow = shadowMatch
+	}
+	data, _ := json.Marshal(reply)
+	return append(data, '\n')
 }
 
 // ValidRequest: exactly one of a helper, a virtual display change or SAS.

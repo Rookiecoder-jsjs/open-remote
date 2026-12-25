@@ -24,9 +24,9 @@
 
 namespace openremote_native::sas {
 
-inline void Send(DWORD helper) {
-  std::thread([helper] {
-    service_pipe::Call("{\"sas\":true,\"helper\":" + std::to_string(helper) + "}");
+inline void Send(DWORD helper, const std::string& lease, DeskObservation observation, void (*report)(const std::string&)) {
+  std::thread([helper, lease, observation, report] {
+    report(service_pipe::Call("{\"sas\":true,\"helper\":" + std::to_string(helper) + "}", &observation, false, lease));
   }).detach();
 }
 

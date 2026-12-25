@@ -58,6 +58,7 @@ class _StatusOverlay extends StatelessWidget {
           RemotePhase.switching || RemotePhase.connecting =>
             reconnecting ? s.reconnectingSession : s.connectingTo(deviceName),
           RemotePhase.waiting => s.waitingForDevice(deviceName),
+          RemotePhase.preparingVideo => s.preparingRemoteVideo,
           _ => '',
         };
     return ColoredBox(

@@ -1,29 +1,12 @@
 name: Platform builds
 
-# Compile the native clients without signing or publishing them. This stays
-# apart from ci.yml, which releases wait for: macOS runners can queue for long.
+# Compile the native clients without signing or publishing them. Run on demand
+# via workflow_dispatch (repository branches) or by adding the `build-platforms`
+# label to a pull request (including external fork PRs). Release tags are built
+# across all six platforms in the release repository.
 on:
   pull_request:
-    paths:
-      - '.github/workflows/platforms.yml'
-      - 'apps/**'
-      - 'cmd/**'
-      - 'internal/**'
-      - 'packages/**'
-      - 'scripts/**'
-      - 'go.mod'
-      - 'go.sum'
-  push:
-    branches: [master, main]
-    paths:
-      - '.github/workflows/platforms.yml'
-      - 'apps/**'
-      - 'cmd/**'
-      - 'internal/**'
-      - 'packages/**'
-      - 'scripts/**'
-      - 'go.mod'
-      - 'go.sum'
+    types: [labeled]
   workflow_dispatch:
 
 permissions:
@@ -39,6 +22,7 @@ env:
 jobs:
   windows-ffmpeg:
     name: Windows FFmpeg SDK
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'build-platforms'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -115,6 +99,7 @@ jobs:
 
   linux:
     name: Linux
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'build-platforms'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -147,6 +132,7 @@ jobs:
 
   macos:
     name: macOS
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'build-platforms'
     # Arm runners are often unavailable. This one builds the same universal app.
     runs-on: macos-26-intel
     timeout-minutes: 45
@@ -175,6 +161,7 @@ jobs:
 
   ios:
     name: iOS
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'build-platforms'
     runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
@@ -202,6 +189,7 @@ jobs:
 
   android:
     name: Android
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'build-platforms'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:

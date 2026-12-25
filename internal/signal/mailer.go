@@ -32,6 +32,11 @@ type passwordResetMailer interface {
 	SendPasswordResetCode(ctx context.Context, to, code string, ttl time.Duration) error
 }
 
+type invitationMailer interface {
+	passwordResetMailer
+	SendInvitation(ctx context.Context, to, code string, ttl time.Duration) error
+}
+
 // MailSenderFunc adapts a plain function to MailSender.
 type MailSenderFunc func(ctx context.Context, to, code string, ttl time.Duration) error
 
@@ -44,6 +49,10 @@ func (f MailSenderFunc) SendAccountExists(ctx context.Context, to string) error 
 }
 
 func (f MailSenderFunc) SendPasswordResetCode(ctx context.Context, to, code string, ttl time.Duration) error {
+	return f(ctx, to, code, ttl)
+}
+
+func (f MailSenderFunc) SendInvitation(ctx context.Context, to, code string, ttl time.Duration) error {
 	return f(ctx, to, code, ttl)
 }
 
@@ -121,8 +130,13 @@ func (m *SMTPMailer) SendVerificationCode(ctx context.Context, to, code string, 
 	return m.sendAccountCode(ctx, to, code, ttl, "Open Remote 注册验证码", "注册 Open Remote 账号")
 }
 
+func (m *SMTPMailer) SendInvitation(ctx context.Context, to, code string, ttl time.Duration) error {
+	body := fmt.Sprintf("管理员邀请你加入 Open Remote。\r\n\r\n请连接管理员提供的服务器，在登录页选择「注册」，输入本邮箱和验证码 %s，然后设置自己的密码。无需再点「获取验证码」。\r\n\r\n验证码 %d 分钟内有效，过期请联系管理员重发。请勿向任何人提供验证码。如不认识邀请人，请忽略此邮件。\r\n", code, int(ttl/time.Minute))
+	return m.sendMail(ctx, to, "Open Remote 账号邀请", body)
+}
+
 func (m *SMTPMailer) SendAccountExists(ctx context.Context, to string) error {
-	return m.sendMail(ctx, to, "Open Remote 注册提醒", "你好：\r\n\r\n有人用此邮箱注册 Open Remote 账号，但该邮箱已经注册过。请直接登录，忘记密码可在登录页重置。\r\n\r\n如非本人操作，请忽略此邮件，你的账号不受影响。\r\n")
+	return m.sendMail(ctx, to, "Open Remote 注册提醒", "你好：\r\n\r\n此邮箱已有 Open Remote 账号。若还未完成邀请验证，请使用邀请邮件中的验证码或联系管理员重发。若已设置密码，请直接登录，忘记密码可在登录页重置。\r\n\r\n如非本人操作，请忽略此邮件，你的账号不受影响。\r\n")
 }
 
 func (m *SMTPMailer) SendPasswordResetCode(ctx context.Context, to, code string, ttl time.Duration) error {

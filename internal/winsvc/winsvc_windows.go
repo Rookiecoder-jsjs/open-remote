@@ -10,7 +10,6 @@ package winsvc
 import (
 	"context"
 	"crypto/rand"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -28,7 +27,7 @@ import (
 )
 
 const (
-	serviceDisplayName      = "OpenRemoteService v2"
+	serviceDisplayName      = "OpenRemoteService v3"
 	desktopHelperExecutable = "OpenRemoteDesktopHelper.exe"
 )
 
@@ -362,7 +361,7 @@ func (*handler) Execute(_ []string, requests <-chan svc.ChangeRequest, status ch
 
 // launch starts the desktop helper as SYSTEM in [session] on its interactive
 // window station.
-func launch(session uint32, desk, mode string) (windows.ProcessInformation, error) {
+func launch(session uint32, desk, mode, lease string, unlock bool) (windows.ProcessInformation, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return windows.ProcessInformation{}, err
@@ -387,7 +386,10 @@ func launch(session uint32, desk, mode string) (windows.ProcessInformation, erro
 	desktop, _ := windows.UTF16PtrFromString(`winsta0\default`)
 	startup := &windows.StartupInfo{Cb: uint32(unsafe.Sizeof(windows.StartupInfo{})), Desktop: desktop}
 	var info windows.ProcessInformation
-	command, _ := windows.UTF16PtrFromString(windows.ComposeCommandLine([]string{helper, "--protected-v2", desk, mode, strconv.Itoa(os.Getpid())}))
+	if unlock && mode == "control" {
+		mode = "control-unlock"
+	}
+	command, _ := windows.UTF16PtrFromString(windows.ComposeCommandLine([]string{helper, "--protected-v3", desk, mode, strconv.Itoa(os.Getpid()), eventName(lease)}))
 	app, _ := windows.UTF16PtrFromString(helper)
 	if err := windows.CreateProcessAsUser(token, app, command, nil, nil, false, windows.CREATE_NO_WINDOW|windows.CREATE_UNICODE_ENVIRONMENT, nil, nil, startup, &info); err != nil {
 		return windows.ProcessInformation{}, fmt.Errorf("start helper: %w", err)
@@ -451,16 +453,20 @@ func pipeACL(user login, legacy bool) (*windows.SecurityAttributes, error) {
 }
 
 type desktopGrant struct {
+	lease   *witness
 	owner   processID
 	control bool
 	helper  windows.Handle
+	shadow  shadowResult
 }
 
 type broker struct {
-	mu      sync.Mutex
-	grants  map[uint32]desktopGrant
-	lastSAS time.Time
-	tasks   sync.WaitGroup
+	mu           sync.Mutex
+	workerDigest string
+	leases       map[string]*witness
+	grants       map[uint32]desktopGrant
+	lastSAS      time.Time
+	tasks        sync.WaitGroup
 }
 
 func serve(ctx context.Context, ready chan struct{}) error {
@@ -471,7 +477,17 @@ func serve(ctx context.Context, ready chan struct{}) error {
 	if VirtualDisplayInstalled() && !VirtualDisplayEnabled() {
 		_ = writeVDDSettings(1920, 1080, 1, nil)
 	}
-	b := broker{grants: make(map[uint32]desktopGrant)}
+	// The resident transport must be the same build as this protected
+	// service, even for a portable installation with a separate image.
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	digest, err := imageDigest(exe)
+	if err != nil {
+		return err
+	}
+	b := broker{grants: make(map[uint32]desktopGrant), leases: make(map[string]*witness), workerDigest: digest}
 	ctx, cancel := context.WithCancel(ctx)
 	defer b.tasks.Wait()
 	defer cancel()
@@ -545,7 +561,7 @@ func serve(ctx context.Context, ready chan struct{}) error {
 }
 
 func (b *broker) handle(ctx context.Context, pipe windows.Handle, accepted int64, expected callerManifest) {
-	client, err := authenticate(pipe, accepted, expected)
+	client, err := authenticate(pipe, accepted, expected, b.workerDigest)
 	if err != nil {
 		return
 	}
@@ -564,23 +580,26 @@ func (b *broker) handle(ctx context.Context, pipe windows.Handle, accepted int64
 			break
 		}
 	}
-	request, valid := parseRequest(line[:used])
-	reply := Reply{Error: "Update OpenRemote and the system helper together"}
-	if used > 0 && line[used-1] == '\n' && valid && client.current() && ctx.Err() == nil {
-		reply = b.dispatch(ctx, client, request)
+	if client.worker {
+		b.attest(ctx, client, pipe, line[:used])
+		return
 	}
-	reply.Version = 2
-	data, _ := json.Marshal(reply)
-	data = append(data, '\n')
+	msg, reply, allowed := checkRequest(line[:used], client.current, func() bool { return ctx.Err() != nil })
+	if allowed {
+		reply = b.dispatch(ctx, client, msg)
+	}
+	data := msg.encodeReply(reply)
 	_, _ = pipeIO(pipe, 2000, func(o *windows.Overlapped) error { return windows.WriteFile(pipe, data, &done, o) })
 }
 
-func (b *broker) dispatch(ctx context.Context, c caller, r Request) Reply {
+func (b *broker) dispatch(ctx context.Context, c caller, msg envelope) Reply {
+	r := msg.Request
 	if r.SAS {
 		b.mu.Lock()
 		grant, ok := b.grants[r.Helper]
 		now := time.Now()
-		permit := ok && allowSAS(c.processID, grant.owner, grant.control, alive(grant.helper), b.lastSAS, now)
+		permit := ok && grant.lease == b.leases[msg.Lease] && grant.lease.live(now) &&
+			allowSAS(c.processID, grant.owner, grant.control, alive(grant.helper), b.lastSAS, now)
 		if permit {
 			b.lastSAS = now
 		}
@@ -588,10 +607,11 @@ func (b *broker) dispatch(ctx context.Context, c caller, r Request) Reply {
 		if !permit {
 			return Reply{Error: "SAS requires a live control session and a five second interval"}
 		}
+		shadow := observeSAS(grant.shadow, msg.Observation)
 		if err := sendSAS(); err != nil {
 			return Reply{Error: err.Error()}
 		}
-		return Reply{}
+		return Reply{Shadow: shadow}
 	}
 	if r.Display != "" {
 		if !VirtualDisplayInstalled() {
@@ -602,14 +622,23 @@ func (b *broker) dispatch(ctx context.Context, c caller, r Request) Reply {
 		}
 		return Reply{}
 	}
-	return b.desktop(ctx, c, r.Desk)
+	b.mu.Lock()
+	w := b.leases[msg.Lease]
+	now := time.Now()
+	allowed := w.live(now) && w.claim(c.processID, r.Desk, now)
+	b.mu.Unlock()
+	if !allowed {
+		return Reply{Code: "session_required", Error: "No matching live desktop session"}
+	}
+	return b.desktop(ctx, c, msg.Lease, w, observeDesktop(r.Desk, msg.Observation))
 }
 
 // The caller never supplies a pipe name. Only SYSTEM may open the client
 // end. Check the child while retaining its original process handle, then
 // duplicate the connected server end into the pinned application process.
-func (b *broker) desktop(ctx context.Context, c caller, mode string) Reply {
-	failure := Reply{Error: "protected desktop helper unavailable"}
+func (b *broker) desktop(ctx context.Context, c caller, id string, w *witness, shadow shadowResult) Reply {
+	mode := w.scope.Accepted
+	failure := Reply{Code: "desktop_unavailable", Error: "protected desktop helper unavailable"}
 	var nonce [24]byte
 	rand.Read(nonce[:])
 	path := fmt.Sprintf(`\\.\pipe\openremote-desk-%x`, nonce)
@@ -625,7 +654,7 @@ func (b *broker) desktop(ctx context.Context, c caller, mode string) Reply {
 		return failure
 	}
 	defer windows.CloseHandle(pipe)
-	child, err := launch(c.user.session, path, mode)
+	child, err := launch(c.user.session, path, mode, id, w.scope.Unlock)
 	if err != nil {
 		return failure
 	}
@@ -646,13 +675,22 @@ func (b *broker) desktop(ctx context.Context, c caller, mode string) Reply {
 	if windows.DuplicateHandle(self, c.process, self, &watch, windows.SYNCHRONIZE, false, 0) != nil {
 		return failure
 	}
-	if windows.DuplicateHandle(self, pipe, c.process, &out, windows.FILE_READ_DATA|windows.FILE_WRITE_DATA|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, false, 0) != nil {
+	// Open with duplication rights only for an approved UI operation and
+	// ensure the pinned caller is still alive before delivering its handle.
+	target, err := windows.OpenProcess(windows.PROCESS_DUP_HANDLE, false, c.pid)
+	if err != nil {
+		windows.CloseHandle(watch)
+		return failure
+	}
+	defer windows.CloseHandle(target)
+	b.mu.Lock()
+	if !w.live(time.Now()) || !c.current() || ctx.Err() != nil || windows.DuplicateHandle(self, pipe, target, &out, windows.FILE_READ_DATA|windows.FILE_WRITE_DATA|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE, false, 0) != nil {
+		b.mu.Unlock()
 		windows.CloseHandle(watch)
 		return failure
 	}
 	handedOff = true
-	b.mu.Lock()
-	b.grants[peer] = desktopGrant{c.processID, mode == "control", child.Process}
+	b.grants[peer] = desktopGrant{owner: c.processID, control: mode == "control", helper: child.Process, shadow: shadow, lease: w}
 	b.mu.Unlock()
 	b.tasks.Add(1)
 	go func() {
@@ -660,6 +698,17 @@ func (b *broker) desktop(ctx context.Context, c caller, mode string) Reply {
 		defer windows.CloseHandle(watch)
 		defer windows.CloseHandle(child.Process)
 		for alive(child.Process) {
+			b.mu.Lock()
+			live := w.live(time.Now())
+			b.mu.Unlock()
+			if !live {
+				// The helper stops input and output on the revocation event.
+				// Allow normal capture drain and display cleanup before reaping.
+				if state, _ := windows.WaitForSingleObject(child.Process, 5000); state != windows.WAIT_OBJECT_0 {
+					windows.TerminateProcess(child.Process, 1)
+				}
+				break
+			}
 			if ctx.Err() != nil || !alive(watch) || c.user != consoleLogin() {
 				windows.TerminateProcess(child.Process, 1)
 				windows.WaitForSingleObject(child.Process, 1500)
@@ -673,7 +722,7 @@ func (b *broker) desktop(ctx context.Context, c caller, mode string) Reply {
 		}
 		b.mu.Unlock()
 	}()
-	return Reply{PID: peer, Handle: uintptr(out)}
+	return Reply{PID: peer, Handle: uintptr(out), Shadow: shadow}
 }
 
 // Pre-v2 clients request GENERIC_WRITE and cannot connect to the restricted
@@ -713,7 +762,7 @@ func legacyNotice(ctx context.Context, expected callerManifest) {
 		if err == nil && warned != user {
 			var stamp windows.Filetime
 			windows.GetSystemTimePreciseAsFileTime(&stamp)
-			if c, err := authenticate(pipe, stamp.Nanoseconds(), expected); err == nil {
+			if c, err := authenticate(pipe, stamp.Nanoseconds(), expected, ""); err == nil {
 				if c.current() && c.user == user {
 					warned = user
 					warnLegacy(user.session)

@@ -18,6 +18,16 @@ void main() {
     SharedPreferences.setMockInitialValues({});
   });
 
+  test('transport ready keeps the cover up until the first picture', () {
+    final coord = SessionCoordinator(deviceName: 'Windows', connecting: true);
+    addTearDown(coord.dispose);
+    coord.onPhase(RemotePhase.preparingVideo, null);
+    expect(coord.phase, RemotePhase.preparingVideo);
+    expect(coord.connecting, isTrue);
+    coord.onPhase(RemotePhase.streaming, null);
+    expect(coord.connecting, isFalse);
+  });
+
   test('SessionCoordinator shares showNetworkOverlay across main and IPC child while keeping per-window stats independent', () async {
     final coord = SessionCoordinator(
       deviceName: 'WIN-TEST',
