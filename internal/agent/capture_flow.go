@@ -5,7 +5,10 @@
 
 package agent
 
-import "time"
+import (
+	"runtime"
+	"time"
+)
 
 // Pause submissions before encoding so a backed-up pacer can drain without
 // breaking codec references. Keep capturing the latest desktop image.
@@ -20,8 +23,12 @@ func (f *captureFlow) update(now time.Time, queueMs float64) bool {
 }
 
 func (f *captureFlow) updateAt(now time.Time, queueMs, pauseMS float64) (changed bool) {
+	return f.thresholds(now, queueMs, pauseMS, 35, 25*time.Millisecond)
+}
+
+func (f *captureFlow) thresholds(now time.Time, queueMs, pauseMS, resumeMS float64, hold time.Duration) bool {
 	if f.paused {
-		if queueMs > 35 {
+		if queueMs > resumeMS {
 			return false
 		}
 		f.highSince, f.paused = time.Time{}, false
@@ -31,12 +38,19 @@ func (f *captureFlow) updateAt(now time.Time, queueMs, pauseMS float64) (changed
 		f.highSince = time.Time{}
 	} else if f.highSince.IsZero() {
 		f.highSince = now
-	} else if now.Sub(f.highSince) >= 25*time.Millisecond {
+	} else if now.Sub(f.highSince) >= hold {
 		f.paused = true
 		f.pauses++
 		return true
 	}
 	return false
+}
+
+func (s *hostSession) captureThresholds() (float64, float64, time.Duration, time.Duration) {
+	if runtime.GOOS == "linux" && s.directLAN {
+		return 32, 10, 8 * time.Millisecond, 6 * time.Millisecond
+	}
+	return 80, 35, 25 * time.Millisecond, 20 * time.Millisecond
 }
 
 func (s *hostSession) updateCaptureFlow() {
@@ -50,7 +64,7 @@ func (s *hostSession) updateCaptureFlow() {
 	}
 	var ms float64
 	recovering, needIDR := false, false
-	pauseMS := 80.0
+	pauseMS, resumeMS, hold, wake := s.captureThresholds()
 	now := time.Now()
 	if enabled && s.displayPending == nil && s.pendingVideo == nil && s.modePending == "" {
 		if entry, ok := senderPacers.Load(s.activePeer.Load()); ok {
@@ -68,7 +82,7 @@ func (s *hostSession) updateCaptureFlow() {
 			changed = true
 		}
 	} else {
-		changed = s.captureFlow.updateAt(now, ms, pauseMS)
+		changed = s.captureFlow.thresholds(now, ms, pauseMS, resumeMS, hold)
 	}
 	if changed {
 		kind := "video-resume"
@@ -81,6 +95,6 @@ func (s *hostSession) updateCaptureFlow() {
 	// Verify even a lone large frame and resume an idle source without
 	// relying on another video callback.
 	if (s.captureFlow.paused || !s.captureFlow.highSince.IsZero() || ms > 0) && s.flowWake == nil {
-		s.flowWake = time.After(20 * time.Millisecond)
+		s.flowWake = time.After(wake)
 	}
 }

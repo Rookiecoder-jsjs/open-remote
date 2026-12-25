@@ -8,6 +8,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -469,12 +470,25 @@ func readVideoFeedback(ctx context.Context, sender *webrtc.RTPSender, events *ev
 }
 
 func route(pc *webrtc.PeerConnection) string {
+	name, _ := routeInfo(pc)
+	return name
+}
+
+func localCandidate(c *webrtc.ICECandidate) bool {
+	if c == nil || c.Typ != webrtc.ICECandidateTypeHost {
+		return false
+	}
+	ip, err := netip.ParseAddr(c.Address)
+	return err == nil && (ip.Unmap().IsPrivate() || ip.IsLinkLocalUnicast())
+}
+
+func routeInfo(pc *webrtc.PeerConnection) (string, bool) {
 	pair, err := pc.SCTP().Transport().ICETransport().GetSelectedCandidatePair()
 	if err != nil || pair == nil {
-		return "unknown"
+		return "unknown", false
 	}
 	if pair.Local.Typ == webrtc.ICECandidateTypeRelay || pair.Remote.Typ == webrtc.ICECandidateTypeRelay {
-		return "relay"
+		return "relay", false
 	}
-	return "direct"
+	return "direct", localCandidate(pair.Local) && localCandidate(pair.Remote)
 }

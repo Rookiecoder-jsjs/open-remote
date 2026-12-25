@@ -123,6 +123,8 @@ type hostSession struct {
 	multiScreenOpen chan struct{}
 	windowRemote    windowHost
 
+	lanRequest      bool
+	directLAN       bool
 	approved        sigproto.Message
 	profile         sigproto.Profile
 	relayProfile    sigproto.Profile
@@ -688,6 +690,7 @@ func (w *hostWorker) runRequest(parent context.Context, request sigproto.Message
 		messages:       messages,
 		signalFail:     signalFailure,
 		approved:       approved,
+		lanRequest:     request.LAN,
 		startupAt:      startupAt,
 		startup:        hostio.StartupTiming{ApprovalSent: approvalSent, Accepted: acceptedAt},
 		clipboardV2:    approval.ClipboardV2 && approved.Clipboard,

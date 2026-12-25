@@ -16,8 +16,14 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
-// Route selection affects only the optional TURN ceiling and evidence epoch.
+// A missing ICE pair can retain the prior bandwidth policy, but must not
+// carry low-latency LAN thresholds into an unconfirmed path.
+func (s *hostSession) setCaptureRoute(selected string, localPair bool) {
+	s.directLAN = selected == "direct" && !s.approved.RelayOnly && (s.lanRequest || localPair)
+}
+
 func (s *hostSession) updatePath() {
+	s.directLAN = false
 	if !s.connected || s.recovery.Timeout != nil {
 		return
 	}
@@ -27,7 +33,8 @@ func (s *hostSession) updatePath() {
 	}
 	if entry, ok := senderPacers.Load(pc); ok {
 		p := entry.(*measuredPacer)
-		selected := route(pc)
+		selected, localPair := routeInfo(pc)
+		s.setCaptureRoute(selected, localPair)
 		if s.approved.RelayOnly {
 			selected = "relay"
 		}
