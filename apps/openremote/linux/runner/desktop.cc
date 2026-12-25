@@ -4,6 +4,7 @@
 // Third-party materials retain their own licenses. See THIRD_PARTY.md.
 
 #include "desktop.h"
+#include "lan_discovery.h"
 #include "linux_microphone_channel.h"
 #include "linux_viewer.h"
 
@@ -483,7 +484,10 @@ void AttachDesktop(GtkWindow* window,FlView* view,bool primary){
   auto* engine=fl_view_get_engine(view);
   auto* d=new Desktop{window,fl_engine_get_texture_registrar(engine),dir,GTK_WIDGET(view)};
   gtk_window_set_icon_from_file(window,(d->dir+"/data/openremote.png").c_str(),nullptr);
-  if(primary)Tray(d);
+  if (primary) {
+    Tray(d);
+    AttachLanDiscovery(fl_engine_get_binary_messenger(engine));
+  }
   AttachDetached(window,view);
   AttachLinuxMicrophone(fl_engine_get_binary_messenger(engine));
   g_autoptr(FlStandardMethodCodec) codec=fl_standard_method_codec_new();

@@ -49,6 +49,10 @@ The SDK root contains `include/`, `licenses/` and `bin/` with `avcodec-62.dll` a
 
 Build on x86-64 Linux. The desktop host uses X11. Install the Flutter Linux toolchain, a C++20 compiler, CMake, Make, pkg-config, Python 3, dpkg, Git, curl, patch, tar and xz. On Debian or Ubuntu install development headers for zlib, VA-API, DRM, GTK 3, epoxy, Opus, X11, Xext, Xdamage, Xrandr, Xtst and Xfixes. NASM and patchelf are optional.
 
+For desktop LAN discovery, install `libavahi-client-dev` and `libavahi-glib-dev` before building. The desktop app uses the system Avahi daemon to publish and browse `_openremote._tcp.local` over IPv4. The standalone host does not need Avahi.
+
+To verify discovery, launch the GUI and check `lan.discoveryFailed` in `open-remote ctl status --json`. With no paired peers, toggle LAN visibility and check that the local service appears and disappears in `avahi-browse -rt _openremote._tcp` (avahi-utils). Use another device on the same LAN for end-to-end discovery. The host filters its own addresses.
+
 ```bash
 ./scripts/build-linux-ffmpeg.sh "$PWD/.build/linux-ffmpeg"
 FFMPEG_DIR="$PWD/.build/linux-ffmpeg/out" ./scripts/package-linux-app.sh

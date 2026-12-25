@@ -39,10 +39,11 @@ if(NOT EXISTS "${SDK}/include/libavcodec/avcodec.h")
   message(FATAL_ERROR "Run scripts/build-linux-ffmpeg.sh or set OPENREMOTE_FFMPEG_DIR")
 endif()
 pkg_check_modules(MEDIA REQUIRED IMPORTED_TARGET epoxy libdrm libva opus)
+pkg_check_modules(AVAHI REQUIRED IMPORTED_TARGET avahi-client avahi-glib)
 target_compile_features(${BINARY_NAME} PRIVATE cxx_std_17)
-target_sources(${BINARY_NAME} PRIVATE desktop.cc "${NATIVE}/linux_viewer.cpp"
+target_sources(${BINARY_NAME} PRIVATE desktop.cc lan_discovery.cc "${NATIVE}/linux_viewer.cpp"
   "${NATIVE}/linux_microphone.cpp" "${NATIVE}/linux_microphone_channel.cpp")
 target_include_directories(${BINARY_NAME} PRIVATE "${NATIVE}" "${SDK}/include")
-target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::MEDIA ${CMAKE_DL_LIBS}
+target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::MEDIA PkgConfig::AVAHI ${CMAKE_DL_LIBS}
   "${SDK}/lib/libavcodec.so" "${SDK}/lib/libavutil.so" "${SDK}/lib/libswscale.so")
 set_target_properties(${BINARY_NAME} PROPERTIES INSTALL_RPATH "$ORIGIN/lib;$ORIGIN/ffmpeg/lib")

@@ -73,8 +73,8 @@ Architecture: amd64
 Maintainer: Open Remote <maintainers@openremote.local>
 Section: net
 Priority: optional
-Depends: libgtk-3-0, libstdc++6, libepoxy0, libva2, libva-drm2, libdrm2, libopus0, libpulse0, pipewire-bin, libx11-6, libxext6, libxdamage1, libxrandr2, libxtst6, libxfixes3, zlib1g
-Recommends: fonts-noto-cjk
+Depends: libgtk-3-0, libavahi-client3, libavahi-common3, libavahi-glib1, libstdc++6, libepoxy0, libva2, libva-drm2, libdrm2, libopus0, libpulse0, pipewire-bin, libx11-6, libxext6, libxdamage1, libxrandr2, libxtst6, libxfixes3, zlib1g
+Recommends: fonts-noto-cjk, avahi-daemon
 Description: Open Remote desktop viewer and host for Ubuntu X11
 META
 dpkg-deb --root-owner-group --build "$deb" "$out/$name.deb"

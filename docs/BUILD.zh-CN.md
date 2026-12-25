@@ -49,6 +49,10 @@ SDK 根目录应包含 `include/`、`licenses/` 和 `bin/`，其中 `bin/` 下�
 
 请在 x86-64 Linux 上构建，被控端使用 X11。准备 Flutter Linux 工具链、C++20 编译器、CMake、Make、pkg-config、Python 3、dpkg、Git、curl、patch、tar 和 xz。在 Debian 或 Ubuntu 上，还需要 zlib、VA-API、DRM、GTK 3、epoxy、Opus、X11、Xext、Xdamage、Xrandr、Xtst 和 Xfixes 的开发包。NASM 和 patchelf 可选。
 
+构建图形版前请安装 `libavahi-client-dev` 和 `libavahi-glib-dev`。图形客户端通过系统 Avahi 服务在 IPv4 局域网中发布和查找 `_openremote._tcp.local`。独立命令行被控端无需 Avahi。
+
+启动图形版后可用 `open-remote ctl status --json` 检查 `lan.discoveryFailed`。在未配对状态下切换局域网可见性，用 `avahi-browse -rt _openremote._tcp`（avahi-utils）核对本机服务是否随之出现和撤销。被控端会过滤本机地址，验证设备发现时请使用同一局域网的另一台设备。
+
 ```bash
 ./scripts/build-linux-ffmpeg.sh "$PWD/.build/linux-ffmpeg"
 FFMPEG_DIR="$PWD/.build/linux-ffmpeg/out" ./scripts/package-linux-app.sh

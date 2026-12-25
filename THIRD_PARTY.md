@@ -41,7 +41,7 @@ local notices under About → Licenses and credits. The command
 - [OpenH264](apps/openremote/assets/legal/OpenH264.txt), Cisco Systems, BSD-2-Clause.
   Linux builds v2.6.0 from source. Codec patent licensing is separate.
 - Linux also uses the system's X.Org libraries, zlib, libva, libdrm and, in the GUI,
-  libpulse. See the platform notices linked above.
+  libpulse and the [Avahi](https://avahi.org/) client and GLib libraries (LGPL-2.1-or-later) for LAN discovery. See the platform notices linked above.
 
 ## Separately licensed integrations
 
