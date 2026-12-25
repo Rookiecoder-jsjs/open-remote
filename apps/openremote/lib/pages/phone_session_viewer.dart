@@ -366,6 +366,8 @@ extension _SessionViewer on _PhoneSessionPageState {
               _recovery.end();
               _setState(() => _phase = RemotePhase.streaming);
               _syncCursorVisibility();
+            } else if (_phase == RemotePhase.connecting) {
+              _setState(() => _phase = RemotePhase.preparingVideo);
             }
         }
       case 'accepted':

@@ -140,7 +140,7 @@ void RemoteChannel::Handle(const flutter::MethodCall<EncodableValue>& call,
             LPWSTR* service_args = ::CommandLineToArgvW(config->lpBinaryPathName, &count);
             const auto helper = HelperPath();
             const bool display_name_matches = config->lpDisplayName &&
-                ::CompareStringOrdinal(config->lpDisplayName, -1, L"OpenRemoteService v2", -1, FALSE) == CSTR_EQUAL;
+                ::CompareStringOrdinal(config->lpDisplayName, -1, L"OpenRemoteService v3", -1, FALSE) == CSTR_EQUAL;
             // A protected copy carries the original helper path as its last
             // argument. It is only an identity, never a command to execute.
             const bool valid = service_args && (count == 3 || count == 4) &&

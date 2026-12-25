@@ -6,9 +6,9 @@
 #include "remote_display.h"
 
 #include <array>
-#include <set>
 #include <utility>
 
+#include "remote_channel_internal.h"
 #include "remote_display_query.h"
 #include "remote_media.h"
 #include "../environment_log.h"
@@ -82,6 +82,15 @@ std::vector<DISPLAYCONFIG_PATH_INFO> Available(bool require_openremote_instance 
   return result;
 }
 
+DisplayTargets Targets(const std::vector<DISPLAYCONFIG_PATH_INFO>& paths) {
+  DisplayTargets targets;
+  for (const auto& path : paths) {
+    const auto& t = path.targetInfo;
+    targets.emplace(t.adapterId.HighPart, t.adapterId.LowPart, t.id);
+  }
+  return targets;
+}
+
 bool Apply(Configuration& config) {
   if (config.paths.empty()) return false;
   return ::SetDisplayConfig(static_cast<UINT32>(config.paths.size()), config.paths.data(),
@@ -89,8 +98,14 @@ bool Apply(Configuration& config) {
                             SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES) == ERROR_SUCCESS;
 }
 
-std::optional<Screen> Attach(const std::vector<DISPLAYCONFIG_PATH_INFO>& possible, int width, int height) {
-  auto active = Query(QDC_ONLY_ACTIVE_PATHS);
+std::optional<Screen> Attach(const std::vector<DISPLAYCONFIG_PATH_INFO>& possible, int width, int height,
+                             bool only_if_idle = false) {
+  bool queried = false;
+  auto active = Query(QDC_ONLY_ACTIVE_PATHS, &queried);
+  if (!queried) return std::nullopt;
+  // A late PnP activation can race the poll. Never add another screen to it.
+  if (only_if_idle && std::any_of(active.paths.begin(), active.paths.end(),
+                                 [](const auto& path) { return IsOwned(path); })) return std::nullopt;
   for (auto path : possible) {
     const auto used = [&path](const DISPLAYCONFIG_PATH_INFO& other) {
       return SameTarget(path.targetInfo, other.targetInfo) ||
@@ -118,12 +133,16 @@ std::optional<Screen> Attach(const std::vector<DISPLAYCONFIG_PATH_INFO>& possibl
     path.sourceInfo.modeInfoIdx = static_cast<UINT32>(next.modes.size());
     next.modes.push_back(source);
     next.paths.push_back(path);
-    if (!Apply(next)) continue;
+    if (!Apply(next)) {
+      if (only_if_idle) return std::nullopt;
+      continue;
+    }
     for (int attempt = 0; attempt < 20; ++attempt) {
       if (auto screen = FindScreen(device)) return screen;
       ::Sleep(75);
     }
     Apply(active);
+    if (only_if_idle) return std::nullopt;
   }
   return std::nullopt;
 }
@@ -192,12 +211,7 @@ int Capacity() {
   if (!Installed()) return 0;
   const auto paths = Available();
   if (paths.empty()) return 4;  // The device is disabled until the first request.
-  std::set<std::pair<LONG, std::pair<DWORD, UINT32>>> targets;
-  for (const auto& path : paths) {
-    const auto& t = path.targetInfo;
-    targets.insert({t.adapterId.HighPart, {t.adapterId.LowPart, t.id}});
-  }
-  return (std::min)(4, static_cast<int>(targets.size()));
+  return (std::min)(4, static_cast<int>(Targets(paths).size()));
 }
 
 bool CloseScreen(const std::wstring& device) {
@@ -255,13 +269,18 @@ std::optional<Screen> OpenScreen(int width, int height, bool provision_headless)
   auto available = Available();
   const bool provision = available.empty();
   if (provision) {
+    const auto started = ::GetTickCount64();
     if (!Request(true, width, height, nullptr, 4)) return std::nullopt;
+    const auto enabled = ::GetTickCount64();
+    IdleDisplayOutputs idle_outputs;
     int last_owned_active = -1;
     int stable_checks = 0;
     for (int attempt = 0; attempt < 40; ++attempt) {
       available = Available();
+      const auto targets = Targets(available);
       int owned_active = 0;
-      for (const auto& path : Query(QDC_ONLY_ACTIVE_PATHS).paths) {
+      bool active_known = false;
+      for (const auto& path : Query(QDC_ONLY_ACTIVE_PATHS, &active_known).paths) {
         if (IsOwned(path, true)) ++owned_active;
       }
       if (owned_active == last_owned_active) {
@@ -272,7 +291,16 @@ std::optional<Screen> OpenScreen(int width, int height, bool provision_headless)
       }
       // Wait for all provisioned connectors to settle in active paths so late
       // PnP arrivals do not re-expand the desktop after we prune to one screen.
-      if (!available.empty() && Capacity() == 4) {
+      if (provision_headless && idle_outputs.ShouldAttach(targets, active_known && owned_active == 0) &&
+          std::all_of(available.begin(), available.end(), [](const auto& path) { return IsOwned(path, true); })) {
+        const auto attaching = ::GetTickCount64();
+        const auto attached = Attach(available, width, height, true);
+        channel_internal::RemoteLog(("virtual display idle attach wait_ms=" + std::to_string(attaching - enabled) +
+            " apply_ms=" + std::to_string(::GetTickCount64() - attaching) +
+            " ready=" + std::to_string(attached.has_value())).c_str());
+        // Run the normal stabilization and pruning checks even on success.
+      }
+      if (targets.size() >= 4) {
         if (owned_active >= 4) break;
         if (attempt >= 6 && stable_checks >= 2 && (!provision_headless || owned_active >= 1)) break;
       } else if (!available.empty() && attempt >= 6 && stable_checks >= 2) {
@@ -280,6 +308,9 @@ std::optional<Screen> OpenScreen(int width, int height, bool provision_headless)
       }
       ::Sleep(150);
     }
+    channel_internal::RemoteLog(("virtual display enable_ms=" + std::to_string(enabled - started) +
+        " topology_ms=" + std::to_string(::GetTickCount64() - enabled) +
+        " active=" + std::to_string(last_owned_active)).c_str());
     // Four connectors are provisioned together. Keep the primary path in
     // one topology transaction instead of three separate DWM reconfigurations.
     // Only use this fast path for an exclusively OpenRemote headless desktop.
@@ -512,14 +543,13 @@ std::optional<Screen> ReloadManagedScreens(const std::vector<ManagedSpec>& specs
   if (before_reload) before_reload();
   bool disabled = false;
   for (int pass = 0; pass < 2 && !disabled; ++pass) {
-    const bool ok = Request(false, 0, 0, nullptr);
+    if (!Request(false, 0, 0, nullptr)) return std::nullopt;
     for (int attempt = 0; attempt < 25; ++attempt) {
-      if (ok && Available(true).empty()) {
+      if (Available(true).empty()) {
         disabled = true;
         break;
       }
       ::Sleep(75);
-      if (!ok && attempt >= 3) break;
     }
   }
   if (!disabled || !Available(true).empty()) return std::nullopt;

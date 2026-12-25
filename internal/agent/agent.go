@@ -22,6 +22,7 @@ import (
 	"github.com/pepedd864/open-remote/internal/rtc"
 	sigclient "github.com/pepedd864/open-remote/internal/signal/client"
 	sigproto "github.com/pepedd864/open-remote/internal/signal/proto"
+	"github.com/pepedd864/open-remote/internal/winsvc"
 	"github.com/pion/webrtc/v4"
 )
 
@@ -53,7 +54,8 @@ type Registration struct {
 }
 
 type Event struct {
-	AWDLRisk *bool `json:"awdlRisk,omitempty"`
+	DesktopLease string `json:"desktopLease,omitempty"`
+	AWDLRisk     *bool  `json:"awdlRisk,omitempty"`
 	// Slot identifies the native auxiliary capture stream.
 	ScreenSlot uint8  `json:"slot,omitempty"`
 	WindowID   uint64 `json:"windowId,omitempty"`
@@ -108,6 +110,7 @@ type Event struct {
 }
 
 type hostSession struct {
+	desktop    winsvc.DesktopLink
 	diag       hostDiagnostics
 	heartbeat  <-chan time.Time
 	recovery   rtc.Recovery
@@ -171,6 +174,8 @@ type hostSession struct {
 	states         chan peerState
 	connectTimeout *time.Timer
 	connected      bool
+
+	stopPathReports func()
 
 	// The initial setting is passed to a newly constructed encoder. On legacy
 	// workers, later values are only requested targets, not confirmations.
@@ -248,6 +253,9 @@ type hostSession struct {
 }
 
 func (s *hostSession) close() {
+	if s.stopPathReports != nil {
+		s.stopPathReports()
+	}
 	if s.gamepad != nil {
 		s.gamepad.stop() // while its peer is still the active one
 	}
@@ -579,6 +587,21 @@ func isHostCommand(data []byte, kind string) bool {
 	return json.Unmarshal(data, &command) == nil && command.Kind == kind
 }
 
+func desktopApproval(request sigproto.Message, local string, accepted sigproto.Message) winsvc.DesktopApproval {
+	grant := winsvc.DesktopApproval{Requested: request.Mode, Approved: local, Accepted: accepted.Mode}
+	switch {
+	case request.LAN && !request.Account && !request.Assist:
+		grant.Source = "lan"
+	case request.Assist && !request.LAN:
+		grant.Source = "assist"
+	case request.Account && !request.LAN:
+		grant.Source = "account"
+		// accepted.Account has already been restricted to a secure origin.
+		grant.Unlock = accepted.Account && local == sigproto.ModeControl
+	}
+	return grant
+}
+
 func (w *hostWorker) runRequest(parent context.Context, request sigproto.Message, events *eventWriter, messages <-chan sigproto.Message, signalFailure <-chan error, writeSignal func(sigproto.Message) error, nextSignal func(string, time.Duration) (sigproto.Message, error)) (result error) {
 	ctx := parent
 	var err error
@@ -711,6 +734,10 @@ func (w *hostWorker) runRequest(parent context.Context, request sigproto.Message
 	s.diag.begin()
 	defer func() { s.endDiagnostics(result) }()
 	defer cancel()
+	if config.Resident && !display {
+		s.desktop = winsvc.OpenDesktopLease(desktopApproval(request, approval.Mode, approved))
+		defer s.desktop.Close()
+	}
 	if _, err := rand.Read(s.automaticNonce[:]); err != nil {
 		return fmt.Errorf("无法创建码率请求标识: %w", err)
 	}
@@ -722,7 +749,6 @@ func (w *hostWorker) runRequest(parent context.Context, request sigproto.Message
 	if err := s.setupPeer(receiver, writeSignal, nextSignal); err != nil {
 		return err
 	}
-	defer rtc.ReportPath(ctx, approved, s.activePeer.Load, writeSignal)()
 	return s.loop()
 }
 
@@ -815,7 +841,11 @@ func (s *hostSession) setupPeer(receiver *filetransfer.Receiver, writeSignal fun
 		return err
 	}
 	s.states = make(chan peerState, 8)
-	watchPeer(s.ctx, pc, s.states)
+	// The broker's direct-path deadline runs from the answer. Screen setup
+	// can outlast it, so report a connected transport independently of video.
+	wake, stop := rtc.StartPathReports(s.ctx, s.approved, s.activePeer.Load, writeSignal)
+	s.stopPathReports = stop
+	watchPeer(s.ctx, pc, s.states, wake)
 	offer, err := pc.CreateOffer(nil)
 	if err != nil {
 		return err
@@ -1017,6 +1047,7 @@ func (s *hostSession) loop() error {
 	for {
 		select {
 		case <-s.heartbeat:
+			s.desktop.Renew()
 			s.events.send(Event{Kind: "heartbeat"})
 		case state := <-s.states:
 			if done, err := s.handlePeerState(state); done {

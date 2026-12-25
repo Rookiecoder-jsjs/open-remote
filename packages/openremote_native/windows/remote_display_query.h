@@ -6,9 +6,42 @@
 #pragma once
 
 #include <cstdint>
+#include <set>
+#include <tuple>
 #include <vector>
 
 namespace openremote_native::virtual_display {
+
+// QDC_ALL_PATHS can list the same connector with several source IDs.
+// Count targets by adapter LUID and target ID, independently of the source.
+using DisplayTargets = std::set<std::tuple<std::int32_t, std::uint32_t, std::uint32_t>>;
+
+// Windows can remember all four outputs as detached, especially alongside
+// another virtual adapter. Once they are stable, try extending the desktop
+// once. A failed attempt leaves the usual PnP wait and fallback in charge.
+class IdleDisplayOutputs {
+ public:
+  bool ShouldAttach(const DisplayTargets& targets, bool idle) {
+    if (tried_) return false;
+    if (!idle || targets.size() != 4) {
+      previous_.clear();
+      return false;
+    }
+    if (previous_ != targets) {
+      previous_ = targets;
+      stable_ = 0;
+      return false;
+    }
+    if (++stable_ < 6) return false;  // Six 150 ms intervals, as for active outputs.
+    tried_ = true;
+    return true;
+  }
+
+ private:
+  DisplayTargets previous_;
+  int stable_ = 0;
+  bool tried_ = false;
+};
 
 // The two counts are capacities on input and actual lengths on success.
 template <class Path, class Mode, class Query>

@@ -354,6 +354,12 @@ func (b *broker) submitDeviceAppsCatalog(w http.ResponseWriter, r *http.Request)
 
 	now := time.Now()
 	b.mu.Lock()
+	// The account may have been removed while reading the catalog body.
+	if !b.config.Accounts.alive(owner) {
+		b.mu.Unlock()
+		accountError(w, 401, "请重新登录")
+		return
+	}
 	if len(b.appCatalogs) >= 256 {
 		for k, v := range b.appCatalogs {
 			if now.Sub(v.fetchedAt) > catalogIconKeepTTL {

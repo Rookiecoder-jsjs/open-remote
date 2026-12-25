@@ -169,6 +169,9 @@ func (s *AccountStore) updateRecordLocked(user string, change func(*credentialRe
 	if err := readJSON(file, &record); err != nil {
 		return err
 	}
+	if record.Deleting {
+		return errDeletionPending
+	}
 	if err := change(&record); err != nil {
 		return err
 	}
@@ -350,9 +353,9 @@ func (s *AccountStore) completeTwoFactor(ticket, code, ip string) (AccountSessio
 		return AccountSession{}, nil, errTwoFactorTicket
 	}
 	record, err := s.readRecord(entry.user)
-	if err != nil || record.Disabled {
+	if err != nil || record.Disabled || entry.version != record.SessionVersion {
 		s.dropTicket(ticket)
-		if err == nil {
+		if err == nil && record.Disabled {
 			return AccountSession{}, entry, errAccountDisabled
 		}
 		return AccountSession{}, entry, errTwoFactorTicket
@@ -366,7 +369,7 @@ func (s *AccountStore) completeTwoFactor(ticket, code, ip string) (AccountSessio
 		return AccountSession{}, entry, err
 	}
 	s.dropTicket(ticket)
-	session, err := s.createSessionFrom(entry.user, entry.device, entry.version, ip, true)
+	session, err := s.createSessionFrom(entry.user, entry.device, entry.version, ip, sessionTwoFactor)
 	if err != nil {
 		return AccountSession{}, entry, err
 	}
@@ -565,6 +568,9 @@ func (s *AccountStore) setDisabled(user string, disabled bool) error {
 
 // issueSessionLocked writes a session for an already-bound device (or none).
 func (s *AccountStore) issueSessionLocked(user, deviceID, version string) (AccountSession, error) {
+	if !s.sessionVersionMatches(user, version) {
+		return AccountSession{}, errTwoFactorTicket
+	}
 	token, err := randomHex(32)
 	if err != nil {
 		return AccountSession{}, err

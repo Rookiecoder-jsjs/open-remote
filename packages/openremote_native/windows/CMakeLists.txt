@@ -43,6 +43,7 @@ list(APPEND PLUGIN_SOURCES
   "viewer_picture_output.h"
   "remote_desk_link.cpp"
   "remote_desk_link.h"
+  "remote_desk_shadow.h"
   "remote_apps.cpp"
   "remote_apps.h"
   "remote_host_session.cpp"

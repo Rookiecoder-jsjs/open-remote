@@ -95,7 +95,7 @@ func (s *AccountStore) getFavoriteCode(user, assistID string) (string, bool) {
 	return "", false
 }
 
-func (s *AccountStore) addFavorite(user, assistID, alias, code, knownName, knownOS string, now time.Time) (storedFavorite, error) {
+func (s *AccountStore) addFavorite(owner identity, assistID, alias, code, knownName, knownOS string, now time.Time) (storedFavorite, error) {
 	var enc string
 	var err error
 	if code != "" {
@@ -106,6 +106,10 @@ func (s *AccountStore) addFavorite(user, assistID, alias, code, knownName, known
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.alive(owner) {
+		return storedFavorite{}, errBadCredentials
+	}
+	user := owner.User
 	list, err := s.loadFavoritesLocked(user)
 	if err != nil {
 		return storedFavorite{}, err
@@ -339,8 +343,11 @@ func (b *broker) addAccountFavorite(w http.ResponseWriter, r *http.Request) {
 	if b.config.Accounts.isAssistEnabled(idx.User, idx.DeviceID) {
 		knownName, knownOS = dev.Name, dev.Platform
 	}
-	entry, err := b.config.Accounts.addFavorite(id.User, assistID, alias, code, knownName, knownOS, time.Now())
+	entry, err := b.config.Accounts.addFavorite(id, assistID, alias, code, knownName, knownOS, time.Now())
 	switch {
+	case errors.Is(err, errBadCredentials):
+		accountError(w, 401, "请重新登录")
+		return
 	case errors.Is(err, errFavoriteExists):
 		accountError(w, 409, err.Error())
 		return

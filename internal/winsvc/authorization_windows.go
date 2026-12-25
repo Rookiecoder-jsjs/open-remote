@@ -162,6 +162,7 @@ func alive(h windows.Handle) bool {
 type caller struct {
 	processID
 	process windows.Handle
+	worker  bool
 }
 
 func (c caller) current() bool { return alive(c.process) && c.user == consoleLogin() }
@@ -169,12 +170,13 @@ func (c caller) current() bool { return alive(c.process) && c.user == consoleLog
 // Pin the client immediately on accept, before reading even the request.
 // Reject processes created after acceptance, recheck the pipe PID, token,
 // session and liveness, and deliver the desktop handle to this process only.
-func authenticate(pipe windows.Handle, accepted int64, expected callerManifest) (client caller, err error) {
+func authenticate(pipe windows.Handle, accepted int64, expected callerManifest, workerDigest string) (client caller, err error) {
 	var pid uint32
 	if windows.GetNamedPipeClientProcessId(pipe, &pid) != nil {
 		return caller{}, denied
 	}
-	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_DUP_HANDLE|windows.SYNCHRONIZE, false, pid)
+	// An agent can attest a session, never receive a desktop handle.
+	process, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, pid)
 	if err != nil {
 		return caller{}, denied
 	}
@@ -204,6 +206,11 @@ func authenticate(pipe windows.Handle, accepted int64, expected callerManifest) 
 		return caller{}, denied
 	}
 	path := windows.UTF16ToString(buf)
+	workerPath := filepath.Join(filepath.Dir(expected.Path), "open-remote.exe")
+	worker := workerDigest != "" && strings.EqualFold(path, workerPath)
+	if worker {
+		expected = callerManifest{Path: workerPath, Digest: workerDigest}
+	}
 	if !strings.EqualFold(path, expected.Path) {
 		return caller{}, denied
 	}
@@ -213,18 +220,27 @@ func authenticate(pipe windows.Handle, accepted int64, expected callerManifest) 
 		if err != nil {
 			return caller{}, denied
 		}
+		if !worker {
+			for _, name := range callerFiles {
+				hash, err := imageDigest(filepath.Join(filepath.Dir(path), name))
+				if err != nil || hash != expected.Dependencies[name] {
+					return caller{}, denied
+				}
+			}
+		}
+	} else {
+		if Protected(path) != nil {
+			return caller{}, denied
+		}
 		for _, name := range callerFiles {
-			hash, err := imageDigest(filepath.Join(filepath.Dir(path), name))
-			if err != nil || hash != expected.Dependencies[name] {
+			if Protected(filepath.Join(filepath.Dir(path), name)) != nil {
 				return caller{}, denied
 			}
 		}
-	} else if Protected(path) != nil {
-		return caller{}, denied
 	}
 	var peer uint32
 	if windows.GetNamedPipeClientProcessId(pipe, &peer) != nil || !authorized(id, consoleLogin(), peer, accepted, alive(process), path, digest, expected) {
 		return caller{}, denied
 	}
-	return caller{id, process}, nil
+	return caller{id, process, worker}, nil
 }

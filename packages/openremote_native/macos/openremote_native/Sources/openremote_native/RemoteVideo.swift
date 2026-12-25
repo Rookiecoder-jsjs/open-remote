@@ -270,6 +270,17 @@ final class VideoEncoder {
     return ok
   }
 
+  // Called on the capture queue just before submitting a fresh buffer.
+  // A sync sample already in flight may still belong to the lock screen.
+  private var confirmation: (from: CMTime, ready: () -> Void)?
+
+  func confirmNextKeyframe(_ ready: @escaping () -> Void) {
+    lock.lock()
+    confirmation = (CMTime(value: nextPTS, timescale: 1_000_000_000), ready)
+    needsKeyframe = true
+    lock.unlock()
+  }
+
   func requestKeyframe() {
     lock.lock()
     needsKeyframe = true
@@ -314,6 +325,10 @@ final class VideoEncoder {
       return
     }
     awaitingSync = false
+    if sync, let probe = confirmation, CMSampleBufferGetPresentationTimeStamp(sample) >= probe.from {
+      confirmation = nil
+      DispatchQueue.main.async(execute: probe.ready)
+    }
     if sync { RemoteTrace.shared.add(forced ? "vt-forced-sync-bytes" : "vt-unforced-sync-bytes", Double(rawSize)) }
   }
 

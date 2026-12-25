@@ -22,6 +22,9 @@ const _reasons = <String, String>{
   '被控端的上一次远程连接还没有完全结束，请稍后重试':
       'The previous session on the host is still closing. Try again shortly',
   '被控端无法读取显示器布局': 'The host could not read its display layout',
+  '被控端创建虚拟屏超时': 'The host timed out creating a virtual display',
+  '无法创建虚拟屏，请检查被控端的虚拟显示器驱动':
+      'Could not create a virtual display. Check the virtual display driver on the host',
   '被控端的系统助手已断开，请重试': 'The system helper on the host disconnected. Try again',
   '被控端没有录屏权限，请在电脑上允许':
       'The host has no screen recording permission. Allow it on that computer',
@@ -248,6 +251,8 @@ const _reasons = <String, String>{
   '操作过于频繁，请稍后再试': 'Too many requests. Try again later',
   '无法生成图形验证码，请稍后再试': 'Could not create the image code. Try again later',
   '图形验证码错误或已过期': 'The image code is wrong or expired',
+  '服务器仅限邀请注册，请使用有效的邀请验证码或联系管理员重发':
+      'Registration is by invitation only. Enter a valid invitation code or ask the administrator to resend it',
   '服务器未配置邮件服务，暂不支持注册':
       'This server cannot send email, so sign-up is unavailable',
   '服务器未配置密码重置邮件': 'This server cannot send password reset emails',

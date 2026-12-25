@@ -70,11 +70,12 @@ func (b *broker) sendResetCode(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer cancel()
 		defer func() { <-b.resetMailSlots }()
-		exists, err := b.config.Accounts.exists(email)
-		if err == nil && exists {
+		record, err := b.config.Accounts.readRecord(email)
+		exists := err == nil && !record.Deleting && !record.Invited
+		if exists {
 			err = mailer.SendPasswordResetCode(ctx, email, code, emailCodeTTL)
 		}
-		if err != nil {
+		if exists && err != nil {
 			log.Print("password reset email could not be sent")
 		}
 		if err != nil || !exists {
@@ -125,6 +126,8 @@ func (b *broker) resetAccountPassword(w http.ResponseWriter, r *http.Request) {
 		accountError(w, 429, "账号服务正忙，请稍后再试")
 		return
 	}
+	b.config.Accounts.deleteMu.RLock()
+	defer b.config.Accounts.deleteMu.RUnlock()
 	if !b.resetCodes.verifyAndConsume(email, input.Code, time.Now()) {
 		accountError(w, 400, "邮箱验证码错误或已过期")
 		return

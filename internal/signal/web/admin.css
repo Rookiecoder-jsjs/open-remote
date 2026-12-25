@@ -82,12 +82,45 @@ input:focus, select:focus, textarea:focus { outline: 2px solid var(--accent); ou
 
 main { padding: 20px 28px 40px; min-width: 0; }
 .bar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+#new-account { margin: 0 8px 0 auto; }
+.account-dialog { width: min(390px, 100% - 32px); padding: 22px; color: var(--text); box-shadow: 0 18px 60px #0002; }
+.account-dialog::backdrop { background: rgb(10 16 28 / 42%); }
+.account-dialog small, #manage-email { color: var(--text2); overflow-wrap: anywhere; }
+.account-dialog .status { margin: 0; }
+.dialog-buttons { display: flex; justify-content: flex-end; gap: 8px; }
+.account-dialog .dialog-buttons button { padding: 8px 14px; font-size: 14px; }
+#manage-email { margin: 4px 0 16px; }
+#manage-actions { display: grid; gap: 8px; }
+#manage-actions button { text-align: left; }
+#manage-actions button:hover { background: var(--hover); }
+#close-manage { margin-top: 18px; width: 100%; }
+[data-panel="accounts"] :is(th:last-child, td.actions) { position: sticky; right: 0; background: var(--surface); box-shadow: -1px 0 var(--divider); }
+[data-panel="accounts"] th:last-child { background: var(--muted-surface); }
+.account-summary { display: none; }
+@media (max-width: 760px) {
+  #accounts td:first-child { min-width: calc(100vw - 98px); max-width: calc(100vw - 98px); overflow-wrap: anywhere; white-space: normal; }
+  #accounts td.actions { width: 72px; }
+  #accounts td.actions button { padding: 7px 10px; }
+  .account-summary { display: flex; align-items: center; gap: 8px; margin-top: 4px; color: var(--text2); font-size: 12px; }
+}
 
 .stats { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 12px; }
 .stat { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px; }
 .stat .label { color: var(--text2); font-size: 13px; }
 .stat .value { font-size: 24px; font-weight: 600; margin-top: 4px; }
 .stat .value.small { font-size: 16px; }
+.version-card { margin-top: 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 14px 16px; }
+.version-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.version-head .label { color: var(--text2); font-size: 13px; }
+.version-head .sub { color: var(--text3); font-size: 12px; }
+.version-list { display: flex; flex-wrap: wrap; gap: 8px; }
+.version-empty { color: var(--text3); font-size: 13px; }
+.tag.ver { color: var(--text); font-variant-numeric: tabular-nums; }
+button.tag { padding: 3px 10px; font-size: 12px; background: var(--muted-surface); color: var(--text2); border: 1px solid var(--border); border-radius: 999px; }
+button.tag.ver { color: var(--text); }
+button.tag:hover { border-color: var(--accent); }
+.ver-count { margin-left: 6px; color: var(--accent); font-variant-numeric: tabular-nums; }
+td.ver-cell { font-variant-numeric: tabular-nums; }
 
 .table-wrap { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; }
@@ -120,6 +153,7 @@ td.pre { white-space: pre-wrap; max-width: 420px; }
 
 .filters { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
 .filters input { flex: 1 1 200px; }
+.filters .ver-input { flex: 0 1 180px; }
 .pager { display: flex; align-items: center; justify-content: flex-end; gap: 12px; margin-top: 12px; color: var(--text2); }
 
 .config { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; margin: 0; }

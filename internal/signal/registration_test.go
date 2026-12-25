@@ -333,6 +333,15 @@ func TestRegistrationDisabledWithoutMailer(t *testing.T) {
 }
 
 func TestSMTPMailerDeliversVerificationCode(t *testing.T) {
+	testSMTPDelivery(t, (*SMTPMailer).SendVerificationCode, "注册 Open Remote 账号")
+}
+
+func TestSMTPMailerDeliversInvitation(t *testing.T) {
+	testSMTPDelivery(t, (*SMTPMailer).SendInvitation, "选择「注册」", "无需再点", "10 分钟内有效")
+}
+
+func testSMTPDelivery(t *testing.T, send func(*SMTPMailer, context.Context, string, string, time.Duration) error, expected ...string) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -428,8 +437,8 @@ func TestSMTPMailerDeliversVerificationCode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := mailer.SendVerificationCode(context.Background(), "alice@example.com", "849201", 10*time.Minute); err != nil {
-		t.Fatalf("SendVerificationCode: %v", err)
+	if err := send(mailer, context.Background(), "alice@example.com", "849201", 10*time.Minute); err != nil {
+		t.Fatalf("send: %v", err)
 	}
 	<-done
 	mu.Lock()
@@ -457,8 +466,10 @@ func TestSMTPMailerDeliversVerificationCode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode mail body: %v", err)
 	}
-	if !strings.Contains(string(decoded), "849201") {
-		t.Fatalf("verification code missing in body: %q", string(decoded))
+	for _, part := range append(expected, "849201") {
+		if !strings.Contains(string(decoded), part) {
+			t.Fatalf("verification email missing %q", part)
+		}
 	}
 }
 

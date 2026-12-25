@@ -604,6 +604,7 @@ class _SessionPreviewPageState extends State<SessionPreviewPage>
       seed: widget.seed,
       reason: failure?.reason,
       label: failure?.title ?? switch (_coordinator.phase) {
+        RemotePhase.preparingVideo => s.preparingRemoteVideo,
         RemotePhase.waiting when _coordinator.remote?.isAssist == true =>
           s.waitingApproval,
         _ =>

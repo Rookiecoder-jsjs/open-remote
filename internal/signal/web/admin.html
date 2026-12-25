@@ -22,7 +22,7 @@ Third-party materials retain their own licenses. See THIRD_PARTY.md.
     <div class="card">
       <img src="/icon-192.png" alt="" width="44" height="44">
       <h1>服务器管理</h1>
-      <p class="muted">使用管理员账号登录。管理员必须已开启两步验证。</p>
+      <p class="muted">使用管理员账号登录。服务器默认要求管理员先开启两步验证。</p>
       <form id="password-form">
         <label>邮箱<input name="user" type="email" autocomplete="username" autocapitalize="none" required maxlength="254"></label>
         <label>密码<input name="password" type="password" autocomplete="current-password" required maxlength="256"></label>
@@ -57,6 +57,7 @@ Third-party materials retain their own licenses. See THIRD_PARTY.md.
     <main>
       <header class="bar">
         <h2 id="title">概览</h2>
+        <button id="new-account" hidden>新建账号</button>
         <button id="refresh" class="ghost">刷新</button>
       </header>
       <p id="privacy" hidden class="traffic-note"></p>
@@ -64,21 +65,74 @@ Third-party materials retain their own licenses. See THIRD_PARTY.md.
 
       <section data-panel="overview">
         <div id="stats" class="stats"></div>
+        <div id="client-versions" class="version-card"></div>
         <p class="traffic-note">中继入口为服务器收到的流量，出口为服务器对外发出的流量。按有效载荷统计，不含协议头和实例内转发。今日流量合计收发，自服务器今日 0 点或信令启动时起算。</p>
       </section>
 
       <section data-panel="accounts" hidden>
+        <form id="account-filter" class="filters">
+          <input name="q" type="search" placeholder="按邮箱或 IP 筛选" autocapitalize="none" aria-label="账号筛选">
+          <select name="status" aria-label="账号状态">
+            <option value="">全部状态</option>
+            <option value="online">有在线设备</option>
+            <option value="invited">待验证</option>
+            <option value="disabled">已禁用</option>
+            <option value="locked">锁定中</option>
+          </select>
+          <button type="submit" class="ghost">筛选</button>
+          <button type="reset" class="link">清除</button>
+        </form>
+        <dialog id="create-account" class="card account-dialog" aria-labelledby="create-title">
+          <form id="create-form">
+            <h2 id="create-title">新建账号</h2>
+            <label>邮箱<input name="email" type="email" autocomplete="off" autocapitalize="none" required maxlength="254" autofocus></label>
+            <small>系统将发送邀请邮件。收件人需在「注册」页输入验证码并设置密码，验证后才能登录。</small>
+            <p class="status" role="status"></p>
+            <div class="dialog-buttons">
+              <button class="ghost" type="button" id="cancel-create">取消</button>
+              <button type="submit">发送邀请</button>
+            </div>
+          </form>
+        </dialog>
+        <dialog id="manage-account" class="card account-dialog" aria-labelledby="manage-title" aria-describedby="manage-email">
+          <h2 id="manage-title">管理账号</h2>
+          <p id="manage-email"></p>
+          <div id="manage-actions"></div>
+          <button class="ghost" id="close-manage" autofocus>关闭</button>
+        </dialog>
         <div class="table-wrap"><table>
           <thead><tr><th>邮箱</th><th>创建时间</th><th>注册 IP</th><th>最后登录</th><th>登录 IP</th><th>设备</th><th>在线</th><th>两步验证</th><th>状态</th><th>操作</th></tr></thead>
           <tbody id="accounts"></tbody>
         </table></div>
+        <div class="pager"><button id="accounts-prev" class="ghost">上一页</button><span id="accounts-page"></span><button id="accounts-next" class="ghost">下一页</button></div>
       </section>
 
       <section data-panel="devices" hidden>
+        <form id="device-filter" class="filters">
+          <input name="q" type="search" placeholder="按设备名、账号、设备码或 IP 筛选" autocapitalize="none" aria-label="设备筛选">
+          <select name="status" aria-label="设备状态">
+            <option value="">全部状态</option>
+            <option value="online">仅在线</option>
+            <option value="busy">会话中</option>
+            <option value="offline">仅离线</option>
+          </select>
+          <select name="platform" aria-label="平台">
+            <option value="">全部平台</option>
+            <option value="macos">macOS</option>
+            <option value="windows">Windows</option>
+            <option value="android">Android</option>
+            <option value="ios">iOS</option>
+            <option value="linux">Linux</option>
+          </select>
+          <input name="version" type="search" class="ver-input" placeholder="版本，如 0.4.0 或 未知" autocapitalize="none" aria-label="版本筛选">
+          <button type="submit" class="ghost">筛选</button>
+          <button type="reset" class="link">清除</button>
+        </form>
         <div class="table-wrap"><table>
-          <thead><tr><th>设备</th><th>平台</th><th>账号</th><th>状态</th><th>连接 IP</th><th>最近连接</th><th>最后在线</th><th>操作</th></tr></thead>
+          <thead><tr><th>设备</th><th>平台</th><th>版本</th><th>账号</th><th>状态</th><th>连接 IP</th><th>最近连接</th><th>最后在线</th><th>操作</th></tr></thead>
           <tbody id="devices"></tbody>
         </table></div>
+        <div class="pager"><button id="devices-prev" class="ghost">上一页</button><span id="devices-page"></span><button id="devices-next" class="ghost">下一页</button></div>
       </section>
 
       <section data-panel="sessions" hidden>

@@ -278,8 +278,11 @@ void main() {
         expect(starts.first['mode'], 'view');
 
         await sendEvent(1, {'kind': 'accepted', 'mode': 'view'});
+        await sendEvent(1, {'kind': 'state', 'state': 'connected'});
+        expect(find.text('已连接，正在准备远程画面…'), findsOneWidget);
         await sendEvent(1, {'kind': 'video-size', 'width': 1920, 'height': 1080});
         await tester.pump(const Duration(seconds: 1));
+        expect(find.text('已连接，正在准备远程画面…'), findsNothing);
         expect(find.text('仅观看中，触控不会发送到对方'), findsOneWidget);
 
         // Open operations sheet and tap 仅观看 to switch to control.

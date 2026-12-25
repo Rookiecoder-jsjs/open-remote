@@ -987,6 +987,7 @@ class S {
       _t('无法连接 $device', "Can't connect to $device");
   String get connectionLost => _t('连接已断开', 'Disconnected');
   String connectingTo(String device) => _t('正在连接 $device…', 'Connecting to $device…');
+  String get preparingRemoteVideo => _t('已连接，正在准备远程画面…', 'Connected. Preparing the remote screen…');
   String get waitingApproval =>
       _t('等待对方接受', 'Waiting for the other side to accept');
   String get remoteFailed => _t('连接失败', 'Connection failed');

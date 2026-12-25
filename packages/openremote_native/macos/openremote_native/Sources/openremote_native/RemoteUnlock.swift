@@ -43,7 +43,10 @@ final class RemoteUnlock {
   static func wakeLoginWindow() {
     // A Shift tap can dismiss the screen saver or reveal the password field.
     for down in [true, false] {
-      CGEvent(keyboardEventSource: nil, virtualKey: 56, keyDown: down)?.post(tap: .cghidEventTap)
+      guard let event = CGEvent(keyboardEventSource: nil, virtualKey: 56, keyDown: down) else { continue }
+      // The privacy screen blocks unmarked input.
+      InjectedInput.mark(event)
+      event.post(tap: .cghidEventTap)
     }
   }
 
