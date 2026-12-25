@@ -27,6 +27,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
   private var stream: SCStream?
   private var encoder: VideoEncoder?
   private var hdrConverter: HDR10Converter?
+  // One-shot, on videoQueue. A cached idle frame cannot confirm a new desktop.
+  private var freshPicture: (after: UInt64, ready: () -> Void)?
   // videoQueue only: the newest picture, how many idle frames re-encoded it
   // since, and when it arrived.
   private var lastImage: CVPixelBuffer?
@@ -482,6 +484,11 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
   }
 
+  func confirmFreshPicture(_ ready: @escaping () -> Void) {
+    let after = mach_absolute_time()
+    videoWork.async { [weak self] in self?.freshPicture = (after, ready) }
+  }
+
   func requestKeyframe() {
     videoWork.async { [weak self] in
       guard let self else { return }
@@ -566,6 +573,12 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
         completeFrames += 1
         let shown = attachments.first?[.displayTime] as? UInt64 ?? 0
         captureTiming.add(display: shown, received: received, numer: machTimebase.numer, denom: machTimebase.denom)
+        if let probe = freshPicture, !videoPaused, !holdVideo {
+          if (shown == 0 ? received : shown) >= probe.after {
+            freshPicture = nil
+            encoder?.confirmNextKeyframe(probe.ready)
+          }
+        }
         let source = videoPaused ? nil : frameSampler.sample(
           display: shown, received: received, afterWall: afterWall,
           numer: machTimebase.numer, denom: machTimebase.denom, wallUs: Int64(wallUs))

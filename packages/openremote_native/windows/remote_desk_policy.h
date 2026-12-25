@@ -20,6 +20,13 @@ constexpr bool AllowsDeskCommand(bool control, std::string_view kind) {
          kind == "multiscreen-keyframe" || kind == "multiscreen-format";
 }
 
+// A revoked session may finish draining but never start new work. Unlock
+// is a separate scope from ordinary keyboard and mouse control.
+constexpr bool AllowsLiveDeskCommand(bool active, bool control, bool unlock, std::string_view kind) {
+  if (!active) return kind == "stop" || kind == "capture-drain" || (control && kind == "release");
+  return AllowsDeskCommand(control, kind) && (kind != "unlock-request" || unlock);
+}
+
 static_assert(AllowsDeskCommand(false, "start") && AllowsDeskCommand(true, "input"));
 static_assert(!AllowsDeskCommand(false, "input") && !AllowsDeskCommand(false, "unlock-request"));
 static_assert(!AllowsDeskCommand(false, "window-resize") && !AllowsDeskCommand(false, "window-focus"));

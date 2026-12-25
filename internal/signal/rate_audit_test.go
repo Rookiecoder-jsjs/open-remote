@@ -63,8 +63,12 @@ func TestWallpaperRateLimitIsPerAccountAcrossSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := &broker{config: ServerConfig{Accounts: store}, attempts: make(map[string]map[string]int)}
+	record, err := store.readRecord(user)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 61; i++ {
-		session, err := store.createSession(user, nil, "")
+		session, err := store.createSession(user, nil, record.SessionVersion)
 		if err != nil {
 			t.Fatal(err)
 		}

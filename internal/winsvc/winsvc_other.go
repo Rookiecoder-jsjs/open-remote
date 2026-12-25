@@ -19,3 +19,5 @@ func InstallExitCode(err error) int {
 	}
 	return 1
 }
+
+func OpenDesktopLease(DesktopApproval) DesktopLink { return DesktopLink{} }

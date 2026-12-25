@@ -6,7 +6,7 @@
 "use strict";
 
 // Server admin console. Signs in through the normal account API (password,
-// then the two-factor code) and keeps the session in sessionStorage only.
+// then a two-factor code if enabled) and keeps the session in sessionStorage only.
 
 const $ = (selector) => document.querySelector(selector);
 const tokenKey = "openremote-admin-token";
@@ -14,7 +14,10 @@ let token = sessionStorage.getItem(tokenKey) || "";
 let ticket = "";
 let recoveryMode = false;
 let tab = "overview";
+let accountOffset = 0;
+let deviceOffset = 0;
 let eventOffset = 0;
+const pageLimit = 50;
 const eventLimit = 50;
 
 const titles = {overview: "概览", accounts: "账号", devices: "设备", sessions: "进行中会话", notifications: "消息推送", events: "审计日志", config: "配置"};
@@ -23,10 +26,12 @@ const eventNames = {
   register: "注册", password_reset: "重置密码", login: "登录成功", login_failed: "登录失败", account_locked: "账号锁定",
   "2fa_enabled": "开启两步验证", "2fa_disabled": "关闭两步验证", "2fa_recovery_regenerated": "重新生成恢复码", "2fa_reset": "两步验证被重置",
   session_start: "会话开始", session_end: "会话结束", device_bind: "绑定设备", device_remove: "删除设备",
+  admin_create_account: "管理员邀请新用户", admin_resend_invitation: "管理员重发邀请", admin_delete_account: "管理员删除账号", admin_delete_failed: "账号删除未完成",
+  admin_revoke_invitation: "管理员撤销邀请",
   admin_disable: "管理员禁用账号", admin_enable: "管理员启用账号", admin_unlock: "管理员解除锁定", admin_logout: "管理员强制下线",
   admin_reset_2fa: "管理员重置两步验证", admin_kick_device: "管理员踢设备下线", admin_remove_device: "管理员解绑设备", admin_end_session: "管理员断开会话",
   admin_push_notification: "管理员发送消息推送", admin_delete_notification: "管理员删除消息推送",
-  admin_wallpaper_upload: "管理员调整壁纸上传"
+  admin_registration: "管理员调整新用户注册", admin_wallpaper_upload: "管理员调整壁纸上传"
 };
 const failureNames = {password: "密码错误", two_factor: "验证码错误", locked: "账号锁定中", disabled: "账号已禁用"};
 const modeNames = {control: "远程控制", view: "远程查看", files: "文件传输", terminal: "远程终端"};
@@ -87,6 +92,19 @@ function formatDuration(seconds) {
   return `${seconds} 秒`;
 }
 
+function formatVersion(version, build) {
+  if (!version) return "";
+  return build ? `${version} (${build})` : version;
+}
+
+function sessionPeerSub(user, version, build) {
+  const parts = [];
+  if (user) parts.push(user);
+  const ver = formatVersion(version, build);
+  if (ver) parts.push("v" + ver);
+  return parts.join(" · ") || "—";
+}
+
 function setStatus(message, ok = false) {
   const status = $("#status");
   status.textContent = message || "";
@@ -100,16 +118,24 @@ function emptyRow(tbody, columns, message) {
 // ---- Sign-in ----
 
 function showSignIn(message = "") {
+  $("#create-account").close();
+  $("#manage-account").close();
   $("#app").hidden = true;
   // A signed-out page must not retain IP rows or filters in the DOM.
+  accountRequest++;
+  deviceRequest++;
   sessionRequest++;
   eventRequest++;
   sessionIP = "";
   pendingRows = null;
+  accountOffset = 0;
+  deviceOffset = 0;
   eventOffset = 0;
   for (const name of Object.keys(columns)) $("#" + name).replaceChildren();
+  $("#client-versions").replaceChildren();
   for (const input of document.querySelectorAll(".filters input")) input.value = "";
-  $("#event-filter").elements.type.value = "";
+  for (const select of document.querySelectorAll(".filters select")) select.value = "";
+  for (const id of ["#accounts-page", "#devices-page", "#page"]) $(id).textContent = "";
   $("#who").textContent = "";
   tab = "overview";
   $("#signin").hidden = false;
@@ -213,12 +239,12 @@ $("#refresh").addEventListener("click", () => show(tab));
 // Columns in DOM order. Action headers are deliberately absent.
 const columns = {
   accounts: ["email", "createdAt", "registrationIp", "lastLogin", "lastLoginIp", "devices", "online", "twoFactor", "status"],
-  devices: ["name", "platform", "user", "status", "connectionIp", "connectedAt", "lastSeen"],
+  devices: ["name", "platform", "appVersion", "user", "status", "connectionIp", "connectedAt", "lastSeen"],
   sessions: ["viewerName", "viewerIp", "hostName", "hostIp", "kind", "path", "upBps", "downBps", "rttMs", "started", "duration"],
   notifications: ["category", "title", "body", "author", "createdAt"],
   events: ["time", "type", "user", "actor", "device", "detail", "duration", "ip", "viewerIp", "hostIp"]
 };
-const descendingFirst = new Set(["createdAt", "lastLogin", "devices", "online", "connectedAt", "lastSeen", "upBps", "downBps", "rttMs", "started", "duration", "time"]);
+const descendingFirst = new Set(["createdAt", "lastLogin", "devices", "online", "appVersion", "connectedAt", "lastSeen", "upBps", "downBps", "rttMs", "started", "duration", "time"]);
 const orders = {};
 function ordered(name, rows) {
   const state = orders[name];
@@ -228,8 +254,9 @@ function ordered(name, rows) {
     const field = state.field;
     switch (field) {
       case "status": return name === "devices" ? (row.busy ? 0 : row.online ? 1 : 2)
-        : row.disabled ? 0 : row.lockedUntil > now ? 1 : 2;
+        : row.deleting ? 0 : row.invited ? 1 : row.disabled ? 2 : row.lockedUntil > now ? 3 : 4;
       case "twoFactor": return Number(row.twoFactor);
+      case "appVersion": return formatVersion(row.appVersion, row.appBuild) || null;
       case "duration": return row.started ? now - row.started : null;
       case "kind": return row.kind + "/" + row.mode;
       case "upBps": case "downBps": return row.source && !row.rateMissing ? row[field] : null;
@@ -247,14 +274,16 @@ for (const [name, fields] of Object.entries(columns)) {
       const state = orders[name] = adminSort.next(orders[name], field, descendingFirst.has(field));
       for (const header of headers) header.removeAttribute("aria-sort");
       if (state) th.setAttribute("aria-sort", state.order === "asc" ? "ascending" : "descending");
-      if (name === "events") eventOffset = 0;
+      if (name === "accounts") accountOffset = 0;
+      else if (name === "devices") deviceOffset = 0;
+      else if (name === "events") eventOffset = 0;
       show(name);
     }}, th.textContent));
   });
 }
 
 let sessionIP = "";
-let eventRequest = 0, sessionRequest = 0;
+let accountRequest = 0, deviceRequest = 0, eventRequest = 0, sessionRequest = 0;
 function ipCell(ip, panel = "events") {
   if (!ip) return el("td", {}, "—");
   return el("td", {}, el("button", {type: "button", class: "link ip", title: "筛选同一 IP", onclick: () => {
@@ -272,9 +301,11 @@ $("#session-filter").addEventListener("submit", event => {
   sessionIP = event.target.elements.ip.value.trim();
   show("sessions");
 });
-for (const [form, panel] of [["#session-filter", "sessions"], ["#event-filter", "events"]]) {
+for (const [form, panel] of [["#account-filter", "accounts"], ["#device-filter", "devices"], ["#session-filter", "sessions"], ["#event-filter", "events"]]) {
   $(form).addEventListener("reset", () => queueMicrotask(() => {
-    if (panel === "sessions") sessionIP = "";
+    if (panel === "accounts") accountOffset = 0;
+    else if (panel === "devices") deviceOffset = 0;
+    else if (panel === "sessions") sessionIP = "";
     else eventOffset = 0;
     show(panel);
   }));
@@ -282,9 +313,9 @@ for (const [form, panel] of [["#session-filter", "sessions"], ["#event-filter", 
 
 function sessionRow(s, now) {
   return el("tr", {"data-id": s.id},
-    el("td", {}, s.viewerName || (s.kind === "code" ? "配对码访客" : "未知设备"), el("span", {class: "sub"}, s.viewerUser || "—")),
+    el("td", {}, s.viewerName || (s.kind === "code" ? "配对码访客" : "未知设备"), el("span", {class: "sub"}, sessionPeerSub(s.viewerUser, s.viewerVersion, s.viewerBuild))),
     ipCell(s.viewerIp, "sessions"),
-    el("td", {}, s.hostName || "—", el("span", {class: "sub"}, s.hostUser || "—")),
+    el("td", {}, s.hostName || "—", el("span", {class: "sub"}, sessionPeerSub(s.hostUser, s.hostVersion, s.hostBuild))),
     ipCell(s.hostIp, "sessions"),
     el("td", {}, (kindNames[s.kind] || s.kind) + " · " + (modeNames[s.mode] || s.mode)),
     ...trafficCells(s),
@@ -363,11 +394,12 @@ async function show(next, automatic = false) {
   for (const button of document.querySelectorAll("#tabs button")) button.classList.toggle("active", button.dataset.tab === tab);
   for (const panel of document.querySelectorAll("[data-panel]")) panel.hidden = panel.dataset.panel !== tab;
   $("#title").textContent = titles[tab];
+  $("#new-account").hidden = tab !== "accounts";
   setStatus("");
   try {
     await loaders[tab](automatic);
   } catch (error) {
-    if (error.status === 401 || error.code === "admin_2fa_required" || error.code === "not_admin") {
+    if (error.status === 401 || error.code === "admin_2fa_required" || error.code === "admin_password_required" || error.code === "not_admin") {
       token = "";
       sessionStorage.removeItem(tokenKey);
       showSignIn(error.message);
@@ -388,11 +420,137 @@ async function act(message, request, confirmText) {
   }
 }
 
+function manageAccount(a) {
+  const dialog = $("#manage-account");
+  const actions = $("#manage-actions");
+  const target = "/admin/api/accounts/" + encodeURIComponent(a.email);
+  $("#manage-email").textContent = a.email;
+  actions.replaceChildren();
+  function action(label, path, success, question) {
+    const request = () => {
+      dialog.close();
+      if (path) return api(target + path, {method: "POST"});
+      return api(target + (a.invited ? "/invitation" : ""), {method: "DELETE"});
+    };
+    actions.append(el("button", {class: path ? "plain" : "danger", onclick: () => act(success, request, question)}, label));
+  }
+  if (a.invited && !a.deleting) {
+    action("重新发送邀请", "/resend-invitation", "已重发邀请至 " + a.email);
+  } else if (!a.deleting) {
+    if (a.disabled) action("启用账号", "/enable", "已启用 " + a.email);
+    else action("禁用账号", "/disable", "已禁用 " + a.email, "禁用 " + a.email + "？该账号会立即下线且无法登录。");
+    if (a.lockedUntil > Date.now() / 1000) action("解除锁定", "/unlock", "已解除锁定");
+    action("强制下线", "/logout", "已强制下线 " + a.email, "让 " + a.email + " 在所有设备上退出登录？");
+    if (a.twoFactor) action("重置两步验证", "/reset-2fa", "已重置两步验证", "重置 " + a.email + " 的两步验证？该账号会下线，之后只需密码即可登录。");
+  }
+  if (a.invited && !a.deleting) action("撤销邀请", "", "已撤销邀请", "撤销对 " + a.email + " 的邀请？已发送的验证码将失效。");
+  else if (!a.admin) action(a.deleting ? "重试删除" : "删除账号", "", "已删除 " + a.email,
+    "永久删除 " + a.email + "？\n\n该账号会立即下线，服务器上的设备绑定、收藏、协助设置、壁纸和快捷启动数据将被清除。此操作无法撤销，不影响设备上的局域网配对。");
+  dialog.showModal();
+}
+
+$("#close-manage").addEventListener("click", () => $("#manage-account").close());
+$("#manage-account").addEventListener("close", () => {
+  $("#manage-email").textContent = "";
+  $("#manage-actions").replaceChildren();
+});
+
+const createDialog = $("#create-account");
+const createForm = $("#create-form");
+$("#new-account").addEventListener("click", () => createDialog.showModal());
+$("#cancel-create").addEventListener("click", () => createDialog.close());
+createDialog.addEventListener("close", () => {
+  createForm.reset();
+  createForm.querySelector(".status").textContent = "";
+});
+createForm.addEventListener("submit", async event => {
+  event.preventDefault();
+  const button = createForm.querySelector("[type=submit]");
+  if (button.disabled) return;
+  const body = {email: createForm.elements.email.value.trim()};
+  const status = createForm.querySelector(".status");
+  status.textContent = "";
+  button.disabled = $("#new-account").disabled = true;
+  try {
+    const account = await api("/admin/api/accounts", {method: "POST", body});
+    createDialog.close();
+    setStatus("邀请已发送至 " + account.email, true);
+    await loaders.accounts();
+  } catch (error) {
+    if (createDialog.open) status.textContent = error.message;
+    else setStatus(error.message);
+  } finally {
+    button.disabled = $("#new-account").disabled = false;
+  }
+});
+
 function stat(label, value, small = false) {
   return el("div", {class: "stat"}, el("div", {class: "label"}, label), el("div", {class: small ? "value small" : "value"}, value));
 }
 
 const smtpNames = {smtp: "已配置", log: "未配置（验证码写入日志）", none: "未配置"};
+
+function renderClientVersions(versions, serverVersion) {
+  const box = $("#client-versions");
+  const list = Array.isArray(versions) ? versions : [];
+  const note = [
+    serverVersion ? "服务端 " + serverVersion : "",
+    "按已绑定在线设备统计（网页与配对码连接暂不计入）"
+  ].filter(Boolean).join(" · ");
+  const header = el("div", {class: "version-head"},
+    el("span", {class: "label"}, "在线客户端版本分布"),
+    el("span", {class: "sub"}, note)
+  );
+  if (!list.length) {
+    box.replaceChildren(header, el("div", {class: "version-empty"}, "暂无在线设备"));
+    return;
+  }
+  const chips = list.map((item) => {
+    const unknown = !item.version;
+    return el("button", {
+      type: "button",
+      class: unknown ? "tag" : "tag ver",
+      title: "点击查看该版本的在线设备",
+      onclick: () => {
+        const form = $("#device-filter");
+        form.elements.q.value = "";
+        form.elements.status.value = "online";
+        form.elements.platform.value = "";
+        form.elements.version.value = unknown ? "未知" : item.version;
+        deviceOffset = 0;
+        show("devices");
+      }
+    },
+      unknown ? "未知 / 旧版" : "v" + item.version,
+      el("strong", {class: "ver-count"}, String(item.count))
+    );
+  });
+  box.replaceChildren(header, el("div", {class: "version-list"}, ...chips));
+}
+
+function policyRow(key, label, note, enabled, onMessage, offMessage, confirmEnable) {
+  const toggle = el("button", {
+    type: "button", role: "switch", "aria-checked": String(enabled),
+    "aria-label": label, class: enabled ? "small" : "small ghost"
+  }, enabled ? "已开启" : "已关闭");
+  toggle.addEventListener("click", async () => {
+    if (!enabled && confirmEnable && !confirm(confirmEnable)) return;
+    toggle.disabled = true;
+    try {
+      await api("/admin/api/config/" + key, {method: "PUT", body: {enabled: !enabled}});
+      enabled = !enabled;
+      toggle.setAttribute("aria-checked", String(enabled));
+      toggle.classList.toggle("ghost", !enabled);
+      toggle.textContent = enabled ? "已开启" : "已关闭";
+      if (toggle.isConnected) setStatus(enabled ? onMessage : offMessage, true);
+    } catch (error) {
+      if (toggle.isConnected) setStatus(error.message + "，请刷新配置确认当前状态");
+    } finally {
+      toggle.disabled = false;
+    }
+  });
+  return [el("span", {}, label, el("small", {class: "policy-note"}, note)), toggle];
+}
 
 const loaders = {
   async overview() {
@@ -412,50 +570,95 @@ const loaders = {
       stat("TURN 中继", data.turn ? "已配置" : "未配置", true),
       stat("邮件（SMTP）", smtpNames[data.smtp] || data.smtp, true)
     );
+    renderClientVersions(data.clientVersions, data.serverVersion);
   },
 
-  async accounts() {
-    const list = ordered("accounts", await api("/admin/api/accounts"));
+  async accounts(automatic = false) {
+    const form = $("#account-filter");
+    const query = new URLSearchParams({offset: String(accountOffset), limit: String(pageLimit)});
+    if (form.elements.q.value.trim()) query.set("q", form.elements.q.value.trim());
+    if (form.elements.status.value) query.set("status", form.elements.status.value);
+    if (orders.accounts) {
+      query.set("sort", orders.accounts.field);
+      query.set("order", orders.accounts.order);
+    }
+    const request = ++accountRequest;
     const tbody = $("#accounts");
-    if (!list.length) return emptyRow(tbody, 10, "暂无账号");
-    const me = $("#who").textContent;
-    const now = Date.now() / 1000;
-    tbody.replaceChildren(...list.map((a) => {
-      const target = "/admin/api/accounts/" + encodeURIComponent(a.email) + "/";
-      const self = a.email === me;
-      const state = a.disabled ? el("span", {class: "tag off"}, "已禁用")
-        : a.lockedUntil > now ? el("span", {class: "tag warn"}, "锁定至 " + formatTime(a.lockedUntil).slice(11))
-        : el("span", {class: "tag on"}, "正常");
-      const actions = el("td", {class: "actions"});
-      if (!self) {
-        actions.append(a.disabled
-          ? el("button", {class: "small plain", onclick: () => act("已启用 " + a.email, () => api(target + "enable", {method: "POST"}))}, "启用")
-          : el("button", {class: "small danger", onclick: () => act("已禁用 " + a.email, () => api(target + "disable", {method: "POST"}), `禁用 ${a.email}？该账号会立即下线且无法登录。`)}, "禁用"));
-        actions.append(el("button", {class: "small plain", onclick: () => act("已强制下线 " + a.email, () => api(target + "logout", {method: "POST"}), `让 ${a.email} 在所有设备上退出登录？`)}, "强制下线"));
-        if (a.twoFactor) actions.append(el("button", {class: "small danger", onclick: () => act("已重置两步验证", () => api(target + "reset-2fa", {method: "POST"}), `重置 ${a.email} 的两步验证？该账号会下线，之后只需密码即可登录。`)}, "重置两步验证"));
-        if (a.lockedUntil > now) actions.append(el("button", {class: "small plain", onclick: () => act("已解除锁定", () => api(target + "unlock", {method: "POST"}))}, "解除锁定"));
-      } else {
-        actions.append(el("span", {class: "sub"}, "当前账号"));
-      }
-      return el("tr", {},
-        el("td", {}, a.email, a.admin ? el("span", {class: "sub"}, "管理员") : null),
-        el("td", {}, formatTime(a.createdAt)),
-        ipCell(a.registrationIp),
-        el("td", {}, formatTime(a.lastLogin)),
-        ipCell(a.lastLoginIp),
-        el("td", {}, a.devices),
-        el("td", {}, a.online),
-        el("td", {}, el("span", {class: a.twoFactor ? "tag on" : "tag"}, a.twoFactor ? "已开启" : "未开启")),
-        el("td", {}, state),
-        actions);
-    }));
+    if (!automatic) {
+      emptyRow(tbody, 10, "加载中…");
+      $("#accounts-prev").disabled = true;
+      $("#accounts-next").disabled = true;
+    }
+    const data = await api("/admin/api/accounts?" + query);
+    if (request !== accountRequest) return;
+    const list = Array.isArray(data) ? data : (data.accounts || []);
+    const total = Array.isArray(data) ? list.length : (data.total || 0);
+    if (total > 0 && accountOffset >= total) {
+      accountOffset = Math.max(0, Math.floor((total - 1) / pageLimit) * pageLimit);
+      return loaders.accounts(automatic);
+    }
+    if (!list.length) emptyRow(tbody, 10, "没有符合条件的账号");
+    else {
+      const me = $("#who").textContent;
+      const now = Date.now() / 1000;
+      tbody.replaceChildren(...list.map((a) => {
+        const state = a.deleting ? el("span", {class: "tag warn"}, "删除未完成")
+          : a.invited ? el("span", {class: "tag warn"}, "待验证")
+          : a.disabled ? el("span", {class: "tag off"}, "已禁用")
+          : a.lockedUntil > now ? el("span", {class: "tag warn"}, "锁定至 " + formatTime(a.lockedUntil).slice(11))
+          : el("span", {class: "tag on"}, "正常");
+        const actions = el("td", {class: "actions"}, a.email === me
+          ? el("span", {class: "sub"}, "当前账号")
+          : el("button", {class: "small plain", "aria-label": "管理 " + a.email, onclick: () => manageAccount(a)}, "管理"));
+        return el("tr", {},
+          el("td", {}, a.email, a.admin ? el("span", {class: "sub"}, "管理员") : null,
+            el("span", {class: "account-summary"}, state.cloneNode(true), "在线 " + a.online + " / " + a.devices + " 台")),
+          el("td", {}, formatTime(a.createdAt)),
+          ipCell(a.registrationIp),
+          el("td", {}, formatTime(a.lastLogin)),
+          ipCell(a.lastLoginIp),
+          el("td", {}, a.devices),
+          el("td", {}, a.online),
+          el("td", {}, el("span", {class: a.twoFactor ? "tag on" : "tag"}, a.twoFactor ? "已开启" : "未开启")),
+          el("td", {}, state),
+          actions);
+      }));
+    }
+    const pages = Math.max(1, Math.ceil(total / pageLimit));
+    $("#accounts-page").textContent = `第 ${Math.floor(accountOffset / pageLimit) + 1} / ${pages} 页，共 ${total} 条`;
+    $("#accounts-prev").disabled = accountOffset === 0;
+    $("#accounts-next").disabled = accountOffset + pageLimit >= total;
   },
 
-  async devices() {
-    const list = ordered("devices", await api("/admin/api/devices"));
+  async devices(automatic = false) {
+    const form = $("#device-filter");
+    const query = new URLSearchParams({offset: String(deviceOffset), limit: String(pageLimit)});
+    if (form.elements.q.value.trim()) query.set("q", form.elements.q.value.trim());
+    if (form.elements.status.value) query.set("status", form.elements.status.value);
+    if (form.elements.platform.value) query.set("platform", form.elements.platform.value);
+    const ver = form.elements.version.value.trim();
+    if (ver) query.set("version", /^(未知|旧版|unknown|—)$/i.test(ver) ? "unknown" : ver.replace(/^v/i, ""));
+    if (orders.devices) {
+      query.set("sort", orders.devices.field);
+      query.set("order", orders.devices.order);
+    }
+    const request = ++deviceRequest;
     const tbody = $("#devices");
-    if (!list.length) return emptyRow(tbody, 8, "暂无设备");
-    tbody.replaceChildren(...list.map((d) => {
+    if (!automatic) {
+      emptyRow(tbody, 9, "加载中…");
+      $("#devices-prev").disabled = true;
+      $("#devices-next").disabled = true;
+    }
+    const data = await api("/admin/api/devices?" + query);
+    if (request !== deviceRequest) return;
+    const list = Array.isArray(data) ? data : (data.devices || []);
+    const total = Array.isArray(data) ? list.length : (data.total || 0);
+    if (total > 0 && deviceOffset >= total) {
+      deviceOffset = Math.max(0, Math.floor((total - 1) / pageLimit) * pageLimit);
+      return loaders.devices(automatic);
+    }
+    if (!list.length) emptyRow(tbody, 9, "没有符合条件的设备");
+    else tbody.replaceChildren(...list.map((d) => {
       const target = "/admin/api/devices/" + encodeURIComponent(d.user) + "/" + d.id;
       const actions = el("td", {class: "actions"});
       if (d.online) actions.append(el("button", {class: "small plain", onclick: () => act("已踢下线 " + d.name, () => api(target + "/kick", {method: "POST"}), `让 ${d.name} 断开连接？它的 App 稍后会自动重连。`)}, "踢下线"));
@@ -463,6 +666,7 @@ const loaders = {
       return el("tr", {},
         el("td", {}, d.name, el("span", {class: "sub"}, d.assistId ? "设备码 " + d.assistId : d.id.slice(0, 12))),
         el("td", {}, platforms[d.platform] || d.platform),
+        el("td", {class: "ver-cell"}, formatVersion(d.appVersion, d.appBuild) || "—"),
         el("td", {}, d.user),
         el("td", {}, el("span", {class: d.online ? "dot on" : "dot"}), d.busy ? "会话中" : d.online ? "在线" : "离线"),
         ipCell(d.connectionIp),
@@ -470,6 +674,10 @@ const loaders = {
         el("td", {}, formatTime(d.lastSeen)),
         actions);
     }));
+    const pages = Math.max(1, Math.ceil(total / pageLimit));
+    $("#devices-page").textContent = `第 ${Math.floor(deviceOffset / pageLimit) + 1} / ${pages} 页，共 ${total} 条`;
+    $("#devices-prev").disabled = deviceOffset === 0;
+    $("#devices-next").disabled = deviceOffset + pageLimit >= total;
   },
 
   async sessions(automatic = false) {
@@ -521,7 +729,7 @@ const loaders = {
     else tbody.replaceChildren(...data.events.map((e) => {
       let detail = e.type === "login_failed" ? (failureNames[e.detail] || e.detail) : (e.detail || "");
 
-      if (e.type === "admin_wallpaper_upload") detail = e.detail === "true" ? "已开启" : "已关闭";
+      if (e.type === "admin_wallpaper_upload" || e.type === "admin_registration") detail = e.detail === "true" ? "已开启" : "已关闭";
       return el("tr", {},
         el("td", {}, formatTime(e.time)),
         el("td", {}, eventNames[e.type] || e.type),
@@ -540,29 +748,18 @@ const loaders = {
 
   async config() {
     const c = await api("/admin/api/config");
-    let enabled = c.wallpaperUploadEnabled === true;
-    const toggle = el("button", {
-      type: "button", role: "switch", "aria-checked": String(enabled),
-      "aria-label": "允许账号设备上传壁纸缩略图", class: enabled ? "small" : "small ghost"
-    }, enabled ? "已开启" : "已关闭");
-    toggle.addEventListener("click", async () => {
-      if (!enabled && !confirm("开启后，已登录的桌面客户端可能自动上传壁纸缩略图供同账号设备查看。请确认已告知用户并取得授权。")) return;
-      toggle.disabled = true;
-      try {
-        await api("/admin/api/config/wallpaper-upload", {method: "PUT", body: {enabled: !enabled}});
-        enabled = !enabled;
-        toggle.setAttribute("aria-checked", String(enabled));
-        toggle.classList.toggle("ghost", !enabled);
-        toggle.textContent = enabled ? "已开启" : "已关闭";
-        if (toggle.isConnected) setStatus(enabled ? "已允许上传壁纸缩略图" : "已停止接收新壁纸，已有壁纸保留", true);
-      } catch (error) {
-        if (toggle.isConnected) setStatus(error.message + "，请刷新配置确认当前状态");
-      } finally {
-        toggle.disabled = false;
-      }
-    });
     const rows = [
-      [el("span", {}, "允许账号设备上传壁纸缩略图", el("small", {class: "policy-note"}, "默认关闭。关闭后已有壁纸仍可读取和删除，不影响局域网配对。")), toggle],
+      policyRow("registration", "允许新用户注册",
+        c.smtp !== "smtp" ? "请先配置 SMTP 邮件服务，才能通过邮箱验证账号。" : "关闭后仅受邀用户可注册。已有账号仍可登录和找回密码。",
+        c.registrationEnabled === true, "已允许新用户注册", "已关闭新用户注册"),
+      policyRow("wallpaper-upload", "允许账号设备上传壁纸缩略图",
+        "默认关闭。关闭后已有壁纸仍可读取和删除，不影响局域网配对。",
+        c.wallpaperUploadEnabled === true, "已允许上传壁纸缩略图", "已停止接收新壁纸，已有壁纸保留",
+        "开启后，已登录的桌面客户端可能自动上传壁纸缩略图供同账号设备查看。请确认已告知用户并取得授权。"),
+      ["服务端版本", c.serverVersion || "未设置"],
+      ["最低主控版本", c.minimumController || "不限制"],
+      ["最低被控版本", c.minimumHost ? c.minimumHost + (c.forceHostUpdate ? "（开启强制更新）" : "") : "不限制"],
+      ["后台强制两步验证（admin-require-2fa）", c.adminRequire2FA ? "是" : "否"],
       ["禁用中继（disable-relay）", c.relayDisabled ? "是" : "否"],
       ["仅中继（relay-only）", c.relayOnly ? "是" : "否"],
       ["中继视频码率上限", c.relayVideoBitrate ? Math.round(c.relayVideoBitrate / 1000) + " kbps" : "按画质档位"],
@@ -602,6 +799,17 @@ $("#notify-form").addEventListener("submit", async (event) => {
     button.disabled = false;
   }
 });
+
+$("#account-filter").addEventListener("submit", (event) => { event.preventDefault(); accountOffset = 0; show("accounts"); });
+$("#account-filter").elements.status.addEventListener("change", () => { accountOffset = 0; show("accounts"); });
+$("#accounts-prev").addEventListener("click", () => { accountOffset = Math.max(0, accountOffset - pageLimit); show("accounts"); });
+$("#accounts-next").addEventListener("click", () => { accountOffset += pageLimit; show("accounts"); });
+
+$("#device-filter").addEventListener("submit", (event) => { event.preventDefault(); deviceOffset = 0; show("devices"); });
+$("#device-filter").elements.status.addEventListener("change", () => { deviceOffset = 0; show("devices"); });
+$("#device-filter").elements.platform.addEventListener("change", () => { deviceOffset = 0; show("devices"); });
+$("#devices-prev").addEventListener("click", () => { deviceOffset = Math.max(0, deviceOffset - pageLimit); show("devices"); });
+$("#devices-next").addEventListener("click", () => { deviceOffset += pageLimit; show("devices"); });
 
 $("#event-filter").addEventListener("submit", (event) => { event.preventDefault(); eventOffset = 0; show("events"); });
 $("#prev").addEventListener("click", () => { eventOffset = Math.max(0, eventOffset - eventLimit); show("events"); });

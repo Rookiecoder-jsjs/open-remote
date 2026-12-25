@@ -43,6 +43,7 @@ type pendingEmailCode struct {
 	windowStart time.Time
 	windowCount int
 	sending     bool
+	discardSend bool
 }
 
 type emailCodeStore struct {
@@ -52,6 +53,19 @@ type emailCodeStore struct {
 
 func newEmailCodeStore() *emailCodeStore {
 	return &emailCodeStore{entries: make(map[string]*pendingEmailCode)}
+}
+
+// invalidate retires existing codes and pending SMTP deliveries without
+// resetting rate limits. An empty email applies to the whole store.
+func (s *emailCodeStore) invalidate(email string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for address, entry := range s.entries {
+		if email == "" || address == email {
+			entry.hasCode = false
+			entry.discardSend = entry.sending
+		}
+	}
 }
 
 func randomSixDigitCode() (string, error) {
@@ -103,6 +117,7 @@ func (s *emailCodeStore) beginSend(email string, now time.Time) (string, error) 
 			return "", errEmailCodeRate
 		}
 		entry.sending = true
+		entry.discardSend = false
 		return code, nil
 	}
 	if len(s.entries) >= maxPendingEmailCodes {
@@ -139,7 +154,7 @@ func (s *emailCodeStore) finishSend(email, code string, now time.Time, ok bool) 
 	entry.codeHash = hashEmailCode(salt, code)
 	// An empty code reserves the same cooldown for a reset request that did
 	// not send mail, without creating any usable challenge.
-	entry.hasCode = code != ""
+	entry.hasCode = code != "" && !entry.discardSend
 	entry.expires = now.Add(emailCodeTTL)
 	entry.sentAt = now
 	entry.attempts = 0

@@ -74,7 +74,7 @@ extension RemoteHostSession {
     captureAudio = event["audio"] as? Bool == true
     self.codec = codec
     encoderBackend = event["backend"] as? String ?? ""
-    captureDeferredUntilUnlock = false
+    captureOnConnect = false
     contentQuery?.cancel()
     contentQuery = nil
     defer { initialContent = nil }
@@ -124,14 +124,11 @@ extension RemoteHostSession {
 
   func prepareAtLockScreen(id: String, codec: String) -> Bool {
     guard unlockAvailable, unlock.consoleIsLocked == true else { return false }
-    // The unlock channel needs the peer to connect before the desktop can
-    // produce a keyframe. Defer the baseline capture until the console returns.
-    if codec == "h264" {
-      captureDeferredUntilUnlock = true
-      writer.sendJSON(["kind": "video-prepared", "id": id, "codec": codec])
-    } else {
-      writer.sendJSON(["kind": "video-prepare-failed", "id": id, "codec": codec, "error": "The desktop is locked"])
-    }
+    // H.265 uses the regular first-IDR check. The helper services unlock-v1
+    // during that check. Keep the legacy H.264 path usable without a picture.
+    guard codec == "h264" else { return false }
+    captureOnConnect = true
+    writer.sendJSON(["kind": "video-prepared", "id": id, "codec": codec])
     return true
   }
 
@@ -146,11 +143,13 @@ extension RemoteHostSession {
       return
     }
     let error = "The prepared desktop capture is unavailable"
-    let deferred = captureDeferredUntilUnlock
-    captureDeferredUntilUnlock = false
-    if waitForUnlockAfterCaptureError(error) { return }
-    if deferred { startSessionStream() }
-    else { finish(error: error) }
+    if captureOnConnect {
+      captureOnConnect = false
+      startLockWatch()
+      startSessionStream()
+    } else if !recoverLockCapture(error) {
+      finish(error: error)
+    }
   }
 
   func startSessionStream() {
@@ -158,17 +157,18 @@ extension RemoteHostSession {
       self?.activateStream(capture)
     } failed: { [weak self] error in
       guard let self else { return }
-      if !self.waitForUnlockAfterCaptureError(error) { self.finish(error: error) }
+      if !self.recoverLockCapture(error) { self.finish(error: error) }
     }
   }
 
   func activateStream(_ capture: ScreenStreamer) {
     selectedDisplay = capture.display
     if captureMode == "control" || captureMode == "second-display" {
+      injector?.releaseAll()
       injector = InputInjector(display: capture.display)
     }
-    emit(["kind": "connected", "mode": captureMode])
-    if secondDisplay == nil {
+    if controls == nil { emit(["kind": "connected", "mode": captureMode]) }
+    if secondDisplay == nil && controls == nil {
       MacAWDL.shared.start(awdlSession) { [weak self] risk in
         self?.emit(["kind": "local-awdl-risk", "awdlRisk": risk])
         self?.writer.sendJSON(["kind": "awdl-risk", "awdlRisk": risk])
@@ -198,31 +198,6 @@ extension RemoteHostSession {
     writer.sendJSON(
       formatState(kind: "quality-ready", capture: capture).merging(modeState(capture.display)) { $1 }
         .merging(["videoFormat": true, "liveCadence": true]) { $1 })
-  }
-
-  /// ScreenCaptureKit can stop at the lock boundary while the control
-  /// channel remains usable. Resume capture when the same console returns.
-  func waitForUnlockAfterCaptureError(_ error: String) -> Bool {
-    guard unlockAvailable, unlock.consoleIsLocked == true else { return false }
-    if captureWaitingForUnlock { return true }
-    captureWaitingForUnlock = true
-    let deadline = DispatchTime.now() + .seconds(115)
-    func check() {
-      guard !closed, captureWaitingForUnlock else { return }
-      if unlock.consoleIsLocked == false {
-        captureWaitingForUnlock = false
-        startSessionStream()
-      } else if DispatchTime.now() >= deadline {
-        captureWaitingForUnlock = false
-        finish(error: error)
-      } else {
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(400)) { [weak self] in
-          if self != nil { check() }
-        }
-      }
-    }
-    check()
-    return true
   }
 
   /// Privacy screen, lock-on-end and sound for this session. The privacy
@@ -270,11 +245,7 @@ extension RemoteHostSession {
           self.writer.sendJSON(["kind": "color-lost", "codec": self.codec, "error": error.localizedDescription])
           return
         }
-        if self.unlockAvailable, self.unlock.consoleIsLocked == true {
-          self.streamer = nil
-          Task { await capture.stop() }
-          if self.waitForUnlockAfterCaptureError(error.localizedDescription) { return }
-        }
+        if self.recoverLockCapture(error.localizedDescription) { return }
         self.finish(error: error.localizedDescription)
       } else {
         failStartup(capture, error)
@@ -284,6 +255,10 @@ extension RemoteHostSession {
     capture.setVideoPaused(videoPaused)
     capture.excludedWindows = { [weak self] in self?.controls?.curtain.windowNumbers ?? [] }
     streamer = capture
+    if unlockAvailable && secondDisplay == nil && (lockCapture != nil || unlock.consoleIsLocked == true) {
+      startLockWatch()
+      watchFreshPicture(capture)
+    }
     let writer = self.writer
     let content = initialContent
     let format = self.format, bitrate = self.bitrate, audio = captureAudio, codec = self.codec, display = selectedDisplay

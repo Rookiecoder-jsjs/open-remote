@@ -33,15 +33,30 @@ using channel_internal::Utf8;
 using flutter::EncodableMap;
 using flutter::EncodableValue;
 
-std::shared_ptr<DeskLink> DeskLink::Open(Video video, bool control, std::chrono::milliseconds hello_wait) {
-  const auto reply = service_pipe::Call(control ? R"({"desk":"control"})" : R"({"desk":"view"})");
+namespace {
+void ReportShadow(bool sas, const EncodableMap& answer) {
+  if (json::Num(answer, "version") != 3 || !json::Str(answer, "error").empty()) return;
+  const auto line = ServiceShadowLog(sas, json::Str(answer, "shadow"));
+  if (!line.empty()) RemoteLog(line.c_str());
+}
+
+void ReportSAS(const std::string& reply) {
+  const auto value = json::Parse(reply.substr(0, reply.find('\n')));
+  if (!value) return;
+  if (const auto* answer = std::get_if<EncodableMap>(&*value)) ReportShadow(true, *answer);
+}
+}  // namespace
+
+std::shared_ptr<DeskLink> DeskLink::Open(Video video, bool control, DeskObservation observation,
+                                         const std::string& lease) {
+  const auto reply = service_pipe::Call(control ? R"({"desk":"control"})" : R"({"desk":"view"})", &observation, false, lease);
   if (reply.empty()) return nullptr;
   auto answer = json::Parse(reply.substr(0, reply.find('\n')));
   const auto* map = answer ? std::get_if<EncodableMap>(&*answer) : nullptr;
-  if (!map || json::Num(*map, "version") != 2 || json::Num(*map, "pid") <= 0 ||
+  if (!map || json::Num(*map, "version") != 3 || json::Num(*map, "pid") <= 0 ||
       json::Num(*map, "handle") <= 0) {
-    RemoteLog(("desk helper refused: " + reply).c_str());
-    service_pipe::WarnIncompatible();
+    RemoteLog("desk helper refused or returned an incomplete reply");
+    service_pipe::Warn(service_pipe::Issue::Transport);
     return nullptr;
   }
   // The service has already connected and checked its SYSTEM child. It
@@ -49,26 +64,28 @@ std::shared_ptr<DeskLink> DeskLink::Open(Video video, bool control, std::chrono:
   const DWORD helper = static_cast<DWORD>(json::Num(*map, "pid"));
   HANDLE pipe = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(json::Num(*map, "handle")));
   ULONG peer = 0;
-  if (!::GetNamedPipeClientProcessId(pipe, &peer) || peer != helper) {
+  const bool known = ::GetNamedPipeClientProcessId(pipe, &peer) != FALSE;
+  if (!known || peer != helper) {
     ::CloseHandle(pipe);
-    service_pipe::WarnIncompatible();
+    service_pipe::Warn(known ? service_pipe::Issue::Peer : service_pipe::Issue::Transport);
     return nullptr;
   }
-  auto link = std::shared_ptr<DeskLink>(new DeskLink(pipe, std::move(video), helper, control));
+  auto link = std::shared_ptr<DeskLink>(new DeskLink(pipe, std::move(video), helper, control, observation.approval, lease));
   std::weak_ptr<DeskLink> weak = link;
   link->reader_ = std::thread([weak, pipe] { Read(weak, pipe); });
   {
     std::unique_lock<std::mutex> lock(link->handshake_mutex_);
-    link->handshake_.wait_for(lock, (std::max)(hello_wait, std::chrono::milliseconds(2000)),
+    link->handshake_.wait_for(lock, std::chrono::milliseconds(2000),
                               [&] { return link->hello_received_ || !link->IsOpen(); });
     if (!link->hello_received_) {
       lock.unlock();
       link->Close();
-      service_pipe::WarnIncompatible();
+      service_pipe::Warn(service_pipe::Issue::Desktop);
       return nullptr;
     }
   }
   if (!link->IsOpen()) return nullptr;
+  ReportShadow(false, *map);
   RemoteLog("desk helper connected");
   return link;
 }
@@ -93,6 +110,11 @@ bool DeskLink::Unlock(const EncodableMap& request, Handler reply) {
   return true;
 }
 
+void DeskLink::ObserveActive(DeskMode confirmed, bool unlock) {
+  shadow_.Activate(confirmed, unlock);
+  if (const auto* line = shadow_.Difference(control_, "connected")) RemoteLog(line);
+}
+
 bool DeskLink::Send(const EncodableMap& command) {
   const auto kind = json::Str(command, "kind");
   if (!AllowsDeskCommand(control_, kind)) return false;
@@ -100,9 +122,12 @@ bool DeskLink::Send(const EncodableMap& command) {
     const auto* input = json::Map(command, "input");
     if (input && json::Str(*input, "kind") == "sas") {
       if (closed_) return false;
-      sas::Send(helper_);
+      sas::Send(helper_, lease_, shadow_.Snapshot(), ReportSAS);
       return true;
     }
+  }
+  if (!closed_) {
+    if (const auto* line = shadow_.Difference(control_, kind)) RemoteLog(line);
   }
   const std::string text = json::Stringify(EncodableValue(command));
   const size_t size = text.size();

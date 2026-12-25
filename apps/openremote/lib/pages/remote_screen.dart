@@ -10,7 +10,6 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart'
     show ValueListenable, defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
-import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart';
 import 'package:flutter/rendering.dart' show PlatformViewHitTestBehavior;
 import 'package:material_ui/material_ui.dart';
@@ -24,6 +23,7 @@ import '../remote_keys.dart';
 import '../logging/app_logger.dart';
 import '../logging/session_data.dart' show codecSettings;
 import '../strings.dart';
+import 'session/actual_size_scrollbars.dart';
 import 'session/remote_models.dart';
 import 'session/remote_stats_tracker.dart';
 import 'session/session_hint.dart';
@@ -115,8 +115,7 @@ class RemoteScreen extends StatefulWidget {
   /// remote cursor.
   final bool localCursor;
 
-  /// One remote pixel on one of this screen's. A picture larger than the
-  /// window moves when the pointer reaches an edge.
+  /// One decoded pixel per local physical pixel. Use the scrollbars to pan.
   final bool actualSize;
   final bool hideWindowsHdr;
   final List<GlobalKey> windowsHdrExclusions;
@@ -141,7 +140,7 @@ class RemoteScreen extends StatefulWidget {
 }
 
 class RemoteScreenState extends State<RemoteScreen>
-    with WidgetsBindingObserver, SingleTickerProviderStateMixin
+    with WidgetsBindingObserver
     implements CtlScreen {
   @override
   ValueListenable<RemoteStats>? get ctlStats => widget.stats;
@@ -176,11 +175,8 @@ class RemoteScreenState extends State<RemoteScreen>
   /// The top left corner of a picture larger than the window, in pixels.
   Offset _corner = Offset.zero;
   final _area = GlobalKey();
-  late final Ticker _edgeTicker;
-  Duration _edgeTicked = Duration.zero;
-  // Only once the pointer has been away from the edges: coming in from the
-  // toolbar must not move the picture.
-  bool _edgeArmed = false;
+  Offset _minCorner = Offset.zero;
+  bool _scrollbarDragging = false;
   final _focus = FocusNode(debugLabel: 'remote screen');
   String? _error;
   var _phase = RemotePhase.connecting;
@@ -353,7 +349,6 @@ class RemoteScreenState extends State<RemoteScreen>
   @override
   void initState() {
     super.initState();
-    _edgeTicker = createTicker(_edgeTick);
     WidgetsBinding.instance.addObserver(this);
     // Nothing is offered until the host says what it supports.
     widget.security?.send = _sendSession;
@@ -404,6 +399,9 @@ class RemoteScreenState extends State<RemoteScreen>
       });
     }
     if (oldWidget.localCursor != widget.localCursor) _sendCursor();
+    if (oldWidget.actualSize != widget.actualSize && !widget.actualSize) {
+      _scrollbarDragging = false;
+    }
     if (oldWidget.sendShortcuts != widget.sendShortcuts) {
       _tryInitialFocus();
       _updateHook();
@@ -992,6 +990,8 @@ class RemoteScreenState extends State<RemoteScreen>
             _recovery.end();
             _set(RemotePhase.streaming);
             _sendCursor();
+          case 'connected' when _phase == RemotePhase.connecting:
+            _set(RemotePhase.preparingVideo);
         }
       case 'accepted':
         _retries = 0;
@@ -1178,7 +1178,6 @@ class RemoteScreenState extends State<RemoteScreen>
       });
     }
     _focus.dispose();
-    _edgeTicker.dispose();
     super.dispose();
   }
 
@@ -1220,15 +1219,38 @@ class RemoteScreenState extends State<RemoteScreen>
     };
   }
 
+  // Siblings of the input listener, so a local drag cannot become a
+  // remote mouse gesture. The native picture is clipped to the same area.
+  Widget _scrollbar(Axis axis, double extent, double offset) {
+    final horizontal = axis == Axis.horizontal;
+    return Positioned(
+      key: ValueKey(axis),
+      left: horizontal ? 0 : _box.width,
+      top: horizontal ? _box.height : 0,
+      width: horizontal ? _box.width : ActualSizeScrollbar.thickness,
+      height: horizontal ? ActualSizeScrollbar.thickness : _box.height,
+      child: TapRegion(
+        groupId: _area,
+        child: ActualSizeScrollbar(
+          axis: axis,
+          extent: extent,
+          offset: offset,
+          onScrollProgress: (p) => _scrollActualAxis(axis, p),
+          onDraggingChanged: _setScrollbarDragging,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final viewer = _held?.viewer ?? _viewer;
     _syncNativeBlur(context, _usesMacNativeVideo(viewer));
     return LayoutBuilder(
       builder: (context, constraints) {
-        _box = constraints.biggest;
+        _layoutPicture(constraints.biggest);
         final picture = _picture(_box);
-        return Focus(
+        final scene = Focus(
           focusNode: _focus,
           autofocus: true,
           skipTraversal: true,
@@ -1246,20 +1268,21 @@ class RemoteScreenState extends State<RemoteScreen>
               // 被控端鼠标: the remote cursor is part of the picture.
               // 主控端鼠标: when inside the remote viewport, apply the host's
               // cursor bitmap directly to the local OS hardware cursor.
-              cursor: _control &&
+              cursor: !_scrollbarDragging &&
+                      _control &&
                       _video != null &&
                       widget.remoteWindows?.mainPaused != true
                   ? (widget.localCursor
                       ? _remoteMouseCursor
                       : SystemMouseCursors.none)
                   : MouseCursor.defer,
-              onExit: (_) => _stopEdgeScroll(),
               child: Stack(
                 key: _area,
                 children: [
                   Positioned.fromRect(
                     rect: picture,
                     child: TapRegion(
+                      groupId: _area,
                       behavior: HitTestBehavior.opaque,
                       onTapInside: (_) {
                         if (viewer != null && _video != null) {
@@ -1362,6 +1385,26 @@ class RemoteScreenState extends State<RemoteScreen>
               ),
             ),
           ),
+        );
+        final horizontal = _box.height < constraints.maxHeight;
+        final vertical = _box.width < constraints.maxWidth;
+        return Stack(
+          children: [
+            Positioned.fromRect(rect: Offset.zero & _box, child: scene),
+            if (horizontal) _scrollbar(Axis.horizontal, picture.width, -picture.left),
+            if (vertical) _scrollbar(Axis.vertical, picture.height, -picture.top),
+            if (horizontal && vertical)
+              Positioned(
+                left: _box.width,
+                top: _box.height,
+                right: 0,
+                bottom: 0,
+                child: ColoredBox(
+                  key: const ValueKey('actual-size-corner'),
+                  color: context.or.colors.surfaceMuted,
+                ),
+              ),
+          ],
         );
       },
     );

@@ -49,8 +49,11 @@ type peerState struct {
 	state webrtc.PeerConnectionState
 }
 
-func watchPeer(ctx context.Context, pc *webrtc.PeerConnection, states chan<- peerState) {
+func watchPeer(ctx context.Context, pc *webrtc.PeerConnection, states chan<- peerState, reportConnected func()) {
 	pc.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
+		if state == webrtc.PeerConnectionStateConnected {
+			reportConnected()
+		}
 		select {
 		case states <- peerState{pc, state}:
 		case <-ctx.Done():

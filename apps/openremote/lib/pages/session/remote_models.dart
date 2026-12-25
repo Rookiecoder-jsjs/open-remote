@@ -250,7 +250,7 @@ class RemoteTarget {
   };
 }
 
-enum RemotePhase { switching, connecting, waiting, streaming, failed, ended }
+enum RemotePhase { switching, connecting, waiting, preparingVideo, streaming, failed, ended }
 
 /// A resolution of the remote screen: points and pixels (twice the points
 /// for HiDPI).

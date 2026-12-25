@@ -67,6 +67,7 @@ final class PrivacyCurtain {
     let wasOn = style != nil
     style = new
     if new == nil {
+      tap?.stop()
       tap = nil
       gammaTimer?.invalidate()
       gammaTimer = nil
@@ -186,24 +187,22 @@ final class PrivacyCurtain {
 
 /// Drops the local keyboard, mouse and trackpad on its own thread's run loop
 /// (it must not wait on the main thread: injected input passes through it
-/// too). Stops when released.
+/// too). Only the worker owns the Mach port and its callback context.
 private final class InputBlocker {
-  private var thread: Thread?
-  private var runLoop: CFRunLoop?
-  private let ready = DispatchSemaphore(value: 0)
+  private let loop = PrivacyInputLoop()
 
   init() {
-    let thread = Thread { [weak self] in self?.run() }
+    let ready = DispatchSemaphore(value: 0)
+    let thread = Thread { [loop] in Self.run(loop, ready: ready) }
     thread.name = "org.openremote.privacy-input"
     thread.qualityOfService = .userInteractive
-    self.thread = thread
     thread.start()
     _ = ready.wait(timeout: .now() + 2)
   }
 
-  deinit {
-    if let runLoop { CFRunLoopStop(runLoop) }
-  }
+  func stop() { loop.stop() }
+
+  deinit { stop() }
 
   private static let blocked: [CGEventType] = [
     .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .mouseMoved, .leftMouseDragged,
@@ -215,15 +214,19 @@ private final class InputBlocker {
     CGEventType.keyUp.rawValue,
   ]
 
-  private func run() {
+  private static func run(_ loop: PrivacyInputLoop, ready: DispatchSemaphore) {
+    guard !loop.isStopped else { ready.signal(); return }
     var mask: CGEventMask = 0
     for type in Self.blocked { mask |= CGEventMask(1) << CGEventMask(type.rawValue) }
     // Gestures, magnify, rotate, swipe and other NSEvent-only types (29–32).
     for raw in [29, 30, 31, 32] as [UInt64] { mask |= CGEventMask(1) << raw }
-    var tapPort: CFMachPort?
     let callback: CGEventTapCallBack = { _, type, event, info in
+      guard let info else { return Unmanaged.passUnretained(event) }
+      let loop = Unmanaged<PrivacyInputLoop>.fromOpaque(info).takeUnretainedValue()
+      // Forward immediately on stop, including events queued before teardown.
+      guard !loop.isStopped else { return Unmanaged.passUnretained(event) }
       if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-        if let info, let port = Unmanaged<InputBlockerPort>.fromOpaque(info).takeUnretainedValue().port {
+        if let port = loop.port {
           CGEvent.tapEnable(tap: port, enable: true)
         }
         return Unmanaged.passUnretained(event)
@@ -236,31 +239,28 @@ private final class InputBlocker {
       }
       return nil
     }
-    let holder = InputBlockerPort()
-    let info = Unmanaged.passRetained(holder).toOpaque()
-    tapPort = CGEvent.tapCreate(
+    guard let tapPort = CGEvent.tapCreate(
       tap: .cghidEventTap, place: .headInsertEventTap, options: .defaultTap, eventsOfInterest: mask,
-      callback: callback, userInfo: info)
-    holder.port = tapPort
-    runLoop = CFRunLoopGetCurrent()
-    guard let tapPort, let source = CFMachPortCreateRunLoopSource(nil, tapPort, 0) else {
-      Unmanaged<InputBlockerPort>.fromOpaque(info).release()
+      callback: callback, userInfo: Unmanaged.passUnretained(loop).toOpaque())
+    else {
       ready.signal()
       return
     }
+    defer {
+      loop.port = nil
+      CGEvent.tapEnable(tap: tapPort, enable: false)
+      CFMachPortInvalidate(tapPort)
+      withExtendedLifetime(loop) {}
+    }
+    guard !loop.isStopped, let source = CFMachPortCreateRunLoopSource(nil, tapPort, 0) else {
+      ready.signal()
+      return
+    }
+    loop.port = tapPort
     CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
-    CGEvent.tapEnable(tap: tapPort, enable: true)
-    ready.signal()
-    CFRunLoopRun()
-    CGEvent.tapEnable(tap: tapPort, enable: false)
+    loop.run(ready: ready)
     CFRunLoopRemoveSource(CFRunLoopGetCurrent(), source, .commonModes)
-    CFMachPortInvalidate(tapPort)
-    Unmanaged<InputBlockerPort>.fromOpaque(info).release()
   }
-}
-
-private final class InputBlockerPort {
-  var port: CFMachPort?
 }
 
 /// Locks this Mac (the lock screen, as ⌃⌘Q does).

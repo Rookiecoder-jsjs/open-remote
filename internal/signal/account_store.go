@@ -35,6 +35,8 @@ var tokenRule = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 var errAccountExists = errors.New("该邮箱已注册")
 var errAccountsFull = errors.New("服务器账号数量已达上限")
+var errRegistrationClosed = errors.New("服务器仅限邀请注册，请使用有效的邀请验证码或联系管理员重发")
+var errDeletionPending = errors.New("账号正在删除，请重试删除")
 
 // loginPlatforms may sign in; hosts (remote-controllable) are a subset.
 var loginPlatforms = []string{"macos", "windows", "android", "linux", "ios", "web"}
@@ -48,15 +50,25 @@ func validLoginDevice(d *LoginDevice) bool {
 }
 
 type identity struct {
-	Verified2FA bool   `json:"verified2fa,omitempty"`
-	User        string `json:"user"`
-	Expires     int64  `json:"expires"`
+	Verified2FA   bool   `json:"verified2fa,omitempty"`
+	PasswordLogin bool   `json:"passwordLogin,omitempty"`
+	User          string `json:"user"`
+	Expires       int64  `json:"expires"`
 	// Device is the bound device the session signed in on ("" for sessions
 	// from older clients). Deleting that device revokes the session.
-	Device  string `json:"device,omitempty"`
-	Version string `json:"version,omitempty"`
-	key     string
+	Device           string `json:"device,omitempty"`
+	Version          string `json:"version,omitempty"`
+	key              string
+	twoFactorEnabled bool // From the current account record, never the session file.
 }
+
+type sessionAuth uint8
+
+const (
+	sessionBasic sessionAuth = iota // Registration or QR; no administrator sign-in.
+	sessionPassword
+	sessionTwoFactor
+)
 
 // MaxAccountDevices is how many devices one account can bind.
 const MaxAccountDevices = 64
@@ -72,6 +84,8 @@ type credentialRecord struct {
 	SessionVersion string `json:"sessionVersion,omitempty"`
 
 	Disabled  bool  `json:"disabled,omitempty"`
+	Invited   bool  `json:"invited,omitempty"`
+	Deleting  bool  `json:"deleting,omitempty"`
 	CreatedAt int64 `json:"createdAt,omitempty"`
 	LastLogin int64 `json:"lastLogin,omitempty"`
 
@@ -95,6 +109,7 @@ type AccountStore struct {
 	directory   string
 	secretKey   []byte
 	mu          sync.Mutex
+	deleteMu    sync.RWMutex // exclude deletion while consuming email codes and committing credentials
 	auditMu     sync.Mutex
 	auditReadMu sync.Mutex
 	auditDays   int
@@ -103,8 +118,9 @@ type AccountStore struct {
 	ticketMu    sync.Mutex
 	tickets     map[string]*twoFactorTicket
 
-	wallpaperMu      sync.RWMutex
-	wallpaperUploads bool
+	registrationEnabled bool // protected by mu, including the final registration write
+	wallpaperMu         sync.RWMutex
+	wallpaperUploads    bool
 }
 
 // SetMaxAccounts changes how many accounts may register. Call it before
@@ -129,11 +145,35 @@ func OpenAccounts(directory string) (*AccountStore, error) {
 		return nil, err
 	}
 	store := &AccountStore{directory: directory, secretKey: key, maxAccounts: DefaultMaxAccounts, tickets: make(map[string]*twoFactorTicket)}
+	// Upgrades keep self-registration open. An unreadable or damaged policy
+	// must not silently reopen a server that was made private.
+	data, err := os.ReadFile(store.registrationPolicyPath())
+	store.registrationEnabled = errors.Is(err, os.ErrNotExist) || (err == nil && strings.TrimSpace(string(data)) == "true")
 	// A missing, unreadable or malformed preference never grants permission.
 	if data, err := os.ReadFile(store.wallpaperPolicyPath()); err == nil {
 		store.wallpaperUploads = strings.TrimSpace(string(data)) == "true"
 	}
 	return store, nil
+}
+
+func (s *AccountStore) registrationPolicyPath() string {
+	return filepath.Join(s.directory, "registration.json")
+}
+
+func (s *AccountStore) registrationAllowed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.registrationEnabled
+}
+
+func (s *AccountStore) setRegistrationEnabled(enabled bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := atomicJSON(s.registrationPolicyPath(), enabled); err != nil {
+		return err
+	}
+	s.registrationEnabled = enabled
+	return nil
 }
 
 func canonicalUser(user string) string { return strings.ToLower(strings.TrimSpace(user)) }
@@ -189,22 +229,44 @@ func (s *AccountStore) Register(input Credentials) error {
 	return s.register(input)
 }
 
-func (s *AccountStore) register(input Credentials) error { return s.registerFrom(input, "") }
-func (s *AccountStore) registerFrom(input Credentials, ip string) error {
-	user := canonicalUser(input.User)
+func (s *AccountStore) register(input Credentials) error {
+	_, err := s.registerFrom(input, "", false)
+	return err
+}
+
+func validateNewAccount(user, password string) error {
 	if !validEmail(user) {
 		return errors.New("请输入有效的邮箱地址")
 	}
-	if n := utf8.RuneCountInString(input.Password); n < MinPasswordLength || n > MaxPasswordLength {
+	if n := utf8.RuneCountInString(password); n < MinPasswordLength || n > MaxPasswordLength {
 		return fmt.Errorf("密码需为 %d–%d 位", MinPasswordLength, MaxPasswordLength)
 	}
-	record, err := newCredential(user, input.Password)
+	return nil
+}
+
+// Invitations reserve a slot, but do not contain a password or permit login.
+func (s *AccountStore) reserveInvitation(user string) (string, error) {
+	version, err := randomHex(16)
 	if err != nil {
-		return err
+		return "", err
 	}
-	file := s.userFile(user)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return version, s.insertAccountLocked(credentialRecord{Email: user, Invited: true, CreatedAt: time.Now().Unix(), SessionVersion: version})
+}
+
+func (s *AccountStore) discardInvitation(user, version string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	record, err := s.readRecord(user)
+	if err != nil || !record.Invited || record.Deleting || record.SessionVersion != version {
+		return err
+	}
+	return os.Remove(s.userFile(user))
+}
+
+func (s *AccountStore) insertAccountLocked(record credentialRecord) error {
+	file := s.userFile(record.Email)
 	if _, err := os.Stat(file); err == nil {
 		return errAccountExists
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -217,10 +279,40 @@ func (s *AccountStore) registerFrom(input Credentials, ip string) error {
 	if countRecords(entries) >= s.maxAccounts {
 		return errAccountsFull
 	}
-	record.RegistrationIP, record.LastLoginIP = ip, ip
-	record.CreatedAt = time.Now().Unix()
-	record.LastLogin = record.CreatedAt
 	return atomicJSON(file, record)
+}
+
+// Only an invitation code may activate an administrator's reservation.
+// Check again at commit time: a registration policy can change during hashing.
+func (s *AccountStore) registerFrom(input Credentials, ip string, invited bool) (string, error) {
+	user := canonicalUser(input.User)
+	if err := validateNewAccount(user, input.Password); err != nil {
+		return "", err
+	}
+	record, err := newCredential(user, input.Password)
+	if err != nil {
+		return "", err
+	}
+	record.SessionVersion = hex.EncodeToString(record.Salt)
+	record.CreatedAt = time.Now().Unix()
+	record.RegistrationIP, record.LastLoginIP = ip, ip
+	record.LastLogin = record.CreatedAt
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if invited {
+		err = s.updateRecordLocked(user, func(current *credentialRecord) error {
+			if !current.Invited || current.Disabled {
+				return errAccountExists
+			}
+			*current = record
+			return nil
+		})
+	} else if !s.registrationEnabled {
+		err = errRegistrationClosed
+	} else {
+		err = s.insertAccountLocked(record)
+	}
+	return record.SessionVersion, err
 }
 
 func newCredential(user, password string) (credentialRecord, error) {
@@ -240,6 +332,9 @@ func (s *AccountStore) resetPassword(user, password string) error {
 	// keeping everything else (two-factor, lockout, disabled) as it was.
 	// Older records and sessions both use the empty version until the first reset.
 	return s.updateRecord(user, func(record *credentialRecord) error {
+		if record.Invited {
+			return errBadCredentials
+		}
 		record.Email, record.Salt, record.Hash = user, fresh.Salt, fresh.Hash
 		record.SessionVersion = hex.EncodeToString(fresh.Salt)
 		return nil
@@ -258,8 +353,11 @@ func (s *AccountStore) login(input Credentials, ip string) (LoginResult, error) 
 		return LoginResult{}, errBadCredentials
 	}
 	// The dummy record keeps the password check comparable when an account does not exist.
-	record := credentialRecord{Salt: make([]byte, 16), Hash: make([]byte, 32)}
-	err := readJSON(s.userFile(user), &record)
+	record, err := s.readRecord(user)
+	if err != nil || record.Invited {
+		record = credentialRecord{Salt: make([]byte, 16), Hash: make([]byte, 32)}
+		err = errBadCredentials
+	}
 	if len(record.Salt) != 16 || len(record.Hash) != 32 {
 		return LoginResult{}, errors.New("账号数据不可用")
 	}
@@ -294,7 +392,7 @@ func (s *AccountStore) login(input Credentials, ip string) (LoginResult, error) 
 		}
 		return LoginResult{Ticket: ticket, TicketExpires: expires}, nil
 	}
-	session, err := s.createSessionFrom(user, input.Device, record.SessionVersion, ip, false)
+	session, err := s.createSessionFrom(user, input.Device, record.SessionVersion, ip, sessionPassword)
 	if err != nil {
 		return LoginResult{}, err
 	}
@@ -304,9 +402,10 @@ func (s *AccountStore) login(input Credentials, ip string) (LoginResult, error) 
 }
 
 func (s *AccountStore) createSession(user string, device *LoginDevice, version string) (AccountSession, error) {
-	return s.createSessionFrom(user, device, version, "", false)
+	return s.createSessionFrom(user, device, version, "", sessionBasic)
 }
-func (s *AccountStore) createSessionFrom(user string, device *LoginDevice, version, ip string, verified bool) (AccountSession, error) {
+
+func (s *AccountStore) createSessionFrom(user string, device *LoginDevice, version, ip string, auth sessionAuth) (AccountSession, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.sessionVersionMatches(user, version) {
@@ -330,7 +429,8 @@ func (s *AccountStore) createSessionFrom(user string, device *LoginDevice, versi
 	if err != nil {
 		return AccountSession{}, err
 	}
-	id := identity{Verified2FA: verified, User: user, Expires: time.Now().Add(accountLifetime).Unix(), Version: version, key: tokenKey(token)}
+	id := identity{Verified2FA: auth == sessionTwoFactor, PasswordLogin: auth == sessionPassword,
+		User: user, Expires: time.Now().Add(accountLifetime).Unix(), Version: version, key: tokenKey(token)}
 	if device != nil {
 		id.Device = device.ID
 		if ip != "" {
@@ -368,9 +468,11 @@ func (s *AccountStore) authenticate(header string) (identity, bool) {
 	if readJSON(filepath.Join(s.directory, "sessions", key+".json"), &id) != nil || id.Expires <= time.Now().Unix() || !validEmail(id.User) {
 		return identity{}, false
 	}
-	if !s.sessionVersionMatches(id.User, id.Version) {
+	record, valid := s.sessionRecord(id.User, id.Version)
+	if !valid {
 		return identity{}, false
 	}
+	id.twoFactorEnabled = record.TOTPSecret != ""
 	if id.Device != "" {
 		if _, err := os.Stat(filepath.Join(s.deviceFolder(id.User), id.Device+".json")); err != nil {
 			return identity{}, false
@@ -389,10 +491,15 @@ func (s *AccountStore) alive(id identity) bool {
 }
 
 // sessionVersionMatches is false for sessions from before the last
-// sign-out-everywhere, and for disabled accounts.
+// sign-out-everywhere, and for disabled or unactivated invited accounts.
 func (s *AccountStore) sessionVersionMatches(user, version string) bool {
-	var record credentialRecord
-	return readJSON(s.userFile(user), &record) == nil && record.SessionVersion == version && !record.Disabled
+	_, valid := s.sessionRecord(user, version)
+	return valid
+}
+
+func (s *AccountStore) sessionRecord(user, version string) (credentialRecord, bool) {
+	record, err := s.readRecord(user)
+	return record, err == nil && record.SessionVersion == version && !record.Disabled && !record.Invited
 }
 
 func (s *AccountStore) saveDevice(user string, device Device, reportsMetadata bool) (Device, error) {
@@ -564,21 +671,52 @@ func (s *AccountStore) removeDevice(user, id string) error {
 		return err
 	}
 	// Sessions signed in on the device end with it.
-	folder := filepath.Join(s.directory, "sessions")
+	return s.removeOwnedRecords("sessions", user, id)
+}
+
+// Session and assistance index files are shared between accounts. Inspect
+// their owner rather than deleting a shared folder or trusting a device ID.
+func (s *AccountStore) removeOwnedRecords(directory, user, device string) error {
+	folder := filepath.Join(s.directory, directory)
 	entries, err := os.ReadDir(folder)
 	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
-		var session identity
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		var owner struct{ User, Device string }
 		path := filepath.Join(folder, entry.Name())
-		if readJSON(path, &session) == nil && session.User == user && session.Device == id {
+		if readJSON(path, &owner) == nil && owner.User == user && (device == "" || owner.Device == device) {
 			if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// Keep the disabled record until the last step: a disk error or restart
+// must not let a replacement account inherit a partly removed device tree.
+func (s *AccountStore) purgeAccount(user string) error {
+	for _, dir := range []string{"sessions", "assist"} {
+		if err := s.removeOwnedRecords(dir, user, ""); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	key := userStorageKey(user)
+	for _, dir := range []string{"devices", "assist_configs", "wallpapers", "quicklaunch", "quicklaunch_icons"} {
+		if err := os.RemoveAll(filepath.Join(s.directory, dir, key)); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(s.favoritesPath(user)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.Remove(s.userFile(user))
 }
 
 func validDevice(device Device) bool {

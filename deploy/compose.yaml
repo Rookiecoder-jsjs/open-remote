@@ -13,6 +13,7 @@ services:
       - -trusted-proxy-ip=${OPENREMOTE_PROXY_PREFIX:-172.29.247}.2
       - -account-dir=/var/lib/open-remote/accounts
       - -disable-relay=${DISABLE_RELAY:-false}
+      - -admin-require-2fa=${ADMIN_REQUIRE_2FA:-true}
       - -max-connections=${MAX_CONNECTIONS:-1024}
       - -max-accounts=${MAX_ACCOUNTS:-1024}
       - -relay-video-kbps=${RELAY_VIDEO_KBPS:-0}

@@ -193,7 +193,7 @@ func (b *broker) claimQR(w http.ResponseWriter, r *http.Request) {
 		expiredQR(w)
 		return
 	}
-	session, err := b.config.Accounts.createSessionFrom(owner.User, device, owner.Version, b.clientIP(r), false)
+	session, err := b.config.Accounts.createSessionFrom(owner.User, device, owner.Version, b.clientIP(r), sessionBasic)
 	if errors.Is(err, errDevicesFull) {
 		accountError(w, http.StatusConflict, err.Error())
 		return

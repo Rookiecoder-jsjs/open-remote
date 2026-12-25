@@ -70,8 +70,9 @@ final class RemoteHostSession {
   let extensionDisplay = VirtualDisplay()
   var creatingExtension = false
   var captureStarted = false
-  var captureWaitingForUnlock = false
-  var captureDeferredUntilUnlock = false
+  var captureOnConnect = false
+  var lockCapture: LockCaptureWatch?
+  var lockTimer: Timer?
   var unlockAvailable = false
   var prepareEvent: [String: Any]?
   var stoppingForCodec = false
@@ -587,6 +588,7 @@ final class RemoteHostSession {
       controls = nil
       if let displayObserver { NotificationCenter.default.removeObserver(displayObserver) }
       displayObserver = nil
+      stopLockWatch()
       contentQuery?.cancel()
       contentQuery = nil
       initialContent = nil
