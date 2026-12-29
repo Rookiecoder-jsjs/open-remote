@@ -1078,6 +1078,7 @@ class ORAdaptiveScaffold extends StatelessWidget {
   Widget build(BuildContext context) {
     final m = context.or.metrics;
     final c = context.or.colors;
+    final contentSurface = context.or.contentSurface;
     if (m.isMobileLayout) {
       // The whole home route, including its bottom bar and system inset,
       // participates in the platform page transition.
@@ -1097,7 +1098,7 @@ class ORAdaptiveScaffold extends StatelessWidget {
         child: Row(children: [
           sidebar,
           Container(width: 1, color: c.divider),
-          Expanded(child: ColoredBox(color: c.surface, child: body)),
+          Expanded(child: ColoredBox(color: contentSurface, child: body)),
         ]),
       ),
       Positioned.fill(

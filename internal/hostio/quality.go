@@ -79,14 +79,26 @@ type HostEnvironment struct {
 
 const AWDLRisk = "awdl-risk"
 
+// Host-to-viewer transitions only. No OS error text crosses the data channel.
+const (
+	SystemAudioUnavailable = "system-audio-unavailable"
+	SystemAudioRestored    = "system-audio-restored"
+)
+
 // QualityMessage is exchanged over the optional, versioned quality-v1 data channel.
 // VideoFormat is advertised only by capture workers that implement format changes.
 // LimitWidth/LimitHeight are an aspect-fit bounding box, not a display-mode change.
 type QualityMessage struct {
-	AdaptationNotice bool   `json:"adaptationNotice,omitempty"`
-	AWDLRisk         *bool  `json:"awdlRisk,omitempty"`
-	Codec            string `json:"codec,omitempty"`
-	Preference       string `json:"preference,omitempty"`
+	StreamEncoderProbe bool          `json:"streamEncoderProbe,omitempty"`
+	StreamBlocks       []StreamBlock `json:"streamBlocks,omitempty"`
+	StreamCapsVersion  int           `json:"streamCapsVersion,omitempty"`
+	StreamModes        []StreamMode  `json:"streamModes,omitempty"`
+	StreamID           string        `json:"streamId,omitempty"`
+	NativePixels       bool          `json:"nativePixels,omitempty"`
+	AdaptationNotice   bool          `json:"adaptationNotice,omitempty"`
+	AWDLRisk           *bool         `json:"awdlRisk,omitempty"`
+	Codec              string        `json:"codec,omitempty"`
+	Preference         string        `json:"preference,omitempty"`
 	// The encoder backend chosen together with Preference; empty is automatic.
 	PreferredBackend string             `json:"preferredBackend,omitempty"`
 	Codecs           []VideoCodecOption `json:"codecs,omitempty"`
@@ -99,6 +111,7 @@ type QualityMessage struct {
 	Version         int    `json:"version,omitempty"`
 	ID              string `json:"id,omitempty"`
 	Bitrate         int    `json:"bitrate,omitempty"`
+	AutoBitrate     bool   `json:"autoBitrate,omitempty"`
 	Target          int    `json:"target,omitempty"`
 	MaxBitrate      int    `json:"maxBitrate,omitempty"`
 	Error           string `json:"error,omitempty"`
@@ -109,6 +122,10 @@ type QualityMessage struct {
 	VideoFormat   bool `json:"videoFormat,omitempty"`
 	FixedSize     bool `json:"fixedSize,omitempty"`
 	ExtendedSizes bool `json:"extendedSizes,omitempty"`
+	// NativeTouch is advertised in quality-ready/capabilities by hosts that
+	// inject multi-touch contacts directly (Windows). Kept separate from
+	// SessionSettings.Supports so older peers never reject session-state.
+	NativeTouch bool `json:"nativeTouch,omitempty"`
 	// On quality-ready, the worker orders format acknowledgements before new
 	// pictures. On video-format-applied, the reference chain stayed intact.
 	LiveCadence         bool  `json:"liveCadence,omitempty"`
@@ -160,6 +177,8 @@ type QualityMessage struct {
 	NativeInput      *NativeInputDiagnostics `json:"nativeInput,omitempty"`
 	StreamHealth     *StreamHealth           `json:"streamHealth,omitempty"`
 	HostEnv          *HostEnvironment        `json:"hostEnv,omitempty"`
+	ColorDiagnostics *ColorDiagnostics       `json:"colorDiagnostics,omitempty"`
+	Paused           *bool                   `json:"paused,omitempty"`
 }
 
 // ValidPresentFPS preserves zero and rejects unknown, negative or corrupt values.
@@ -286,10 +305,11 @@ func ValidVideoFormat(m QualityMessage) bool {
 	if m.Kind != "set-video" || !ValidQualityID(m.ID) {
 		return false
 	}
-	switch m.FPS {
-	case 15, 30, 45, 60, 90, 120, 144, 165, 240:
-	default:
+	if !ValidStreamFPS(m.FPS) {
 		return false
+	}
+	if m.NativePixels {
+		return m.FixedSize && LargeStream(m.LimitWidth, m.LimitHeight)
 	}
 	w, h := m.LimitWidth, m.LimitHeight
 	if w < h {
@@ -314,8 +334,10 @@ func ValidVideoFormat(m QualityMessage) bool {
 }
 
 func ValidVideoState(m QualityMessage) bool {
-	return m.Width >= 2 && m.Height >= 2 && m.Width <= m.LimitWidth && m.Height <= m.LimitHeight && m.Width%2 == 0 && m.Height%2 == 0 && ValidVideoFormat(QualityMessage{Kind: "set-video", ID: "state", LimitWidth: m.LimitWidth, LimitHeight: m.LimitHeight, FPS: m.FPS})
+	return m.Width >= 2 && m.Height >= 2 && m.Width <= m.LimitWidth && m.Height <= m.LimitHeight && m.Width%2 == 0 && m.Height%2 == 0 && ValidVideoFormat(QualityMessage{Kind: "set-video", ID: "state", NativePixels: m.NativePixels, FixedSize: m.NativePixels, LimitWidth: m.LimitWidth, LimitHeight: m.LimitHeight, FPS: m.FPS})
 }
+
+const MediaPause = "media-pause"
 
 func ValidQualityID(id string) bool {
 	if len(id) < 1 || len(id) > 48 {

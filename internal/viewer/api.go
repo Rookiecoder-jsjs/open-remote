@@ -38,6 +38,8 @@ var (
 // missing packets itself (see gapNACK). Pion's generator only stays for its
 // SDP feedback lines.
 func newAPI(settings webrtc.SettingEngine) *webrtc.API {
+	// Use the same MTU for Pion and the per-track video read buffers.
+	settings.SetReceiveMTU(videoReceiveMTU)
 	engine := &webrtc.MediaEngine{}
 	registry := &interceptor.Registry{}
 	if engine.RegisterDefaultCodecs() != nil || hostio.RegisterHEVCColor(engine) != nil || webrtc.RegisterDefaultInterceptorsWithOptions(engine, registry,

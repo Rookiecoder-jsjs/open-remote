@@ -28,6 +28,7 @@ done
 mkdir -p "$(dirname "$OUT")"
 if [ -n "$GO" ]; then
   parts=""
+  services=""
   for arch in ${ARCHS:-arm64}; do
     goarch="$arch"
     [ "$arch" = "x86_64" ] && goarch="amd64"
@@ -35,8 +36,19 @@ if [ -n "$GO" ]; then
       CGO_ENABLED=1 CC="$(xcrun --sdk macosx -f clang)" GOOS=darwin GOARCH="$goarch" "$GO" build -trimpath -ldflags="-s -w" \
       -o "$DERIVED_FILE_DIR/open-remote-$arch" ./cmd/open-remote)
     parts="$parts $DERIVED_FILE_DIR/open-remote-$arch"
+    (cd "$REPO" && env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+      CGO_ENABLED=1 CC="$(xcrun --sdk macosx -f clang)" GOOS=darwin GOARCH="$goarch" "$GO" build -trimpath -ldflags="-s -w" \
+      -o "$DERIVED_FILE_DIR/openremote-pairing-$arch" ./cmd/openremote-pairing)
+    services="$services $DERIVED_FILE_DIR/openremote-pairing-$arch"
   done
   lipo -create $parts -output "$OUT"
+  # Xcode seals nested code before the final, pinned signing pass. Carry a
+  # non-executable build resource until sign-macos can sign the helper itself.
+  lipo -create $services -output "$DERIVED_FILE_DIR/openremote-pairing"
+  resource="$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH/openremote-pairing.gz"
+  mkdir -p "$(dirname "$resource")"
+  /usr/bin/gzip -cn "$DERIVED_FILE_DIR/openremote-pairing" > "$resource"
+  /bin/chmod 644 "$resource"
 elif [ -f "$REPO/.build/open-remote-darwin" ]; then
   cp "$REPO/.build/open-remote-darwin" "$OUT"
 else

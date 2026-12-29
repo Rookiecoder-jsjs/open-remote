@@ -164,7 +164,7 @@ class _FavoritesPageState extends State<FavoritesPage> {
     if (widget.embedded) return listContent;
 
     return ColoredBox(
-      color: m.isPhone ? c.background : c.surface,
+      color: m.isPhone ? c.background : context.or.pageBackground,
       child: Column(
         children: [
           if (m.isPhone)

@@ -21,7 +21,6 @@ struct DecoderStallRecovery {
   private var consecutiveErrors = 0
 
   mutating func observe(at now: UInt64, publication: Int, failed: Bool?) -> Reason? {
-    // strategy: D2
     defer {
       lastAU = now
       lastPublication = publication

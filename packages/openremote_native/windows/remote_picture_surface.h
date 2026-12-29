@@ -48,7 +48,8 @@ class PictureSurface {
   enum class Place {
     kNone,       // No window, or Flutter covers the picture.
     kMinimized,  // Nobody sees it.
-    kWindow,
+    kWindow,  // The picture completely covers the Flutter texture.
+    kWindowWithTexture,  // Not yet shown or clipped around overlays.
   };
   Place place() const;
   enum class Ready { kYes, kNotYet, kStuck };

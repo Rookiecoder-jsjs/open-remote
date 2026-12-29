@@ -71,6 +71,7 @@ class StreamStallMonitor extends ChangeNotifier {
   bool _hasVideo = false;
   bool _showNotice = false;
   bool _wasForeground = false;
+  bool _seenForeground = false;
   Duration? _lastRoute;
   Duration? _lastHost;
   Duration? _lastHostVideo;
@@ -218,8 +219,11 @@ class StreamStallMonitor extends ChangeNotifier {
   bool _isForeground() {
     final active = _foreground();
     if (active != _wasForeground) {
+      final returning = active && _seenForeground;
       _wasForeground = active;
+      if (active) _seenForeground = true;
       _resetMeasurements();
+      if (returning) _settleUntil = _elapsed() + _confirm;
       _record(active ? 'foreground' : 'background');
     }
     return active;

@@ -481,17 +481,55 @@ class Resampler {
 
 bool MicrophoneConsentDenied() { return IsMicrophonePermissionDenied(); }
 
-bool HasVirtualMicrophone() {
-  const HRESULT apartment = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-  if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) return false;
-  bool available = false;
-  {
-    auto devices = AudioDevices();
-    available = devices && FindCableEndpoint(devices.Get(), eRender, kCableRender) &&
-                FindCableEndpoint(devices.Get(), eCapture, kCableCapture);
+namespace {
+const wchar_t kCableRestart[] = L"Software\\OpenRemote\\CablePendingRestart";
+
+// Ignore stale NOTPRESENT endpoints left behind by a removed device.
+const char* CheckCableEndpoints() {
+  auto devices = AudioDevices();
+  if (!devices) return "mic-enumeration-failed";
+  CableEndpoints cable;
+  for (const auto flow : {eRender, eCapture}) {
+    ComPtr<IMMDeviceCollection> endpoints;
+    UINT count = 0;
+    if (FAILED(devices->EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE | DEVICE_STATE_DISABLED |
+                                          DEVICE_STATE_UNPLUGGED, &endpoints)) ||
+        FAILED(endpoints->GetCount(&count))) return "mic-enumeration-failed";
+    auto& direction = flow == eRender ? cable.playback : cable.recording;
+    for (UINT i = 0; i < count; ++i) {
+      ComPtr<IMMDevice> endpoint;
+      DWORD state = 0;
+      if (FAILED(endpoints->Item(i, &endpoint)) || FAILED(endpoint->GetState(&state))) {
+        return "mic-enumeration-failed";
+      }
+      if (!IsCableEndpoint(endpoint.Get(), flow == eRender ? kCableRender : kCableCapture)) continue;
+      if (state == DEVICE_STATE_ACTIVE) direction.active = true;
+      if (state == DEVICE_STATE_DISABLED) direction.disabled = true;
+      if (state == DEVICE_STATE_UNPLUGGED) direction.unplugged = true;
+    }
   }
+  HKEY key = nullptr;
+  const bool restart = ::RegOpenKeyExW(HKEY_CURRENT_USER, kCableRestart, 0, KEY_READ, &key) == ERROR_SUCCESS;
+  if (restart) {
+    ::RegCloseKey(key);
+    if (cable.ready()) ::RegDeleteKeyW(HKEY_CURRENT_USER, kCableRestart);
+  }
+  return cable.issue(cable.ready() && CableIsDefaultOutput(devices.Get()), restart);
+}
+}  // namespace
+
+void MarkCableRestart() {
+  HKEY key = nullptr;
+  if (::RegCreateKeyExW(HKEY_CURRENT_USER, kCableRestart, 0, nullptr, REG_OPTION_VOLATILE,
+                        KEY_READ, nullptr, &key, nullptr) == ERROR_SUCCESS) ::RegCloseKey(key);
+}
+
+const char* VirtualMicrophoneIssue() {
+  const HRESULT apartment = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  if (FAILED(apartment) && apartment != RPC_E_CHANGED_MODE) return "mic-enumeration-failed";
+  const char* issue = CheckCableEndpoints();
   if (SUCCEEDED(apartment)) ::CoUninitialize();
-  return available;
+  return issue;
 }
 
 std::vector<MicrophoneInputDevice> ListMicrophoneInputs() {

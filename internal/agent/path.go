@@ -37,11 +37,17 @@ func (s *hostSession) updatePath() {
 		reset := s.pathPeer != pc || s.pathName != selected && s.pathName != ""
 		checkNIC := s.pathPeer != pc || s.pathName != selected
 		s.pathPeer, s.pathName = pc, selected
+		now := time.Now()
+		s.updateAutoBitrate(now, p, reset)
 		ceiling := min(s.qualityCeiling, s.supportedBitrate())
 		p.setCeiling(ceiling, selected == "direct")
-		p.setRelayBudget(s.relayBudgetForRoute(selected))
-		now := time.Now()
-		// strategy: T2
+		relayBudget := s.relayBudgetForRoute(selected)
+		p.setRelayBudget(relayBudget)
+		limit := relayBudget
+		if s.customBitrate && limit == 0 {
+			limit = ceiling
+		}
+		p.bounded.setVideoLimit(now, limit)
 		if checkNIC {
 			_, kind := selectedLocalNic(pc)
 			p.bounded.wifi.Store(selected == "direct" && kind == "wifi")

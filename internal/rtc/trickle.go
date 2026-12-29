@@ -17,16 +17,20 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
+func ignoredInterfaceName(name string) bool {
+	n := strings.ToLower(name)
+	for _, prefix := range []string{"awdl", "llw", "utun", "tun", "tap", "anpi", "vmenet", "vmnet", "vboxnet", "bridge", "br-", "cni", "podman", "docker", "veth", "virbr", "gif", "stf", "ipsec", "wg", "vnic", "zt", "tailscale", "vethernet", "virtualbox", "vmware", "vgate", "ovnet", "dummy", "ifb"} {
+		if strings.HasPrefix(n, prefix) {
+			return true
+		}
+	}
+	return strings.HasPrefix(n, "ap") && len(n) > 2 && n[2] >= '0' && n[2] <= '9'
+}
+
 // A filter makes Pion bind a separate STUN and UDP TURN socket to each
 // eligible address. Do not start transactions on virtual or scoped paths.
 func usableInterface(name string) bool {
-	n := strings.ToLower(name)
-	for _, prefix := range []string{"awdl", "llw", "utun", "tun", "tap", "anpi", "vmenet", "vmnet", "vboxnet", "bridge", "br-", "cni", "podman", "docker", "veth", "virbr", "gif", "stf", "ipsec", "wg", "vnic", "zt", "tailscale", "vethernet", "virtualbox", "vmware"} {
-		if strings.HasPrefix(n, prefix) {
-			return false
-		}
-	}
-	if strings.HasPrefix(n, "ap") && len(n) > 2 && n[2] >= '0' && n[2] <= '9' {
+	if ignoredInterfaceName(name) {
 		return false
 	}
 	iface, err := net.InterfaceByName(name)

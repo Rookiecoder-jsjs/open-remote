@@ -190,7 +190,7 @@ enum AWDLHelper {
 
   static func uninstall(prompt: String) throws -> Bool { try authorize(uninstallScript, prompt: prompt) }
 
-  private static func authorize(_ script: String, prompt: String) throws -> Bool {
+  static func authorize(_ script: String, prompt: String) throws -> Bool {
     let process = Process()
     let errors = Pipe()
     process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")

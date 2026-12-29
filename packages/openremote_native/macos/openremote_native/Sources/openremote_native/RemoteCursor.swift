@@ -111,9 +111,36 @@ final class RemoteCursorCache {
   private var entries: [Entry] = []
   private let limit = 32
 
+  private static func hasVisibleAlpha(_ rep: NSBitmapImageRep) -> Bool {
+    guard rep.hasAlpha else { return true }
+    let width = rep.pixelsWide
+    let height = rep.pixelsHigh
+    if !rep.isPlanar, rep.bitsPerSample == 8, rep.samplesPerPixel >= 4, let data = rep.bitmapData {
+      let rowBytes = rep.bytesPerRow
+      let bpp = rep.bitsPerPixel / 8
+      let alphaOffset = rep.bitmapFormat.contains(.alphaFirst) ? 0 : (rep.samplesPerPixel - 1)
+      if bpp >= rep.samplesPerPixel && alphaOffset < bpp {
+        for y in 0..<height {
+          let row = data.advanced(by: y * rowBytes)
+          for x in 0..<width {
+            if row[x * bpp + alphaOffset] != 0 { return true }
+          }
+        }
+        return false
+      }
+    }
+    for y in 0..<height {
+      for x in 0..<width {
+        if let color = rep.colorAt(x: x, y: y), color.alphaComponent > 0 { return true }
+      }
+    }
+    return false
+  }
+
   func cursor(png: Data, logicalWidth: Double, logicalHeight: Double, hotX: Double, hotY: Double) -> NSCursor? {
     guard !png.isEmpty else { return nil }
-    guard let rep = NSBitmapImageRep(data: png), rep.pixelsWide > 0, rep.pixelsHigh > 0 else { return nil }
+    guard let rep = NSBitmapImageRep(data: png), rep.pixelsWide > 0, rep.pixelsHigh > 0,
+          Self.hasVisibleAlpha(rep) else { return nil }
     let rawW = logicalWidth >= 8 && logicalWidth <= 96
       ? logicalWidth
       : (rep.pixelsWide >= 48 ? Double(rep.pixelsWide) / 2.0 : Double(rep.pixelsWide))

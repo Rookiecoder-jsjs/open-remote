@@ -242,6 +242,7 @@ class ImmersiveMouseController extends ChangeNotifier {
   ImmersiveMouseController({
     this._settingEnabled = true,
     this._forwardHardware = true,
+    this._hostMouseMode = false,
     this.onCaptureDesiredChanged,
   });
 
@@ -249,22 +250,43 @@ class ImmersiveMouseController extends ChangeNotifier {
 
   bool _settingEnabled;
   bool _forwardHardware;
+  bool _hostMouseMode;
   bool _mouseConnected = false;
   bool _sessionControllable = false;
   bool _appForeground = true;
   bool _overlayOpen = false;
   bool _shortcutPaused = false;
   bool _platformCaptured = false;
+  bool _capturedBeforeOverlay = false;
   bool _lastDesired = false;
 
   bool get settingEnabled => _settingEnabled;
   bool get forwardHardware => _forwardHardware;
+  bool get hostMouseMode => _hostMouseMode;
   bool get mouseConnected => _mouseConnected;
   bool get sessionControllable => _sessionControllable;
   bool get appForeground => _appForeground;
   bool get overlayOpen => _overlayOpen;
   bool get shortcutPaused => _shortcutPaused;
   bool get platformCaptured => _platformCaptured;
+
+  /// Whether the user can pause or resume pointer capture via shortcut or UI.
+  bool get canToggle =>
+      _settingEnabled &&
+      _forwardHardware &&
+      _mouseConnected &&
+      _sessionControllable;
+
+  /// Whether the OS has actually confirmed pointer capture for this active
+  /// lock (preserving confirmation while temporarily suspended by an overlay
+  /// such as the Operations panel).
+  bool get isEffectivelyLocked =>
+      _platformCaptured ||
+      (_overlayOpen &&
+          _capturedBeforeOverlay &&
+          canToggle &&
+          !_shortcutPaused &&
+          _appForeground);
 
   /// Whether native pointer capture should currently be requested.
   bool get shouldCapture =>
@@ -276,9 +298,12 @@ class ImmersiveMouseController extends ChangeNotifier {
       _appForeground &&
       !_overlayOpen;
 
-  /// While immersive mouse is active for this session, force local zero-latency
-  /// cursor drawing (host sends cursor shape and hides video-rendered cursor).
+  /// While immersive mouse is active for this session in controller-cursor
+  /// mode, force local zero-latency cursor drawing (host sends cursor shape
+  /// and hides video-rendered cursor). In host-cursor mode the host renders
+  /// its own cursor and receives relative deltas directly.
   bool get forcesLocalCursor =>
+      !_hostMouseMode &&
       _settingEnabled &&
       _forwardHardware &&
       !_shortcutPaused &&
@@ -288,6 +313,7 @@ class ImmersiveMouseController extends ChangeNotifier {
   void update({
     bool? settingEnabled,
     bool? forwardHardware,
+    bool? hostMouseMode,
     bool? mouseConnected,
     bool? sessionControllable,
     bool? appForeground,
@@ -299,6 +325,8 @@ class ImmersiveMouseController extends ChangeNotifier {
     final prevForces = forcesLocalCursor;
     final prevCaptured = _platformCaptured;
     final prevPaused = _shortcutPaused;
+    final prevEffective = isEffectivelyLocked;
+    final prevOverlay = _overlayOpen;
 
     if (settingEnabled != null) {
       if (settingEnabled != _settingEnabled) {
@@ -308,12 +336,32 @@ class ImmersiveMouseController extends ChangeNotifier {
       _settingEnabled = settingEnabled;
     }
     if (forwardHardware != null) _forwardHardware = forwardHardware;
+    if (hostMouseMode != null) _hostMouseMode = hostMouseMode;
     if (mouseConnected != null) _mouseConnected = mouseConnected;
     if (sessionControllable != null) _sessionControllable = sessionControllable;
     if (appForeground != null) _appForeground = appForeground;
-    if (overlayOpen != null) _overlayOpen = overlayOpen;
+    if (overlayOpen != null) {
+      if (overlayOpen && !prevOverlay) {
+        _capturedBeforeOverlay = _platformCaptured;
+      } else if (!overlayOpen) {
+        _capturedBeforeOverlay = false;
+      }
+      _overlayOpen = overlayOpen;
+    }
     if (shortcutPaused != null) _shortcutPaused = shortcutPaused;
-    if (platformCaptured != null) _platformCaptured = platformCaptured;
+    if (platformCaptured != null) {
+      _platformCaptured = platformCaptured;
+      if (!_overlayOpen) _capturedBeforeOverlay = false;
+    }
+
+    if (!_settingEnabled ||
+        !_forwardHardware ||
+        !_mouseConnected ||
+        !_sessionControllable ||
+        !_appForeground ||
+        _shortcutPaused) {
+      _capturedBeforeOverlay = false;
+    }
 
     final nextDesired = shouldCapture;
     if (!nextDesired && platformCaptured == null) {
@@ -327,28 +375,69 @@ class ImmersiveMouseController extends ChangeNotifier {
     if (nextDesired != prevDesired ||
         forcesLocalCursor != prevForces ||
         _platformCaptured != prevCaptured ||
-        _shortcutPaused != prevPaused) {
+        _shortcutPaused != prevPaused ||
+        isEffectivelyLocked != prevEffective) {
       notifyListeners();
     }
+  }
+
+  /// Explicitly pauses or resumes pointer capture (used by Ctrl+Alt+Enter and
+  /// the on-screen unlock/re-lock controls). Returns `true` if capture is now
+  /// active, `false` if paused, or `null` when capture cannot toggle.
+  bool? setShortcutPaused(bool paused) {
+    if (paused && _platformCaptured && !canToggle) {
+      update(shortcutPaused: true, platformCaptured: false);
+      return false;
+    }
+    if (!canToggle) return null;
+    if (_shortcutPaused == paused) return !_shortcutPaused;
+    update(shortcutPaused: paused);
+    return !_shortcutPaused;
   }
 
   /// Toggles pointer capture via keyboard shortcut (Ctrl+Alt+Enter).
   /// Returns `true` if capture is now active, `false` if paused, or `null`
   /// when immersive mouse cannot toggle (disabled in settings or no mouse).
-  bool? toggleByShortcut() {
-    if (!_settingEnabled ||
-        !_forwardHardware ||
-        !_mouseConnected ||
-        !_sessionControllable) {
-      return null;
-    }
-    update(shortcutPaused: !_shortcutPaused);
-    return !_shortcutPaused;
-  }
+  bool? toggleByShortcut() => setShortcutPaused(!_shortcutPaused);
 
   /// Releases capture cleanly on session exit or disconnect.
   void releaseAll() {
     update(sessionControllable: false, platformCaptured: false);
+  }
+}
+
+/// Converts fractional relative pointer deltas into bounded integer
+/// `move-relative` steps without losing sub-pixel movement or truncating fast
+/// flicks beyond the protocol's per-event `[-1200, 1200]` limit.
+class RelativeDeltaAccumulator {
+  static const maxStep = 1200;
+
+  double _remX = 0;
+  double _remY = 0;
+
+  List<({int dx, int dy})> push(double dx, double dy) {
+    if (!dx.isFinite || !dy.isFinite) return const [];
+    _remX += dx;
+    _remY += dy;
+    var ix = _remX.round();
+    var iy = _remY.round();
+    if (ix == 0 && iy == 0) return const [];
+    _remX -= ix;
+    _remY -= iy;
+    final steps = <({int dx, int dy})>[];
+    while (ix != 0 || iy != 0) {
+      final sx = ix.clamp(-maxStep, maxStep);
+      final sy = iy.clamp(-maxStep, maxStep);
+      steps.add((dx: sx, dy: sy));
+      ix -= sx;
+      iy -= sy;
+    }
+    return steps;
+  }
+
+  void reset() {
+    _remX = 0;
+    _remY = 0;
   }
 }
 

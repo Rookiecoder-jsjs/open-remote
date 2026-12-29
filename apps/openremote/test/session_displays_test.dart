@@ -251,11 +251,14 @@ void main() {
       {'codec': 'h265-hdr', 'hardware': true},
     ];
     final sent = <String>[];
+    var customRequests = 0;
+    final bitrates = <int?>[];
     List<ORMenuItem> entries(RemoteStats stats) => RemoteQualityMenu(
       stats: stats,
       onResolution: (_) {},
       onCodec: sent.add,
-      onBitrate: (_) {},
+      onBitrate: bitrates.add,
+      onCustomBitrate: () => customRequests++,
     ).entries(s).whereType<ORMenuItem>().toList();
 
     final sdr = const RemoteStats().applyCodecEvent({
@@ -263,13 +266,23 @@ void main() {
       'codecs': choices,
     });
     final sdrMenu = entries(sdr);
-    final colour = sdrMenu.singleWhere((item) => item.label == s.colorMode);
-    expect(colour.children!.whereType<ORMenuItem>().any((i) => i.label == 'HDR'), isFalse);
+    final colour = sdrMenu.singleWhere((item) => item.label == '${s.trueColor} 4:4:4');
+    expect(colour.checked, isTrue);
+    expect(colour.children, isNull);
     sdrMenu.singleWhere((item) => item.label == 'HDR').onTap!();
     expect(sent, ['h265-hdr']);
 
     final hdrMenu = entries(sdr.applyCodecEvent({'codec': 'h265-hdr'}));
     expect(hdrMenu.singleWhere((item) => item.label == s.videoCodec).enabled, isFalse);
+    expect(hdrMenu.singleWhere((item) => item.label == colour.label).enabled, isFalse);
+    final bitrate = hdrMenu.singleWhere((item) => item.label == s.bitrate);
+    final rateItems = bitrate.children!.whereType<ORMenuItem>().toList();
+    expect(rateItems.map((item) => item.label), [s.auto, s.custom]);
+    rateItems.last.onTap!();
+    expect(customRequests, 1);
+    expect(bitrates, isEmpty);
+    rateItems.first.onTap!();
+    expect(bitrates, [null]);
     final hdr = hdrMenu.singleWhere((item) => item.label == 'HDR');
     expect(hdr.checked, isTrue);
     hdr.onTap!();

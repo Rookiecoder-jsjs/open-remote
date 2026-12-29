@@ -173,4 +173,119 @@ void main() {
     expect(updates.last.method, 'setDark');
     expect(updates.last.arguments, false);
   });
+
+  testWidgets('ORNativeTabBar yields while covered by a modal route', (tester) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(SystemChannels.platform_views, null);
+    });
+    messenger.setMockMethodCallHandler(SystemChannels.platform_views, (_) async => null);
+
+    const items = [
+      ORNativeTabItem(label: '设备', icon: IconData(0xF39B), selectedIcon: IconData(0xF39C)),
+      ORNativeTabItem(label: '我的', icon: IconData(0xF419), selectedIcon: IconData(0xF41A)),
+    ];
+
+    late BuildContext homeContext;
+    await tester.pumpWidget(
+      WidgetsApp(
+        color: const Color(0xFF000000),
+        pageRouteBuilder: <T>(settings, builder) => PageRouteBuilder<T>(
+          settings: settings,
+          pageBuilder: (context, _, _) => builder(context),
+        ),
+        home: Builder(
+          builder: (context) {
+            homeContext = context;
+            return Align(
+              alignment: Alignment.bottomCenter,
+              child: ORNativeTabBar(
+                items: items,
+                index: 0,
+                onChanged: (_) {},
+                fallback: (_) => const SizedBox(),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(UiKitView), findsOneWidget);
+
+    final routeFuture = showGeneralDialog<void>(
+      context: homeContext,
+      pageBuilder: (_, _, _) => const Center(child: Text('modal')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(UiKitView), findsNothing);
+
+    Navigator.of(homeContext).pop();
+    await routeFuture;
+    await tester.pumpAndSettle();
+    expect(find.byType(UiKitView), findsOneWidget);
+  });
+
+  test('iOS invokes maxRefreshRate and preferRefreshRate channel methods', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'maxRefreshRate') return 120.0;
+      if (call.method == 'preferRefreshRate') return 120.0;
+      return null;
+    });
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+
+    expect(await OpenRemoteNative.maxRefreshRate(), 120.0);
+    expect(await OpenRemoteNative.preferRefreshRate(120), 120.0);
+    expect(calls.length, 2);
+    expect(calls[0].method, 'maxRefreshRate');
+    expect(calls[0].arguments, isNull);
+    expect(calls[1].method, 'preferRefreshRate');
+    expect(calls[1].arguments, {'hz': 120});
+  });
+
+  test('iOS displayCutoutInsets parses single-side cutout and tracks orientation pushes', () async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'displayCutoutInsets') {
+        return {'left': 62.0, 'top': 0.0, 'right': 0.0, 'bottom': 0.0};
+      }
+      return null;
+    });
+    addTearDown(() {
+      debugDefaultTargetPlatformOverride = null;
+      messenger.setMockMethodCallHandler(channel, null);
+      OpenRemoteNative.displayCutout.value = null;
+    });
+
+    final initial = await OpenRemoteNative.displayCutoutInsets();
+    expect(initial, const EdgeInsets.fromLTRB(62, 0, 0, 0));
+    expect(OpenRemoteNative.displayCutout.value, initial);
+
+    await messenger.handlePlatformMessage(
+      channel.name,
+      const StandardMethodCodec().encodeMethodCall(
+        const MethodCall('displayCutoutInsetsChanged', {
+          'left': 0.0,
+          'top': 0.0,
+          'right': 62.0,
+          'bottom': 0.0,
+        }),
+      ),
+      (_) {},
+    );
+    expect(
+      OpenRemoteNative.displayCutout.value,
+      const EdgeInsets.fromLTRB(0, 0, 62, 0),
+    );
+
+    debugDefaultTargetPlatformOverride = TargetPlatform.android;
+    expect(await OpenRemoteNative.displayCutoutInsets(), isNull);
+  });
 }

@@ -215,6 +215,7 @@ class KeyboardHook {
         return false;
       }
     }
+    const int current_mods = Mods() & ~(IsWin(vk) ? 8 : 0);
     if (down) {
       down_.insert(vk);
     } else {
@@ -223,7 +224,8 @@ class KeyboardHook {
     Emit(Map{{Value("kind"), Value("key")},
              {Value("code"), Value(name)},
              {Value("down"), Value(down)},
-             {Value("repeat"), Value(repeat)}});
+             {Value("repeat"), Value(repeat)},
+             {Value("mods"), Value(current_mods)}});
     return true;
   }
 

@@ -5,7 +5,7 @@
 <h1 align="center">OpenRemote</h1>
 
 <p align="center">
-  Control your computers from anywhere. Pair directly on your local network, or run your own server.
+  Control your computers from anywhere. Pair directly on your local network, or host your own server.
 </p>
 
 <p align="center">
@@ -21,8 +21,8 @@
 <p align="center">
   <a href="https://github.com/pepedd864/open-remote-releases/releases/latest">Download</a> ·
   <a href="#getting-started">Getting started</a> ·
-  <a href="#self-hosting">Self-hosting</a> ·
-  <a href="#building-from-source">Building</a> ·
+  <a href="docs/SELF_HOSTING.md">Self-hosting</a> ·
+  <a href="docs/BUILD.md">Building</a> ·
   <a href="#contributing">Contributing</a>
 </p>
 
@@ -30,86 +30,92 @@
 
 ![The device page on a computer, with the same devices listed on a phone](assets/screenshots/en/hero.webp)
 
-OpenRemote is an open-source remote desktop for macOS, Windows, Linux, Android, iOS and the web. Two devices on the same network can pair and connect without an account or a server. To reach your computers from elsewhere, host the server yourself.
+OpenRemote is an open-source remote desktop for macOS, Windows, Linux, Android, iOS and the web. Devices on the same local or overlay network can pair and connect directly without an account; to reach computers across networks, host your own signaling and relay server.
 
 > [!NOTE]
-> OpenRemote is under active development and has not reached 1.0. Update both devices together where you can. The interface is available in English and Chinese.
+> OpenRemote is under active development and has not reached 1.0. Keep both devices on the same version where possible. The interface is available in English and Simplified Chinese.
 
 > [!WARNING]
 > **Security notice: remote access gives the other side control of your computer. Read this before you start.**
 >
-> - **Download only from the official source.** Installers are published only at [open-remote-releases](https://github.com/pepedd864/open-remote-releases/releases/latest) and on our official [CNB mirror](https://cnb.cool/openremote-app/open-remote-release/-/releases). Do not install copies from chat groups, file-sharing sites or other people. They may contain a backdoor.
-> - **Always use HTTPS when self-hosting.** HTTP sends passwords and sign-in tokens in plain text. Anyone on the same network may capture them and take over your devices. Use HTTP only for local testing, and do not patch out the client's restriction.
-> - **Do not use a stranger's server.** Its administrator can see your account, devices and connection records. A malicious server may also impersonate your devices.
-> - **Never let a stranger control your device.** Anyone claiming to be support, the police or your bank who asks you to install software, share a code or approve a pairing may be a scammer.
-> - **Pair only with devices you trust.** A paired device can control the desktop, read and write files, and use the terminal. If a device is lost or given away, unpair it and remove it from your account immediately.
-> - **Protect your server.** Use strong passwords and two-factor authentication, keep `.env` and secrets private, and keep the server and clients up to date.
-> - **Control only devices you are authorized to use.** Accessing or monitoring someone else's device without consent may be illegal.
+> - **Download only from official channels.** Installers are published only at [open-remote-releases](https://github.com/pepedd864/open-remote-releases/releases/latest) and our official [CNB mirror](https://cnb.cool/openremote-app/open-remote-release/-/releases). Do not install copies forwarded in chat groups or file-sharing sites.
+> - **Always use HTTPS when self-hosting.** HTTP sends passwords and sign-in tokens in plain text; use it only for local debugging and never bypass the client's check.
+> - **Do not use a stranger's server.** The administrator can see accounts, devices and connection logs, and a malicious server could impersonate your devices.
+> - **Watch out for scams.** Anyone claiming to be support, police or a bank who asks you to install software, share a code or approve a pairing may be a scammer.
+> - **Pair only with devices you trust.** Paired devices can access the desktop, files and terminal by default. If a device is lost or given away, unpair it and remove it from your account immediately.
+> - **Protect your server.** Use strong passwords and two-factor authentication, keep `.env` and secrets private, and keep both server and clients updated.
+> - **Control only authorized devices.** Accessing or monitoring someone else's device without consent may be illegal.
 
-> [!WARNING]
-> **安全提示：远程控制权限等于把电脑交给对方，请先读完再使用。**
->
-> - **只从官方渠道下载。** 安装包只在 [open-remote-releases](https://github.com/pepedd864/open-remote-releases/releases/latest) 和官方国内镜像 [CNB](https://cnb.cool/openremote-app/open-remote-release/-/releases) 发布。不要安装群文件、网盘或他人转发的安装包，它们可能被植入后门。
-> - **自建服务必须使用 HTTPS。** HTTP 会明文传输密码和登录凭证，同一网络里的人可能截获并控制你的设备。HTTP 只用于本机调试，不要为了省事改掉客户端的限制。
-> - **不要使用陌生人提供的服务器。** 服务器管理员能看到账号、设备和连接记录，恶意服务器还可能冒充你的设备。
-> - **不要让陌生人远程控制。** 自称客服、警察或银行人员，要求你安装软件、提供验证码或确认配对的，都可能是诈骗。
-> - **只配对自己信任的设备。** 配对后对方可以直接控制桌面、读写文件和使用终端。设备丢失或转让后，请立即取消配对并移出账号。
-> - **保管好服务器。** 使用强密码并开启两步验证，不要公开 `.env` 和密钥，及时更新服务端和客户端。
-> - **只控制你有权使用的设备。** 未经同意控制或监视他人设备可能违法。
+<details>
+<summary><strong>安全提示（简体中文）</strong>：远程控制权限等于把电脑交给对方，使用前请先展开阅读</summary>
+<ul>
+<li><strong>只从官方渠道下载。</strong>安装包只在 <a href="https://github.com/pepedd864/open-remote-releases/releases/latest">open-remote-releases</a> 和官方国内镜像 <a href="https://cnb.cool/openremote-app/open-remote-release/-/releases">CNB</a> 发布，不要安装群文件、网盘或他人转发的副本。</li>
+<li><strong>自建服务必须使用 HTTPS。</strong>HTTP 会明文传输密码和登录凭证，仅用于本机调试，不要绕过客户端限制。</li>
+<li><strong>不要使用陌生人提供的服务器。</strong>服务器管理员可见账号、设备和连接记录，恶意服务器还可能冒充你的设备。</li>
+<li><strong>警惕远程诈骗。</strong>任何自称客服、警察或银行人员要求你安装软件、提供验证码或确认配对的，都可能是诈骗。</li>
+<li><strong>只配对自己信任的设备。</strong>配对后默认可直接控制桌面、读写文件和使用终端；设备丢失或转让后请立即取消配对并移出账号。</li>
+<li><strong>保管好自建服务器。</strong>使用强密码并开启两步验证，不公开 <code>.env</code> 和密钥，及时更新服务端和客户端。</li>
+<li><strong>只控制你有权使用的设备。</strong>未经同意控制或监视他人设备可能违法。</li>
+</ul>
+</details>
 
 ## Features
 
-**Remote desktop**
+**Picture, colour and high refresh**
 
-- Native screen capture with hardware encoding and decoding. H.264, H.265 and AV1 are negotiated according to what both devices support, and you can choose the encoder and decoder yourself.
-- Fit the picture to the window or show it at actual size. A resolution you pick by hand stays put when the network slows down.
-- The last frame stays on screen while a dropped connection recovers.
-- Direct connections whenever the network allows, with automatic fallback to your relay. If a connection fails, the app explains why.
-- Multiple monitors, separate windows for individual remote apps, and virtual displays for computers without a screen.
-- System audio, clipboard sync and remote microphone.
+- Native screen capture and hardware codecs negotiating H.264, H.265 and AV1, with True Colour 4:4:4, HDR10, experimental 5K–8K (H.265 SDR) and an end-to-end **Codec & Display Capabilities** self-check.
+- Native mobile rendering with high-refresh-rate display support.
+- Adaptive bitrate and packet-loss recovery on weak networks, keeping the last frame on screen while reconnecting.
+- Multiple monitors, separate windows for individual remote apps, virtual displays for headless hosts (with GPU selection on multi-GPU Windows) and 1:1 actual-size viewing.
+- System audio (with decoupled auto-recovery on macOS), clipboard sync and remote microphone.
+
+**Input and peripherals**
+
+- Direct touch (including native 10-finger multi-touch on Windows hosts), trackpad pointer mode, on-screen mouse/keyboard and external keyboards and mice on phones and tablets.
+- 360° relative host-cursor movement with pointer lock across desktop and mobile for 3D apps and games.
+- Custom virtual key layouts with a built-in WASD gaming preset; connect a game controller to your phone to control a Windows PC, complete with an interactive controller tester.
 
 **Beyond the desktop**
 
-- File transfer between your devices.
-- Remote terminal sessions that keep running after you disconnect.
-- Port mapping to reach services on a remote machine.
-- Remote assistance with a device ID and verification code.
-- Use another device as a wireless second display.
+- Peer-to-peer file transfer and persistent remote terminal sessions that keep running after you disconnect.
+- Port mapping and wireless second display mode to turn another device into an extra screen.
+- Remote assistance (device ID with temporary code or fixed password) and desktop automation via `open-remote ctl`.
 
-**Made for phones and tablets**
+**Security and control**
 
-- Direct touch or pointer mode, with an on-screen mouse and keyboard.
-- Custom key layouts, including a WASD preset for games.
-- Control a Windows computer with a game controller connected to your phone. A test page shows every button and stick.
-- External keyboard and mouse support.
+- End-to-end encrypted WebRTC (DTLS / SRTP), connecting peer-to-peer whenever possible and falling back automatically to your TURN relay.
+- Per-host **Ask before allowing remote access** toggle (covering desktop, file transfer, terminal, power actions, port mapping and same-account takeover approval), plus privacy screen and lock-on-end.
+- Windows system helper supports lock screen, sign-in screen and UAC prompts; macOS 13+ offers optional **Unattended LAN access** without repeated keychain prompts.
+- Fully self-hostable accounts, signaling, relay and `/admin` web console with relay allow/blocklists, invite-only registration and user management.
 
-**Under your control**
-
-- Paired LAN devices and verified devices bound to the same account can connect without a prompt. Remote assistance still requires approval.
-- Hide the remote screen while you work and lock it when you leave.
-- On Windows, the system helper lets you operate the lock screen, sign-in screen and administrator prompts remotely.
-- Self-hosted accounts, signaling and relay, with a web admin console.
-
-Available features depend on the two platforms involved. See [Platform support](#platform-support).
+Available features depend on both platforms and hardware. See [Platform support](#platform-support).
 
 ## Screenshots
 
 <table>
   <tr>
     <td width="50%"><img src="assets/screenshots/en/desktop-session.webp" alt="A remote session on macOS with the control centre open"></td>
-    <td width="50%"><img src="assets/screenshots/en/desktop-files.webp" alt="Transferring files between two computers"></td>
+    <td width="50%"><img src="assets/screenshots/en/desktop-capabilities.webp" alt="End-to-end codec and display capabilities check showing H.264, H.265, AV1, True Colour 4:4:4 and HDR10"></td>
   </tr>
   <tr>
     <td align="center">Remote session</td>
+    <td align="center">Codec & display capabilities</td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/en/desktop-files.webp" alt="Transferring files between two computers"></td>
+    <td width="50%"><img src="assets/screenshots/en/desktop-lan-pairing.webp" alt="Pairing with a nearby device on the local network with macOS unattended LAN access"></td>
+  </tr>
+  <tr>
     <td align="center">File transfer</td>
-  </tr>
-  <tr>
-    <td width="50%"><img src="assets/screenshots/en/desktop-lan-pairing.webp" alt="Pairing with a nearby device on the local network"></td>
-    <td width="50%"><img src="assets/screenshots/en/desktop-assistance.webp" alt="Remote assistance with a device ID and verification code"></td>
-  </tr>
-  <tr>
     <td align="center">LAN pairing</td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/en/desktop-assistance.webp" alt="Remote assistance with a device ID and verification code"></td>
+    <td width="50%"><img src="assets/screenshots/en/desktop-security.webp" alt="Security settings with per-host local approval, privacy screen and lock on end"></td>
+  </tr>
+  <tr>
     <td align="center">Remote assistance</td>
+    <td align="center">Security & approval</td>
   </tr>
 </table>
 
@@ -128,164 +134,62 @@ Available features depend on the two platforms involved. See [Platform support](
   </tr>
 </table>
 
-![A phone in landscape with the WASD layout](assets/screenshots/en/phone-game-keys.webp)
+<table>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/en/phone-game-keys.webp" alt="A phone in landscape with the WASD layout"></td>
+    <td width="50%"><img src="assets/screenshots/en/phone-multi-touch.webp" alt="Landscape native 10-finger touch demo with the Native multi-touch toggle enabled"></td>
+  </tr>
+  <tr>
+    <td align="center">Landscape WASD keys</td>
+    <td align="center">Native 10-finger touch</td>
+  </tr>
+</table>
 
-<sub>Desktop screenshots come from the macOS app. Phone screenshots come from the full app in the iOS Simulator. Device names, codes and files are examples, and session pictures use the built-in offline demo.</sub>
+<sub>Desktop screenshots come from the macOS app. Phone screenshots come from the full app in the iOS Simulator. Device names, hardware info, codes, touch canvas and files are examples, and session pictures use the built-in offline demo.</sub>
 
 ## Platform support
 
-| Platform | Control other devices | Be controlled | Package |
-| --- | :---: | :---: | --- |
-| macOS 12 or later | ✅ | ✅ | Apple silicon `.dmg` or `.zip` |
-| Windows | ✅ | ✅ | x64 installer or portable `.zip` |
-| Linux | ✅ | ✅ X11 only | x64 `.deb` |
-| Android 7.0 or later | ✅ | — | APK |
-| iOS / iPadOS 15 or later | ✅ | — | Unsigned IPA, requires your own signing |
-| Web | ✅ | — | Served by your own server |
+| Platform | OS version | Architecture | Viewer | Host | Package |
+| --- | --- | --- | :---: | :---: | --- |
+| macOS | macOS 12 or later | Apple Silicon (`arm64`) | ✅ | ✅ | `.dmg` / `.zip` / Homebrew |
+| Windows | Windows 10 / 11 (64-bit) | `x64` (`x86_64`) | ✅ | ✅ | Installer `.exe` / portable `.zip` |
+| Linux | Ubuntu 24.04+ / Debian-based | `x64` (`amd64`) | ✅ | ✅ X11 only | `.deb` |
+| Android | Android 7.0 (API 24) or later | `arm64-v8a` | ✅ | — | `.apk` |
+| iOS / iPadOS | iOS / iPadOS 15 or later | `arm64` | ✅ | — | Unsigned `.ipa` (self-sign) |
+| Web | Modern browsers with WebRTC | Cross-platform | ✅ | — | Served by your own server |
+| Self-hosted server | Linux (Docker or binary) | `amd64` / `arm64` | — | — | Docker image / `.tar.gz` |
 
-The controller feature works from Android, iPhone and iPad to Windows. The computer needs a controller driver, which the app offers to install.
-
-Linux is the newest desktop platform and has had less testing than macOS and Windows.
+- **OS feature thresholds**: macOS system audio, launch at login and unattended LAN access require macOS 13+; HDR10 requires hardware and OS support on both sides (macOS 15+ / Windows 10+ / Android 14+ / iOS 17+).
+- **Controller and multi-touch scope**: game controllers and native 10-finger multi-touch currently target Windows hosts (from mobile controllers, plus Windows touchscreens for multi-touch).
+- **Linux status**: Linux is the newest desktop platform; hosting supports X11 only (no Wayland yet) and has less test coverage than macOS and Windows.
+- **Architectures without official builds**: Intel Mac (`x86_64`), Windows `arm64` and 32-bit Android packages are not published officially (see the [Platform Build Guide](docs/BUILD.md) to build from source).
 
 ## Getting started
 
 ### Install
 
-Download the package for your platform from [Releases](https://github.com/pepedd864/open-remote-releases/releases/latest). In-app updates pick a source that works.
+Download installers from [GitHub Releases](https://github.com/pepedd864/open-remote-releases/releases/latest); in-app updates automatically select a working mirror. If GitHub is slow from mainland China, use our official [CNB mirror](https://cnb.cool/openremote-app/open-remote-release/-/releases): [Windows installer](https://cnb.cool/openremote-app/open-remote-release/-/releases/latest/download/open-remote-windows-x64-setup.exe) · [macOS DMG](https://cnb.cool/openremote-app/open-remote-release/-/releases/latest/download/open-remote-macos-arm64.dmg) · [Linux deb](https://cnb.cool/openremote-app/open-remote-release/-/releases/latest/download/open-remote-linux-x64.deb) · [Android APK](https://cnb.cool/openremote-app/open-remote-release/-/releases/latest/download/open-remote-android.apk).
 
-If GitHub is slow from mainland China, download the latest version from our official [CNB mirror](https://cnb.cool/openremote-app/open-remote-release/-/releases): [Windows installer](https://cnb.cool/openremote-app/open-remote-release/-/releases/latest/download/open-remote-windows-x64-setup.exe) · [macOS DMG](https://cnb.cool/openremote-app/open-remote-release/-/releases/latest/download/open-remote-macos-arm64.dmg) · [Linux deb](https://cnb.cool/openremote-app/open-remote-release/-/releases/latest/download/open-remote-linux-x64.deb) · [Android APK](https://cnb.cool/openremote-app/open-remote-release/-/releases/latest/download/open-remote-android.apk)
-
-On macOS, you can also use Homebrew:
+On macOS, you can also install via Homebrew:
 
 ```sh
 brew tap pepedd864/open-remote https://github.com/pepedd864/open-remote-releases.git
 brew install --cask open-remote
 ```
 
-The Windows installer needs administrator approval and installs the system helper by default. Clear the checkbox if you do not want it.
+The Windows installer requests administrator approval and installs the system helper by default (for lock screen and UAC control); clear the checkbox if you prefer not to install it.
 
-### Connect on your local network
+### Connect
 
-No account or server is needed.
+- **LAN pairing (no account or server)**: open OpenRemote on both devices, allow local network access, choose **LAN pairing**, select the nearby computer (or enter its address manually on Linux), match the six-digit code on both sides and grant screen recording and input permissions on the host. Revoke anytime at the bottom of Device Info.
+- **Overlay network (no account)**: once both devices share an overlay network, open **LAN pairing → Pairing code and address** on the host, switch to the overlay address and enter it (or scan the QR code) on the controller. Pairing over public IPs is off by default under **Settings → Security**.
+- **Across networks with an account**: official builds come pre-filled with a signaling-only server (no relay) that works when peer-to-peer connections succeed. For relay support or full data ownership, see the [Self-Hosting Guide](docs/SELF_HOSTING.md).
 
-1. Open OpenRemote on both devices and allow local network access.
-2. Choose **LAN pairing** and select the computer you want to control. On Linux, or if the computer is not listed, enter its address manually.
-3. Check that both devices show the same six digits, then confirm on each.
-4. On the computer being controlled, grant the screen recording and input permissions requested by the system.
+## Documentation and tools
 
-Pairing grants desktop, file and terminal access without further approval, even after signing out. Only pair devices you trust. To revoke access, open device information and unpair at the bottom. Disabling discovery keeps existing pairings.
-
-### Connect over an overlay network
-
-If both devices have joined the same overlay network, they can pair directly. No OpenRemote account or server is needed.
-
-1. On the computer being controlled, open **LAN pairing → Pairing code and address** and switch to its overlay network address.
-2. On the other device, choose **Enter host address** and type that address and port, or scan the code with your phone.
-3. Check the six digits and confirm on both devices.
-
-Overlay networks do not carry device discovery, so the computer will not appear under nearby devices. Once paired, it stays in your device list and the app picks the address that works.
-
-Pairing over a public IP address is off by default. The switch is under **Settings → Security** on the computer being controlled. Turning it on may expose the pairing port to the internet, so enable it only when you need it.
-
-### Connect from anywhere
-
-[Set up a server](#self-hosting), enter its address in OpenRemote on each device and sign in to the same account. Your computers then appear in the device list.
-
-Released apps come with a server address filled in. That server handles sign-in and signaling but provides no relay, so it only works when the two devices can connect directly. Host your own server for a relay and full control of your data.
-
-## Self-hosting
-
-The server handles accounts, the device list and signaling. A separate TURN relay carries traffic only when a direct connection is not possible.
-
-For direct connections only, set `DISABLE_RELAY=true` in `.env` or pass `-disable-relay`. STUN stays available. The server stops issuing TURN credentials and tells the viewer when a direct connection fails. Do not combine this with `-relay-only`.
-
-You need a Linux host with Docker, a public IPv4 address, and two domain names pointing to it: one for the server and one for the relay.
-
-```sh
-git clone https://github.com/pepedd864/open-remote.git
-cd open-remote/deploy
-cp .env.example .env
-
-docker build -t open-remote ..
-# Run the next command twice, once per secret.
-docker run --rm open-remote generate-secret
-```
-
-Edit `.env` with your domains, public IP address, the two secrets, and SMTP settings for account verification emails. Then start the services:
-
-```sh
-docker compose up -d --build
-```
-
-Open these ports in your firewall:
-
-| Port | Protocol | Used for |
-| --- | --- | --- |
-| 80, 443 | TCP | HTTPS and certificates |
-| 3478 | TCP and UDP | STUN / TURN |
-| 49160–49259 | UDP | Relayed traffic |
-
-The admin console is at `https://<your-domain>/admin`. List administrator emails in `OPENREMOTE_ADMIN_EMAILS`. Administrators must turn on two-step verification in the app first.
-
-Upgrading from an older server? Settings now use the `OPENREMOTE_` prefix and the old names are no longer read. Rename them to match [`.env.example`](deploy/.env.example) and keep their values.
-
-By default the server accepts up to 1024 accounts and 1024 long-lived connections. Change this with `MAX_ACCOUNTS` and `MAX_CONNECTIONS` in `.env`. A single account or public IP address can use at most a quarter of the connections.
-
-The server records source IP addresses for sign-ins and connections. Audit records are kept for 90 days by default. Tell your users about this if you run a server for other people.
-
-Account wallpaper thumbnail uploads are off by default. Administrators can enable them under Settings in `/admin` after informing users and obtaining consent. When disabled, the server ignores new uploads. Existing thumbnails can still be viewed or deleted. The client only reads wallpaper for account uploads when the server explicitly allows it. Thumbnail sharing between paired LAN devices is independent of this setting.
-
-### Optional web client
-
-By default the server shows a status page at `/`. The admin console at `/admin` works independently. To serve the browser client, run these commands from the repository root with Flutter installed.
-
-```sh
-(cd apps/openremote && flutter pub get --enforce-lockfile)
-./scripts/build-web.sh
-test -s .build/web/index.html
-```
-
-If you build elsewhere, copy the contents of `.build/web/` into the same directory on the Docker host. In [deploy/compose.yaml](deploy/compose.yaml), add the two lines marked `+` to the existing `signal` command and volumes. Omit the diff markers and keep the existing options and account volume.
-
-```diff
-       - -account-dir=/var/lib/open-remote/accounts
-+      - -flutter-web-dir=/srv/openremote/web
-       - -relay-video-kbps=${RELAY_VIDEO_KBPS:-0}
-@@
-     volumes:
-       - account_data:/var/lib/open-remote
-+      - ../.build/web:/srv/openremote/web:ro
-     restart: unless-stopped
-```
-
-```sh
-cd deploy
-docker compose config --quiet
-docker compose up -d --build
-```
-
-Open `https://<your-domain>/` and check that the client loads. It uses the same server automatically. If startup fails, check that the container can read `.build/web/index.html` through the mount at `/srv/openremote/web/index.html`.
-
-## Security
-
-- Media and data travel over WebRTC, encrypted with DTLS and SRTP between the two devices. The relay forwards encrypted packets.
-- For account connections, the signaling server helps the devices establish trust. Only use a server run by someone you trust.
-- Upgrading keeps existing pairings and account bindings and retires per-connection prompts for trusted devices. Review both lists and revoke each access path separately. Account access without a prompt requires an updated server and host.
-
-Please report suspected vulnerabilities privately, as described in [SECURITY.md](SECURITY.md).
-
-## Command line
-
-The desktop app includes the `open-remote` command. On macOS and Windows, enable it in **Settings → General → Command-line tool**, then open a new terminal. On Linux, use `/opt/openremote/open-remote` for the installed desktop package.
-
-```sh
-open-remote ctl devices
-open-remote ctl connect "Mac mini"
-open-remote ctl screenshot -o screen.png
-open-remote ctl disconnect
-```
-
-Run `open-remote ctl -h` for the full list. The app must be running.
+- **[Self-Hosting Guide](docs/SELF_HOSTING.md)**: Docker Compose deployment, firewall ports, direct-only mode and `/admin` runtime relay policies, invite-only registration, optional web client and upgrade notes.
+- **[Platform Build Guide](docs/BUILD.md)**: Go / Flutter setup, Windows and Linux FFmpeg hardware-encoder SDKs, Android / iOS core builds and local test suites.
+- **Command-line control (`open-remote ctl`)**: enable under **Settings → General → Command-line tool** on desktop (`/opt/openremote/open-remote` on Linux), then run `open-remote ctl devices`, `connect`, `screenshot` and more while the app is running (`open-remote ctl -h` for all commands).
 
 ## How it works
 
@@ -298,9 +202,7 @@ flowchart LR
   R <-.-> H
 ```
 
-On a local network, paired devices exchange signaling directly and need neither the server nor the relay.
-
-The apps are built with Flutter, using native Swift, C++ and Kotlin code for capture, encoding, rendering and input. The transport and server are written in Go on top of [Pion WebRTC](https://github.com/pion/webrtc).
+On a local network, paired devices exchange signaling directly without a server or relay. Clients are built with Flutter alongside native Swift, C++ and Kotlin code for capture, codecs, rendering and input; the transport and server are written in Go on top of [Pion WebRTC](https://github.com/pion/webrtc).
 
 | Path | Contents |
 | --- | --- |
@@ -308,41 +210,22 @@ The apps are built with Flutter, using native Swift, C++ and Kotlin code for cap
 | [`packages/openremote_native`](packages/openremote_native) | Native capture, codecs, rendering and input |
 | [`packages/openremote_ui`](packages/openremote_ui) | Design system and shared components |
 | [`packages/openremote_client`](packages/openremote_client) | Dart client for the server API |
-| [`cmd`](cmd), [`internal`](internal) | Go server, relay, transport and command line |
-| [`deploy`](deploy) | Docker Compose and Linux service examples |
+| [`cmd`](cmd), [`internal`](internal) | Go server, relay, transport and CLI |
+| [`deploy`](deploy) | Docker Compose and Linux service templates |
 
-## Building from source
+## Security
 
-Install [Go](https://go.dev/dl/) (version in [`go.mod`](go.mod)), [Flutter](https://docs.flutter.dev/get-started/install) (Dart version in [`pubspec.yaml`](apps/openremote/pubspec.yaml)) and your platform's native toolchain.
+- Media and data travel over WebRTC encrypted with DTLS and SRTP between both devices; relays forward encrypted packets only.
+- Same-account and paired LAN devices connect without repeated prompts by default, and valid assistance codes or fixed passwords grant access directly. Enable **Settings → Security → Ask before allowing remote access** on any host that requires per-connection local approval.
 
-Start a local server at `http://127.0.0.1:8080`:
-
-```sh
-go run ./cmd/open-remote signal -account-dir .build/accounts
-```
-
-For the macOS client, open another terminal at the repository root.
-
-```sh
-cd apps/openremote
-flutter pub get --enforce-lockfile
-flutter run -d macos
-```
-
-**Windows x64** requires a separate Go helper for remote sessions. Run `go build -o .build/open-remote-windows.exe ./cmd/open-remote` from the repository root on Windows before `flutter run -d windows` in `apps/openremote`.
-
-See the [platform build guide](docs/BUILD.md) for Windows and Linux FFmpeg SDKs, mobile core libraries, web builds and test setup. After fetching dependencies, run `go test ./...` and `./scripts/test-packages.sh` from the root, then `flutter test --no-pub` from `apps/openremote`.
+Please report suspected vulnerabilities privately as described in [SECURITY.md](SECURITY.md).
 
 ## Contributing
 
-Bug reports, feature ideas and pull requests are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) before you start. For larger changes, open an issue first so the approach can be discussed.
-
-You can open an issue from **Help & feedback** in the app menu, or in **Me** on a phone. When reporting a bug, include the app version and operating system of both devices. Remove device IDs, codes and private content from screenshots and logs.
+Issues, ideas and pull requests are welcome—please read [CONTRIBUTING.md](CONTRIBUTING.md) first. You can report issues from **Help & feedback** in the app menu or mobile **Me** tab and attach sanitized logs via **Share logs** (still review logs to remove anything private before posting).
 
 ## License
 
-The original portions of OpenRemote are licensed under the [GNU General Public License, version 3 only](LICENSE) (GPL-3.0-only). Commercial use, modification and redistribution are permitted. Earlier copies retain the terms under which they were received.
+The original portions of OpenRemote are licensed under the [GNU General Public License, version 3 only](LICENSE) (GPL-3.0-only), permitting personal and commercial use, modification and redistribution. Preserve copyright and [NOTICE](NOTICE) attributions and provide Corresponding Source when distributing binaries; see the [redistribution checklist](docs/open-source-release.md).
 
-Preserve copyright notices and the author attribution specified in [NOTICE](NOTICE). When distributing a modified version, mark changes and dates and license the entire covered work under GPLv3. When distributing binaries, provide complete Corresponding Source for the actual build under section 6. Network interaction alone, without transfer of a copy, does not trigger this requirement. Assess code delivered to browsers separately. See the [redistribution checklist](docs/open-source-release.md).
-
-The apps use your system fonts. The web client includes a reduced Noto Sans SC, and the terminal includes JetBrains Mono, both under OFL-1.1. Third-party components keep their own licenses. See [THIRD_PARTY.md](THIRD_PARTY.md).
+The apps use system fonts; the web client bundles a subsetted Noto Sans SC and the terminal bundles JetBrains Mono (both OFL-1.1). Third-party components retain their own licenses; see [THIRD_PARTY.md](THIRD_PARTY.md).

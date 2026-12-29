@@ -197,6 +197,15 @@ class ORColors extends ThemeExtension<ORColors> {
   final Color selected;
   final Color scrim;
 
+  // Session stats sit on the remote picture, independent of the local theme.
+  Color get statsBackground => const Color(0x140B0C0E);
+  Color get statsShadow => const Color(0xA40B0C0E);
+  Color get statsText => const Color(0xABF2F3F5);
+  Color get statsTextOnLight => const Color(0xAB202C3A);
+  Color get statsShadowOnLight => const Color(0x65FFFFFF);
+  Color get statsWarning => ORAccent.red.dark;
+  Color get statsWarningShadow => const Color(0x6B0B0C0E);
+
   bool get isDark => brightness == Brightness.dark;
 
   @override

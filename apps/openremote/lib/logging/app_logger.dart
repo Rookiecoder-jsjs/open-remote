@@ -32,12 +32,12 @@ class AppLogger with WidgetsBindingObserver {
   static bool get enabled => _started;
   static bool _started = false;
 
-  static void start() {
+  static void start({bool secondaryWindow = false}) {
     if (kIsWeb || _started) return;
     _started = true;
     WidgetsBinding.instance.addObserver(_instance);
     SchedulerBinding.instance.addTimingsCallback(_timings);
-    _startWriter().ignore();
+    _startWriter(secondaryWindow).ignore();
     log('start');
   }
 
@@ -55,13 +55,17 @@ class AppLogger with WidgetsBindingObserver {
     }
   }
 
-  static Future<void> _startWriter() async {
+  static Future<void> _startWriter(bool secondaryWindow) async {
     final mobile = Platform.isIOS || Platform.isAndroid;
     final path = mobile
         ? await const MethodChannel('openremote_native')
               .invokeMethod<String>('logDirectory')
         : desktopLogs;
-    await DiagnosticIO.instance.start(path, mobile: mobile);
+    await DiagnosticIO.instance.start(
+      path,
+      mobile: mobile,
+      secondaryWindow: secondaryWindow,
+    );
   }
 
   static void _timings(List<FrameTiming> frames) {

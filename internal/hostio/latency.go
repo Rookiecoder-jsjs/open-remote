@@ -12,3 +12,10 @@ import "time"
 func RepairWait(rtt time.Duration) time.Duration {
 	return min(300*time.Millisecond, max(60*time.Millisecond, 35*time.Millisecond+3*rtt/2))
 }
+
+// The T7 pacer emits empty RTP padding with the video SSRC and payload
+// type. V3 uses these bounds only within a completed timestamp.
+const (
+	VideoProbePaddingBytes = 240
+	VideoProbeMaxPackets   = 384
+)

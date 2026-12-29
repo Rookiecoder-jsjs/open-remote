@@ -258,7 +258,6 @@ final class RemoteVideoTexture: NSObject, FlutterTexture {
         return
       }
     }
-    // strategy: M7
     if fifo {
       pending.append((image, published, colorShown, .now(), timing))
       if pending.count > 2 { pending.removeFirst() }
@@ -288,7 +287,6 @@ final class RemoteVideoTexture: NSObject, FlutterTexture {
 
   // The platform thread only needs one wakeup for the frames still available.
   private func scheduleTextureNotificationLocked() {
-    // strategy: M8
     guard !textureNotificationPending else { return }
     textureNotificationPending = true
     let platform = CFRunLoopGetMain()
@@ -468,12 +466,16 @@ final class RemoteViewerSession {
     windowViewer = WindowRemoteViewer()
     self.onEvent = onEvent
     desktopSession = mode == "control" || mode == "view"
+    texture.nativeVideo?.ready = { [weak self] in
+      guard let self, !self.closed else { return }
+      self.emit(["kind": "native-display-ready"])
+    }
     texture.nativeVideo?.unavailable = { [weak self] in
       guard let self, !self.closed else { return }
       self.texture.fallBackToTexture()
       self.multiScreen.videoFailed(0)
       if let image = self.texture.copyPixelBuffer()?.takeRetainedValue() { self.multiScreen.picture(0, image) }
-      self.emit(["kind": "native-display-unavailable"])
+      self.emit(["kind": "native-display-unavailable", "why": "render_error"])
     }
     process.executableURL = helper
     texture.nativeVideo?.hdrShown = { [weak self] serial in self?.hdrPresented(serial) }
@@ -500,6 +502,11 @@ final class RemoteViewerSession {
     let colorCodecs = software ? "" :
       [VideoDecoder.supportsColor("h265-444") ? ",h265-444" : "",
        texture.nativeVideo != nil && RemoteNativeVideo.supportsHDR && VideoDecoder.supportsColor("h265-hdr") ? ",h265-hdr" : ""].joined()
+    emit([
+      "kind": "local-color-diagnostics",
+      "colorDiagnostics": RemoteColorDiagnostics.viewer(
+        software: software, hasNativeVideo: texture.nativeVideo != nil),
+    ])
     let legacyCodecs = RemoteCodecs.argument(hevc: RemoteCodecs.canDecodeHEVC) + colorCodecs
     let codecs = !software && AV1VideoDecoder.supported ? "av1," + legacyCodecs : legacyCodecs
     process.arguments = ["viewer", "-server", server, "-codecs", codecs]
@@ -537,12 +544,12 @@ final class RemoteViewerSession {
     let audio = self.audio
     let multiScreen = self.multiScreen
     let windowViewer = self.windowViewer
-    // strategy: S5
     DispatchQueue.global(qos: .userInteractive).async { [weak self] in
       let render: (CVPixelBuffer) -> Void = { image in
         texture.publish(image)
         multiScreen.picture(0, image)
       }
+      var streamTrial: NativeStreamTrial?
       let decoder = VideoDecoder(onImage: render)
       let av1Decoder = AV1VideoDecoder(onImage: render)
       var colorDecoder: VideoDecoder?
@@ -588,8 +595,13 @@ final class RemoteViewerSession {
             let afterWall = DispatchTime.now().uptimeNanoseconds
             let timing = afterWall >= beforeWall && afterWall - beforeWall <= 1_000_000
               ? FrameLatencyAnchor.read(body, wallUs: wallUs, now: beforeWall) : nil
-            let renderTimed: ((CVPixelBuffer) -> Void)? = timing != nil ? { image in
-              texture.publish(image, timing: timing)
+            let trial = streamTrial
+            let renderTimed: ((CVPixelBuffer) -> Void)? = timing != nil || trial != nil ? { [weak self, weak decoder] image in
+              var shown: (() -> Void)?
+              if let decoder, let trial {
+                shown = trial.presentation(image, decoder: decoder) { [weak self] in self?.send($0) }
+              }
+              texture.publish(image, colorShown: shown, timing: timing)
               multiScreen.picture(0, image)
             } : nil
             decoder.decode(body, onFrame: renderTimed, onDecoded: received,
@@ -628,6 +640,8 @@ final class RemoteViewerSession {
             if let receive = receiveStats.take() { event["receiveIntervalMs"] = receive }
             let display = texture.takeDisplayStats()
             event["displayMs"] = display.average
+            event["nativeActive"] = texture.nativeVideo?.hasActiveSurface == true
+            if let hz = texture.nativeVideo?.currentDisplayHz { event["displayHz"] = hz }
             event["outputFps"] = Double(display.count) * 1e9 / Double(windowNs)
             event["largestOutputGapMs"] = display.maxGapMs
             event["outputGapsOver50Ms"] = display.gaps50
@@ -674,6 +688,18 @@ final class RemoteViewerSession {
               self.emit(multiScreen.configure(event))
             }
             return
+          }
+          switch event["kind"] as? String {
+          case "stream-offer":
+            let supported = !software && RemoteCodecs.canDecodeHEVC
+            let modes = supported ? (event["streamModes"] as? [[String: Any]] ?? []) : []
+            self?.send(["kind": "stream-answer", "id": event["id"] as? String ?? "", "streamModes": modes])
+            return
+          case "stream-track":
+            streamTrial = NativeStreamTrial(event)
+            return
+          case "video-applied", "video-error": streamTrial = nil
+          default: break
           }
           if event["kind"] as? String == "color-track" {
             let codec = event["codec"] as? String ?? ""
@@ -781,8 +807,13 @@ final class RemoteViewerSession {
       guard let epoch = (event["epoch"] as? NSNumber)?.uint32Value, epoch == microphoneEpoch else { return }
       if kind == "microphone-setup" {
         guard microphoneTimeout != nil else { return }
-        waitForMicrophone(epoch, seconds: 125, error: "virtual-device-install-cancelled")
-        emit(["kind": "microphone-setup"])
+        let stage = event["stage"] as? String ?? ""
+        switch stage {
+        case "download": waitForMicrophone(epoch, seconds: 215, error: "mic-download-timeout")
+        case "install": waitForMicrophone(epoch, seconds: 180, error: "mic-setup-timeout")
+        default: waitForMicrophone(epoch, seconds: 125, error: "virtual-device-install-cancelled")
+        }
+        emit(["kind": "microphone-setup", "stage": stage])
       } else if kind == "microphone-ready" {
         guard microphoneTimeout != nil else { return }
         microphoneTimeout?.cancel()
@@ -1009,7 +1040,7 @@ final class RemoteViewerSession {
     guard let kind = value["kind"] as? String,
       ["multiscreen-set", "quality-set", "video-format-set", "video-codec-set", "display-mode-set", "session-set", "display-set",
        "display-add", "display-remove", "display-config", "display-primary", "display-confirm", "display-retry", "unlock-request",
-       "cursor-stream",
+       "cursor-stream", "media-pause",
        "window-list-request", "window-open", "window-close", "window-resize", "window-focus", "window-keyframe", "window-main-pause"].contains(kind)
     else { return }
     send(value)

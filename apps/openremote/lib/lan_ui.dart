@@ -73,13 +73,6 @@ Future<bool> confirmAccountExit(BuildContext context, AppState g) async {
 
 void installLanDialogs(AppState state) {
   final lan = state.lan;
-  lan.approveCatalog = (name) async {
-    final context = rootNavigatorKey.currentContext;
-    if (context == null) return false;
-    final s = S.of(context);
-    if (MacApp.supported) unawaited(MacApp.showIncomingRequest());
-    return _confirm(context, s.quickLaunch, s.lanShareApps(name), s.accept);
-  };
   lan.pairingFailed = ([reason]) {
     final context = rootNavigatorKey.currentState?.overlay?.context;
     if (context != null) {
@@ -148,7 +141,14 @@ void installLanDialogs(AppState state) {
                     ),
                     const SizedBox(height: ORSpace.lg),
                     Text(
-                      s.lanPairHint,
+                      state.requireApproval ? s.lanPairApprovalHint : s.lanPairHint,
+                      style: ctx.or.text.caption.copyWith(
+                        color: ctx.or.colors.textPrimary,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                    Text(
+                      state.requireApproval ? s.lanToolsApprovalHint : s.lanToolsHint,
                       style: ctx.or.text.caption.copyWith(
                         color: ctx.or.colors.textPrimary,
                       ),
@@ -304,7 +304,7 @@ class LanPairingPage extends StatelessWidget {
   Widget build(BuildContext context) {
     final s = S.of(context);
     return ColoredBox(
-      color: context.or.colors.surface,
+      color: context.or.pageBackground,
       child: Column(
         children: [
           ORTopBar(
@@ -326,6 +326,51 @@ class LanPairingPage extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _PairingServiceRow extends StatelessWidget {
+  const _PairingServiceRow(this.lan);
+  final LanDirectory lan;
+
+  Future<void> _change(BuildContext context, bool enable) async {
+    final s = S.of(context);
+    if (!await _confirm(
+      context,
+      s.macPairingService,
+      enable ? s.macPairingInstall : s.macPairingRestore,
+      enable ? s.macPairingEnable : s.macPairingRestoreButton,
+    )) {
+      return;
+    }
+    final ok = await lan.setPairingService(enable, s.macPairingAdmin);
+    if (context.mounted) {
+      showOUToast(context, ok ? s.macPairingSaved : s.macPairingFailed);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = S.of(context);
+    final enabled = lan.pairingServiceEnabled;
+    return ORListRow(
+      icon: Icons.verified_user_outlined,
+      plainIcon: true,
+      title: s.macPairingService,
+      subtitle: enabled && lan.identityUnavailable
+          ? s.macPairingUnavailable
+          : enabled != lan.usingPairingService
+          ? s.macPairingSaved
+          : s.macPairingHint,
+      trailing: lan.changingPairingService
+          ? const ORLoading(size: 18)
+          : ORSwitch(
+              value: enabled,
+              onChanged: enabled || lan.ready
+                  ? (value) => unawaited(_change(context, value))
+                  : null,
+            ),
     );
   }
 }
@@ -613,6 +658,10 @@ class _LanList extends StatelessWidget {
                 showChevron: true,
                 onTap: canPair ? () => showLanAddress(context, lan) : null,
               ),
+              if (MacApp.supported &&
+                  (lan.pairingServiceEnabled ||
+                      (lan.serviceSupported && lan.paired.isNotEmpty)))
+                _PairingServiceRow(lan),
               if (lan.visible || lan.allowPublic)
                 LanPublicRow(lan, icon: Icons.public),
             ],

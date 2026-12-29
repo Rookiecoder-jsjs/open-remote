@@ -21,6 +21,8 @@
 #include <string>
 #include <vector>
 
+#include "remote_cursor_codec.h"
+
 namespace openremote_native {
 
 // Decodes PNG cursor snapshots into DPI-scaled Win32 HCURSOR handles with LRU eviction.
@@ -146,21 +148,35 @@ class RemoteCursorCache {
     const int dst_w = std::clamp(static_cast<int>(std::lround(base_w * scale)), 12, 128);
     const int dst_h = std::clamp(static_cast<int>(std::lround(base_h * scale)), 12, 128);
 
-    ComPtr<IWICBitmapSource> source = frame;
-    if (static_cast<UINT>(dst_w) != src_w || static_cast<UINT>(dst_h) != src_h) {
-      ComPtr<IWICBitmapScaler> scaler;
-      if (SUCCEEDED(factory->CreateBitmapScaler(&scaler)) &&
-          SUCCEEDED(scaler->Initialize(frame.Get(), static_cast<UINT>(dst_w), static_cast<UINT>(dst_h),
-                                       WICBitmapInterpolationModeFant))) {
-        source = scaler;
-      }
+    // Convert to premultiplied 32bpp PBGRA (what Win32 CreateIconIndirect
+    // expects) before scaling to avoid dark alpha-fringing.
+    ComPtr<IWICFormatConverter> premul;
+    if (FAILED(factory->CreateFormatConverter(&premul)) ||
+        FAILED(premul->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+                                  nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+      return nullptr;
     }
 
-    ComPtr<IWICFormatConverter> converter;
-    if (FAILED(factory->CreateFormatConverter(&converter)) ||
-        FAILED(converter->Initialize(source.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone,
-                                     nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-      return nullptr;
+    ComPtr<IWICBitmapSource> source = premul;
+    if (static_cast<UINT>(dst_w) != src_w || static_cast<UINT>(dst_h) != src_h) {
+      ComPtr<IWICBitmapScaler> scaler;
+      if (FAILED(factory->CreateBitmapScaler(&scaler)) ||
+          FAILED(scaler->Initialize(premul.Get(), static_cast<UINT>(dst_w), static_cast<UINT>(dst_h),
+                                    WICBitmapInterpolationModeFant))) {
+        return nullptr;
+      }
+      source = scaler;
+    }
+
+    WICPixelFormatGUID out_fmt{};
+    if (FAILED(source->GetPixelFormat(&out_fmt)) || !IsEqualGUID(out_fmt, GUID_WICPixelFormat32bppPBGRA)) {
+      ComPtr<IWICFormatConverter> converter;
+      if (FAILED(factory->CreateFormatConverter(&converter)) ||
+          FAILED(converter->Initialize(source.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+                                       nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+        return nullptr;
+      }
+      source = converter;
     }
 
     BITMAPV5HEADER bi{};
@@ -187,13 +203,25 @@ class RemoteCursorCache {
     }
 
     const UINT stride = static_cast<UINT>(dst_w) * 4;
-    if (FAILED(converter->CopyPixels(nullptr, stride, stride * static_cast<UINT>(dst_h),
-                                     static_cast<BYTE*>(bits)))) {
+    if (FAILED(source->CopyPixels(nullptr, stride, stride * static_cast<UINT>(dst_h),
+                                  static_cast<BYTE*>(bits)))) {
       ::DeleteObject(color);
       return nullptr;
     }
 
-    HBITMAP mask = ::CreateBitmap(dst_w, dst_h, 1, 1, nullptr);
+    // Reject completely transparent cursors (e.g. from older hosts that sent an
+    // all-zero-alpha PNG for Win32 XOR IDC_IBEAM); otherwise CreateIconIndirect
+    // treats hbmColor as non-alpha and renders a solid black square.
+    const auto* pixels = static_cast<const uint8_t*>(bits);
+    if (!cursor_codec::HasVisibleAlpha(pixels, static_cast<size_t>(dst_w) * static_cast<size_t>(dst_h))) {
+      ::DeleteObject(color);
+      return nullptr;
+    }
+
+    // Populate an explicit 1-bpp AND mask (1 = transparent, 0 = opaque) with
+    // WORD-aligned scanlines instead of leaving CreateBitmap(nullptr) all-zero.
+    const auto mask_bits = cursor_codec::BuildAndMask1Bpp(pixels, dst_w, dst_h);
+    HBITMAP mask = !mask_bits.empty() ? ::CreateBitmap(dst_w, dst_h, 1, 1, mask_bits.data()) : nullptr;
     if (!mask) {
       ::DeleteObject(color);
       return nullptr;

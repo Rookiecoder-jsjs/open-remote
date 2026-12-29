@@ -43,7 +43,7 @@ Third-party materials retain their own licenses. See THIRD_PARTY.md.
     <aside class="nav">
       <div class="brand"><img src="/icon-192.png" alt="" width="28" height="28"><span>Open Remote 管理</span></div>
       <nav id="tabs">
-        <button data-tab="overview" class="active">概览</button>
+        <button data-tab="overview" class="active"><span>概览</span><span id="overview-update-dot" class="nav-dot" hidden></span></button>
         <button data-tab="accounts">账号</button>
         <button data-tab="devices">设备</button>
         <button data-tab="sessions">进行中会话</button>
@@ -64,6 +64,7 @@ Third-party materials retain their own licenses. See THIRD_PARTY.md.
       <p id="status" class="status" role="status"></p>
 
       <section data-panel="overview">
+        <div id="server-update" class="update-banner" hidden></div>
         <div id="stats" class="stats"></div>
         <div id="client-versions" class="version-card"></div>
         <p class="traffic-note">中继入口为服务器收到的流量，出口为服务器对外发出的流量。按有效载荷统计，不含协议头和实例内转发。今日流量合计收发，自服务器今日 0 点或信令启动时起算。</p>
@@ -197,6 +198,24 @@ Third-party materials retain their own licenses. See THIRD_PARTY.md.
       <section data-panel="config" hidden>
         <dl id="config" class="config"></dl>
       </section>
+
+      <dialog id="server-update-dialog" class="card update-dialog" aria-labelledby="update-dialog-title">
+        <div class="update-dialog-head">
+          <div>
+            <h2 id="update-dialog-title"></h2>
+            <p id="update-dialog-sub" class="update-dialog-sub"></p>
+          </div>
+          <button type="button" class="ghost small" id="close-update-x">关闭</button>
+        </div>
+        <div id="update-dialog-notes" class="update-notes"></div>
+        <div class="update-dialog-foot">
+          <small>请按部署方式（Docker Compose 或替换二进制）手动升级</small>
+          <div class="dialog-buttons">
+            <button type="button" class="ghost" id="close-update-dialog">稍后再说</button>
+            <a id="update-dialog-link" class="button-link" target="_blank" rel="noreferrer">前往发布页</a>
+          </div>
+        </div>
+      </dialog>
     </main>
   </div>
 </body>

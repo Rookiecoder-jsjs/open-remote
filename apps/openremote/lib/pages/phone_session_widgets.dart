@@ -11,11 +11,9 @@ class _StatusOverlay extends StatelessWidget {
     required this.deviceName,
     required this.phase,
     required this.error,
-    this.detail,
     required this.onRetry,
     required this.onExit,
     this.retryLabel,
-    this.diagnosticsLabel,
     this.onCopyDiagnostics,
     this.notice,
     this.reconnecting = false,
@@ -25,11 +23,9 @@ class _StatusOverlay extends StatelessWidget {
   final String deviceName;
   final RemotePhase phase;
   final String? error;
-  final String? detail;
   final VoidCallback onRetry;
   final String? retryLabel;
   final VoidCallback onExit;
-  final String? diagnosticsLabel;
   final VoidCallback? onCopyDiagnostics;
   final SessionNotice? notice;
   final bool reconnecting;
@@ -111,12 +107,10 @@ class _StatusOverlay extends StatelessWidget {
                 const SizedBox(height: ORSpace.lg),
                 SessionNoticeActions(notice: update, closeLabel: s.close),
               ],
-              if (update == null &&
-                  diagnosticsLabel != null &&
-                  onCopyDiagnostics != null) ...[
+              if (update == null && onCopyDiagnostics != null) ...[
                 const SizedBox(height: ORSpace.md),
                 _ChipButton(
-                  label: diagnosticsLabel!,
+                  label: s.copyConnectionDiagnostics,
                   onTap: onCopyDiagnostics!,
                 ),
               ],
@@ -128,8 +122,6 @@ class _StatusOverlay extends StatelessWidget {
                   runSpacing: ORSpace.sm,
                   children: [
                     _ChipButton(label: s.exitSession, onTap: onExit),
-                    if (detail != null || error != null && connectionText(s, error!) != error)
-                      _ChipButton(label: s.connectionDetail, onTap: () => showConnectionDetail(context, detail ?? error!)),
                     if (!signInExpired(error)) _ChipButton(
                       label: retryLabel ?? s.retry,
                       primary: true,

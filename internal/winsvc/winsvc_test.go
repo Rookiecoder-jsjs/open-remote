@@ -22,8 +22,11 @@ func TestValidRequest(t *testing.T) {
 		{Request{Display: "on", Width: 1080, Height: 2400, Count: 4}, true},
 		{Request{Display: "on", Width: 540, Height: 1200, Count: 1}, true},
 		{Request{Display: "on", Width: 1600, Height: 1200, Count: 4, Modes: [][2]int{{1080, 2400}}}, true},
+		{Request{Display: "on", Width: 1920, Height: 1080, GPU: "NVIDIA GeForce RTX 4060 Laptop GPU"}, true},
+		{Request{Display: "on", Width: 1920, Height: 1080, GPU: "bad\nname"}, false},
 		{Request{Display: "on", Width: 1080, Height: 2400, Modes: [][2]int{{100, 100}}}, false},
 		{Request{Display: "off"}, true},
+		{Request{Display: "off", GPU: "NVIDIA GeForce RTX 4060 Laptop GPU"}, false},
 		{Request{Display: "off", Modes: [][2]int{{1920, 1080}}}, false},
 		{Request{Display: "maybe"}, false},
 		{Request{Display: "on", Desk: desk}, false},
@@ -31,8 +34,10 @@ func TestValidRequest(t *testing.T) {
 		{Request{}, false},
 		{Request{SAS: true}, false},
 		{Request{SAS: true, Helper: 123}, true},
+		{Request{SAS: true, Helper: 123, GPU: "NVIDIA"}, false},
 		{Request{SAS: true, Desk: desk}, false},
 		{Request{SAS: true, Display: "on"}, false},
+		{Request{Desk: desk, GPU: "NVIDIA"}, false},
 	} {
 		if got := ValidRequest(c.r); got != c.ok {
 			t.Errorf("ValidRequest(%+v) = %v, want %v", c.r, got, c.ok)

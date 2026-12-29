@@ -182,6 +182,7 @@ class VideoEncoder {
     t.fallback_reason = fallback_history_.summary();
     t.gpu_name = gpu_info_.name;
     t.gpu_driver = gpu_info_.driver_version;
+    t.adapter_luid = gpu_info_.adapter_luid;
     return t;
   }
   const FallbackHistory& fallback_history() const { return fallback_history_; }

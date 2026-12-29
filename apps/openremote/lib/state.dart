@@ -46,7 +46,9 @@ part 'state/state_assist.dart';
 /// [ORClientFailure.code] when signing in before a server is set.
 const noServer = 'no_server';
 
-/// A device asking to view or control this one.
+enum HostTool { shutdown, restart, map, catalog }
+
+/// One incoming request. Replies belong to this instance only.
 class IncomingRequest {
   const IncomingRequest({
     required this.name,
@@ -58,6 +60,8 @@ class IncomingRequest {
     this.replacing = false,
     this.assist = false,
     this.verified = false,
+    this.tool,
+    this.port,
     this.requesterUser = '',
   });
   final String name;
@@ -65,8 +69,9 @@ class IncomingRequest {
   final bool control;
   final bool files, local, replacing;
   final String? terminalId;
-  final bool assist;
-  final bool verified;
+  final bool assist, verified;
+  final HostTool? tool;
+  final int? port;
   final String requesterUser;
 }
 
@@ -108,17 +113,18 @@ class AppState extends ChangeNotifier {
   bool _automaticHostUpdate = false;
   int? updateRestartIn;
   ServerCompatibility? serverCompatibility;
-  Future<bool> Function(IncomingDeviceTool)? approveDeviceTool;
   void Function(String)? reportDeviceToolError;
   late final deviceTools = DeviceToolsRuntime(
     client,
-    (tool) async => await approveDeviceTool?.call(tool) ?? false,
+    approveDeviceTool,
     (error) => reportDeviceToolError?.call(error),
   );
   late final secondDisplay = SecondDisplay(client);
   static const _serverKey = 'connection.server';
   static const _sessionKey = 'connection.session';
   static const _deviceKey = 'device.id';
+  // The retired host.requireApproval preference had a different scope.
+  static const _approvalKey = 'host.confirmRemoteAccess';
   static const _privacyKey = 'host.privacyScreen';
   static const _lockKey = 'host.lockOnEnd';
   static const _preferRelayKey = 'network.preferRelay';
@@ -230,11 +236,13 @@ class AppState extends ChangeNotifier {
   ];
 
   // Incoming sessions (desktop host).
-  bool _askingLan = false;
+  bool _servingLanTool = false;
   late final lan = LanDirectory(_notify);
   ORRemoteHost? _lanHost, _receivingHost;
   Completer<void>? _lanHostReleased;
   ({String ref, String id, IncomingRequest request, Completer<String> decision})? _handoff;
+  ({String id, IncomingRequest request, Completer<String> decision})? _accountTakeover;
+  ({String id, String mode, DateTime until})? _takeoverGrant;
   final _lanWorkers = <String, FilesProcess>{};
   final _startingLan = <String>{};
   IncomingRequest? _lanFilesRequest;
@@ -266,6 +274,53 @@ class AppState extends ChangeNotifier {
 
   IncomingRequest? get incomingFilesRequest =>
       _filesRequest ?? _lanFilesRequest;
+
+  ({IncomingRequest request, String? lanId, Completer<bool> decision})? _toolRequest;
+  IncomingRequest? get incomingTool => _toolRequest?.request;
+  IncomingRequest? get pendingRequest =>
+      incomingRequest ?? incomingFilesRequest ?? incomingTerminal ?? incomingTool;
+
+  bool _requireApproval = false;
+  Future<bool>? _approvalWrite;
+  bool? _failedApprovalValue;
+  bool get requireApproval => _requireApproval;
+  bool get savingApproval => _approvalWrite != null;
+  bool? get failedApprovalValue => _failedApprovalValue;
+
+  void _applyApproval(bool value) {
+    _requireApproval = value;
+    lan.requireApproval = value;
+  }
+
+  Future<bool> _saveApproval(bool value) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return await prefs.setBool(_approvalKey, value);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> setRequireApproval(bool value) async {
+    if (_disposed || _quitting || savingApproval) return;
+    final write = _saveApproval(value);
+    _set(() {
+      _approvalWrite = write;
+      _failedApprovalValue = null;
+      // Apply a stricter policy immediately. Relax it only after a successful write.
+      if (value) _applyApproval(true);
+    });
+    final saved = await write;
+    _set(() {
+      _approvalWrite = null;
+      if (saved) {
+        _applyApproval(value);
+      } else {
+        _failedApprovalValue = value;
+        _applyApproval(true);
+      }
+    });
+  }
 
   bool _hostPrivacy = false;
   bool _hostLockOnEnd = false;
@@ -326,7 +381,7 @@ class AppState extends ChangeNotifier {
   }
 
   /// A request waiting for the user's answer.
-  IncomingRequest? get incomingRequest => _request ?? _handoff?.request;
+  IncomingRequest? get incomingRequest => _request ?? _handoff?.request ?? _accountTakeover?.request;
 
   /// The device viewing or controlling this one.
   IncomingSession? get incoming => _incoming;
@@ -472,6 +527,13 @@ class AppState extends ChangeNotifier {
       name: localDeviceName(),
       platform: localPlatform(),
     );
+    final approval = prefs?.get(_approvalKey);
+    if (prefs == null || (approval != null && approval is! bool)) {
+      _failedApprovalValue = true;
+      _applyApproval(true);
+    } else {
+      _applyApproval(approval == true);
+    }
     _hostPrivacy = prefs?.getBool(_privacyKey) ?? false;
     _hostLockOnEnd = prefs?.getBool(_lockKey) ?? false;
     _preferRelay = prefs?.getBool(_preferRelayKey) ?? false;
@@ -620,6 +682,7 @@ class AppState extends ChangeNotifier {
     unawaited(closeUtilityWindows());
     await secondDisplay.disconnect();
     _stopConnections();
+    await _approvalWrite;
     await _signInWrite;
   }
 

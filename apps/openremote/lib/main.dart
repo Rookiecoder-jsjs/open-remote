@@ -25,8 +25,8 @@ import 'macos_app.dart';
 import 'mobile_orientation.dart';
 import 'ui_refresh.dart';
 import 'utility_windows.dart';
-import 'pages/device_tool_actions.dart';
 import 'pages/session/detached_toolbar.dart';
+import 'pages/session/mobile_video.dart';
 import 'pages/second_display_receiver.dart';
 import 'pages/settings.dart';
 import 'pages/windows_general_settings.dart';
@@ -41,18 +41,20 @@ import 'strings.dart';
 @pragma('vm:entry-point')
 void detachedToolbarMain() {
   WidgetsFlutterBinding.ensureInitialized();
-  AppLogger.start();
+  AppLogger.start(secondaryWindow: true);
   runApp(const DetachedToolbarApp());
 }
 
 Future<void> main(List<String> args) async {
   // A remote session window (own engine) or the main window.
   WidgetsFlutterBinding.ensureInitialized();
-  AppLogger.start();
+  final child = ProcessSessionWindows.supported &&
+      args.firstOrNull == ProcessSessionWindows.launchArgument;
+  AppLogger.start(secondaryWindow: child);
   if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   }
-  if (ProcessSessionWindows.supported && args.firstOrNull == ProcessSessionWindows.launchArgument) {
+  if (child) {
     unawaited(_startProcessSession(args));
     return;
   }
@@ -138,6 +140,18 @@ class OpenRemoteApp extends StatefulWidget {
 class _OpenRemoteAppState extends State<OpenRemoteApp> {
   late final appearance = widget.initialAppearance ?? ORAppearance(locale: const Locale('zh'));
   late final state = AppState(appearance: appearance, client: widget.client)..restore();
+  late final ORNativeBlurController? _androidBlurController =
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android
+          ? ORNativeBlurController(
+              onPanels: (panels) {
+                unawaited(
+                  OpenRemoteNative.setBlurPanels([
+                    for (final p in panels) p.toMap(),
+                  ]),
+                );
+              },
+            )
+          : null;
   // Open session windows follow appearance changes made here.
   VoidCallback? _stopAppearanceSync;
   VoidCallback? _stopUtilitySync;
@@ -174,12 +188,6 @@ class _OpenRemoteAppState extends State<OpenRemoteApp> {
     if (kReleaseMode && !AppState.demoMode) {
       state.updates.start();
     }
-    state.approveDeviceTool = (tool) async {
-      final context = rootNavigatorKey.currentContext;
-      if (context == null) return false;
-      if (MacApp.supported) unawaited(MacApp.showIncomingRequest());
-      return askDeviceToolApproval(context, tool);
-    };
     state.reportDeviceToolError = (error) {
       final context = rootNavigatorKey.currentContext;
       if (context == null) return;
@@ -296,10 +304,7 @@ class _OpenRemoteAppState extends State<OpenRemoteApp> {
   }
 
   void _syncMacRequest() {
-    final pending =
-        state.incomingRequest != null ||
-        state.incomingFilesRequest != null ||
-        state.incomingTerminal != null;
+    final pending = state.pendingRequest != null;
     if (_menuHasRequest == pending) return;
     _menuHasRequest = pending;
     unawaited(MacApp.setIncomingRequest(pending));
@@ -320,6 +325,7 @@ class _OpenRemoteAppState extends State<OpenRemoteApp> {
     }
     _displayLifecycle?.dispose();
     if (_displayLifecycle != null) state.secondDisplay.removeListener(_syncSecondDisplayRoute);
+    _androidBlurController?.dispose();
     state.dispose();
     appearance.dispose();
     super.dispose();
@@ -353,7 +359,14 @@ class _OpenRemoteAppState extends State<OpenRemoteApp> {
                 systemStatusBarContrastEnforced: false,
                 systemNavigationBarContrastEnforced: false,
               ),
-              child: ColoredBox(color: theme.scaffoldBackgroundColor, child: child),
+              child: ValueListenableBuilder<bool>(
+                valueListenable: MobileVideo.underlayHole,
+                builder: (_, hole, inner) => ColoredBox(
+                  color: hole ? Colors.transparent : theme.scaffoldBackgroundColor,
+                  child: inner,
+                ),
+                child: child,
+              ),
             );
           }
           final mac = defaultTargetPlatform == TargetPlatform.macOS;
@@ -366,7 +379,7 @@ class _OpenRemoteAppState extends State<OpenRemoteApp> {
                   )
                 : child!,
           );
-          return AppScope(
+          Widget root = AppScope(
             state: state,
             child: IncomingRequestListener(
               state: state,
@@ -395,6 +408,10 @@ class _OpenRemoteAppState extends State<OpenRemoteApp> {
               ),
             ),
           );
+          if (_androidBlurController case final blur?) {
+            root = ORNativeBlurScope(controller: blur, child: root);
+          }
+          return root;
         },
         home: const AppShell(),
       ),

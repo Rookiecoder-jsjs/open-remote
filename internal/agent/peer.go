@@ -242,7 +242,7 @@ func bindChannels(pc *webrtc.PeerConnection, approved sigproto.Message, events *
 			if observed {
 				gate.fenced.Add(1)
 			}
-		case valid && ((!display && (!op.IsMotion() || op.Kind == "move" && (op.MultiScreenEpoch != 0 || op.WindowEpoch != 0))) || (display && op.MultiScreenEpoch == 0 && op.WindowEpoch == 0 && op.ForSecondDisplay())) && (keys.allow() || op.Kind == "release" || (op.Kind == "key" || op.Kind == "click") && !op.Down):
+		case valid && ((!display && (!op.IsMotion() || op.Kind == "move" && (op.MultiScreenEpoch != 0 || op.WindowEpoch != 0))) || (display && op.MultiScreenEpoch == 0 && op.WindowEpoch == 0 && op.ForSecondDisplay())) && (keys.allow() || op.Kind == "release" || op.IsTouchEnd() || (op.Kind == "key" || op.Kind == "click") && !op.Down):
 			events.sendPeerInput(Event{Kind: "input", Input: &op}, gate, generation, pc, active)
 		default:
 			if observed {
@@ -260,7 +260,7 @@ func bindChannels(pc *webrtc.PeerConnection, approved sigproto.Message, events *
 	if err != nil {
 		return nil, err
 	}
-	moves := rateWindow{max: 120}
+	moves := rateWindow{max: 250}
 	motion.OnMessage(func(msg webrtc.DataChannelMessage) {
 		observed := gate.observe.Load()
 		if observed {
@@ -464,7 +464,7 @@ func readVideoFeedback(ctx context.Context, sender *webrtc.RTPSender, events *ev
 						feedback.keyRequests.Add(1)
 					}
 					last = time.Now()
-					events.sendPeerEvent(Event{Kind: "keyframe"}, pc, active)
+					events.sendPeerEvent(pacer.keyframeEvent(), pc, active)
 				}
 			}
 		}

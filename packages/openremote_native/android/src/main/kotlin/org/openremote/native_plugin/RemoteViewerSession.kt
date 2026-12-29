@@ -31,8 +31,9 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class RemoteViewerSession(
     context: Context,
     private val registry: TextureRegistry,
-    private val trueColorDecoders: List<String>,
-    hdrSupported: Boolean,
+    private val trueColorResult: AndroidTrueColor.ProbeResult,
+    private val hdrSupported: Boolean,
+    private val hdrHeadroomProvider: () -> Float = { 1f },
     server: String,
     token: String,
     source: String,
@@ -45,9 +46,11 @@ internal class RemoteViewerSession(
     mode: String,
     profile: String,
     relayOnly: Boolean = false,
+    val nativeVideo: Boolean = false,
     observeStartup: Boolean = false,
     observeStreamHealth: Boolean = false,
     recovering: Boolean = false,
+    private val softwareDecode: Boolean = false,
     private val onEvent: (Map<String, Any?>) -> Unit,
 ) {
     private val wifiLock = SessionWifiLock(context)
@@ -81,7 +84,11 @@ internal class RemoteViewerSession(
     }
 
     private val producer: VideoTexture = VideoTexture(registry.createSurfaceTexture())
+    private var videoToken: Any? = null  // Main thread only (RemoteVideoSurface or RemoteVideoUnderlay).
+    private var videoGeneration = 0L
     private var hdrRequest: String? = null
+    private var trueColorRequest: String? = null
+    private val trueColorDecoders: List<String> = trueColorResult.decoders
     private var colorDecoding = false  // Decode queue only.
     private var colorFrameTimestamp = 0L // Decode queue only.
     private class TrueColorTexture(val entry: TextureRegistry.SurfaceTextureEntry, val request: String) {
@@ -303,6 +310,7 @@ internal class RemoteViewerSession(
                 emit(mapOf("kind" to "video-size", "width" to w, "height" to h))
             },
             onOutput = ::recordVideoOutput,
+            onFrameRendered = ::recordFrameRendered,
             onFirstSurfaceFrame = if (observeStartup) ({
                 if (!closed) emit(mapOf("kind" to "video-surface-first"))
             }) else null,
@@ -311,6 +319,7 @@ internal class RemoteViewerSession(
                 receiveIntervalCount++
             } },
             onHDRPresented = ::hdrPresented,
+            onTrueColorPresented = ::trueColorPresented,
             onFrameLatency = { reading ->
                 synchronized(frameLatencyLock) {
                     if (frameLatencyCount > 0 && (frameLatencySource != reading.source ||
@@ -331,21 +340,40 @@ internal class RemoteViewerSession(
             } },
             trueColorDecoders = trueColorDecoders,
             onTrueColorUnavailable = { request -> mainHandler.post {
-                if (trueColorTexture?.request == request) colorUnavailable(AndroidTrueColor.codec)
+                if (trueColorRequest == request || trueColorTexture?.request == request) {
+                    colorUnavailable(AndroidTrueColor.codec)
+                }
             } },
             onKeyframeNeeded = { send(mapOf("kind" to "request-keyframe")) },
             onDecoderName = { name ->
                 mainHandler.post { emit(mapOf("kind" to "decoder", "decoder" to name)) }
             },
+            softwareDecode = softwareDecode,
         )
         val listener = object : OpenRemoteViewerCore.FrameListener {
             override fun onFrame(kind: Int, data: ByteArray?) {
                 handleCoreFrame(kind, data)
             }
         }
-        val codecs = RemoteVideoDecoder.codecsArgument() +
-            (if (trueColorDecoders.isNotEmpty()) ",${AndroidTrueColor.codec}" else "") +
-            (if (hdrSupported && RemoteVideoDecoder.hdrSupported()) ",h265-hdr" else "")
+        val hdrDecode = RemoteVideoDecoder.hdrDiagnostics()
+        val hdrDecodeOk = hdrDecode.first.isNotEmpty()
+        val codecs = if (softwareDecode) {
+            RemoteVideoDecoder.codecsArgument(softwareDecode = true)
+        } else {
+            RemoteVideoDecoder.codecsArgument(softwareDecode = false) +
+                (if (trueColorDecoders.isNotEmpty()) ",${AndroidTrueColor.codec}" else "") +
+                (if (hdrSupported && hdrDecodeOk) ",h265-hdr" else "")
+        }
+        emit(mapOf(
+            "kind" to "local-color-diagnostics",
+            "colorDiagnostics" to buildLocalColorDiagnostics(
+                hdrSupported = hdrSupported,
+                trueColorResult = trueColorResult,
+                nativeVideo = nativeVideo,
+                softwareDecode = softwareDecode,
+                hdrDecode = hdrDecode,
+            ),
+        ))
         val handle = OpenRemoteViewerCore.nativeStart(server, codecs, listener)
         if (handle <= 0L) {
             decoder.release()
@@ -388,6 +416,186 @@ internal class RemoteViewerSession(
         wifiLock.setActive(true)
     }
 
+    @Volatile var displayHzProvider: () -> Double = { 0.0 }
+    private val liveRefresh = LiveRefreshMonitor(mainHandler)
+    private data class QueuedVideoFrame(
+        val frame: ByteArray,
+        val av1: Boolean,
+        val receiveStartNs: Long,
+        val queuedAtNs: Long,
+    )
+    private val videoQueueLock = Any()
+    private val pendingVideoQueue = ArrayDeque<QueuedVideoFrame>()
+    private var videoDrainActive = false
+    private var waitingRecoveryKeyframe = false
+    private var lastKeyframeRequestNs = 0L
+    private var videoBacklogDrops = 0
+    private var lastLoggedDisplayHz = 0.0
+    private var lastLoggedLiveHz = 0.0
+
+    private fun looksLikeSyncFrame(av1: Boolean, data: ByteArray): Boolean {
+        if (data.isEmpty()) return false
+        if (av1) {
+            val idx = if (data.size > 8) 8 else 0
+            val obuType = (data[idx].toInt() ushr 3) and 0x0f
+            return obuType == 1
+        }
+        val limit = minOf(data.size, 512)
+        var i = 0
+        while (i + 3 < limit) {
+            if (data[i].toInt() == 0 && data[i + 1].toInt() == 0) {
+                val startLen = when {
+                    data[i + 2].toInt() == 1 -> 3
+                    i + 4 < limit && data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1 -> 4
+                    else -> {
+                        i++
+                        continue
+                    }
+                }
+                val nal = i + startLen
+                if (nal < limit) {
+                    val b0 = data[nal].toInt() and 0xff
+                    if (b0 == 0x40 && nal + 1 < limit && (data[nal + 1].toInt() and 0xff) == 0x01) return true
+                    if ((b0 and 0x81) == 0) {
+                        val hevcType = (b0 ushr 1) and 0x3f
+                        if (hevcType in 16..21) return true
+                    }
+                    val h264Type = b0 and 0x9f
+                    if (h264Type == 0x07 || h264Type == 0x05) return true
+                }
+                i = nal
+                continue
+            }
+            i++
+        }
+        return false
+    }
+
+    private fun drainVideoQueue() {
+        while (true) {
+            val item = synchronized(videoQueueLock) {
+                if (closed || pendingVideoQueue.isEmpty()) {
+                    videoDrainActive = false
+                    pendingVideoQueue.clear()
+                    return
+                }
+                pendingVideoQueue.removeFirst()
+            }
+            decodeVideoItem(item.frame, item.av1, item.receiveStartNs)
+        }
+    }
+
+    private fun decodeVideoItem(frame: ByteArray, av1: Boolean, receiveStartNs: Long) {
+        if (closed) return
+        val started = System.nanoTime()
+        val before = if (colorDecoding) decoder.inputTimestamp else 0
+        if (av1) decoder.decodeAv1(frame, receiveStartNs.takeIf { it > 0 }) else {
+            val beforeWall = System.nanoTime()
+            val wallUs = System.currentTimeMillis() * 1000
+            val afterWall = System.nanoTime()
+            val timing = if (!colorDecoding && afterWall >= beforeWall && afterWall - beforeWall <= 1_000_000L)
+                FrameLatencyAnchor.read(frame, wallUs, beforeWall) else null
+            decoder.decode(frame, timing, receiveStartNs.takeIf { it > 0 })
+        }
+        if (colorDecoding) {
+            val after = decoder.inputTimestamp
+            colorFrameTimestamp = if (after == before) 0 else after
+        }
+        val elapsedMs = (System.nanoTime() - started) / 1e6
+        decodeTotalMs += elapsedMs
+        decodeCount++
+        val now = System.nanoTime()
+        liveRefresh.noteFrame(now)
+        val outputNs = synchronized(outputStatsLock) { lastOutputNs }
+        if (!colorDecoding && decodeWatch.observe(outputNs != watchedOutputNs, now)) {
+            mainHandler.post { if (!closed) emit(mapOf("kind" to "decode-failed")) }
+        }
+        watchedOutputNs = outputNs
+        if (now - statsAtNs >= 1_000_000_000L) {
+            val windowNs = now - statsAtNs
+            statsAtNs = now
+            var outCount = 0
+            var maxGapNs = 0L
+            var gaps50 = 0
+            var gaps100 = 0
+            var renCount = 0
+            var renMaxGapNs = 0L
+            synchronized(outputStatsLock) {
+                outCount = outputCount
+                maxGapNs = largestOutputGapNs
+                gaps50 = outputGaps50
+                gaps100 = outputGaps
+                renCount = renderCount
+                renMaxGapNs = largestRenderGapNs
+                outputGaps50 = 0
+                outputGaps = 0
+                outputCount = 0
+                largestOutputGapNs = 0L
+                renderCount = 0
+                largestRenderGapNs = 0L
+            }
+            val outFps = outCount * 1e9 / windowNs
+            val renFps = if (renCount > 0) renCount * 1e9 / windowNs else null
+            val hz = displayHzProvider().takeIf { it > 0.0 }
+            val liveHz = liveRefresh.takeAverageHz()
+            val sample = mutableMapOf<String, Any?>(
+                "kind" to "local-frame-stats",
+                "decodeMs" to (decodeTotalMs / maxOf(decodeCount, 1)),
+                "outputFps" to outFps,
+                "nativeActive" to (videoToken != null),
+                "outputGapsOver50Ms" to gaps50,
+                "outputGapsOver100Ms" to gaps100,
+            )
+            if (renFps != null) sample["renderFps"] = renFps
+            if (renMaxGapNs > 0L) sample["renderMaxGapMs"] = renMaxGapNs / 1e6
+            if (hz != null) sample["displayHz"] = hz
+            if (liveHz != null) sample["liveDisplayHz"] = liveHz
+            val hzJump =
+                (hz != null && lastLoggedDisplayHz > 0.0 && kotlin.math.abs(hz - lastLoggedDisplayHz) >= 10.0) ||
+                (liveHz != null && lastLoggedLiveHz > 0.0 && kotlin.math.abs(liveHz - lastLoggedLiveHz) >= 10.0)
+            if ((renFps != null || hzJump) && (hzJump || lastRenderLogNs == 0L || now - lastRenderLogNs >= 5_000_000_000L)) {
+                lastRenderLogNs = now
+                if (hz != null) lastLoggedDisplayHz = hz
+                if (liveHz != null) lastLoggedLiveHz = liveHz
+                android.util.Log.i(
+                    "OpenRemote",
+                    String.format(
+                        java.util.Locale.US,
+                        "video-render-stats decode=%.1f render=%.1f maxGapMs=%.1f displayHz=%.1f liveHz=%.1f native=%b%s",
+                        outFps,
+                        renFps ?: 0.0,
+                        renMaxGapNs / 1e6,
+                        hz ?: 0.0,
+                        liveHz ?: 0.0,
+                        videoToken != null,
+                        if (hzJump) " hzJump=true" else "",
+                    ),
+                )
+            }
+            synchronized(frameLatencyLock) {
+                if (receiveIntervalCount > 0) sample["receiveIntervalMs"] = receiveIntervalTotal / receiveIntervalCount
+                receiveIntervalTotal = 0.0
+                receiveIntervalCount = 0
+                if (frameLatencyCount > 0) {
+                    sample["frameLatencyMs"] = frameLatencyTotal / frameLatencyCount
+                    sample["frameLatencyErrorMs"] = frameLatencyErrorUs / 1000.0
+                    sample["frameLatencySource"] = frameLatencySource
+                    sample["frameLatencyEndpoint"] = if (frameLatencyCallbackEstimate) "callback" else "surface"
+                }
+                frameLatencyTotal = 0.0
+                frameLatencyCount = 0
+                frameLatencyErrorUs = 0
+                frameLatencySource = ""
+                frameLatencyCallbackEstimate = false
+            }
+            if (maxGapNs > 0L) {
+                sample["largestOutputGapMs"] = maxGapNs / 1e6
+            }
+            decodeTotalMs = 0.0
+            decodeCount = 0
+            mainHandler.post { emit(sample) }
+        }
+    }
     private val outputStatsLock = Any()
     private var awaitingRestoredFrame = false
     private var outputCount = 0
@@ -395,11 +603,32 @@ internal class RemoteViewerSession(
     private var largestOutputGapNs = 0L
     private var outputGaps50 = 0
     private var outputGaps = 0
+    private var renderCount = 0
+    private var lastRenderedNs = 0L
+    private var largestRenderGapNs = 0L
+    private var lastRenderLogNs = 0L
 
     // Invoked from the decoder output or pacer thread after MediaCodec enqueues
     // a frame to the Flutter surface.
     private val decodeWatch = DecodeFailureWatch()  // decodeExecutor
     private var watchedOutputNs = 0L  // decodeExecutor
+
+    private fun recordFrameRendered(renderedNs: Long) {
+        if (renderedNs <= 0L) return
+        synchronized(outputStatsLock) {
+            val prev = lastRenderedNs
+            if (prev != 0L) {
+                val gap = renderedNs - prev
+                // Ignore duplicate timestamps collapsed into the same display vsync.
+                if (gap < 4_000_000L) return
+                if (gap < 5_000_000_000L) {
+                    largestRenderGapNs = maxOf(largestRenderGapNs, gap)
+                }
+            }
+            lastRenderedNs = renderedNs
+            renderCount++
+        }
+    }
 
     private fun recordVideoOutput() {
         val now = System.nanoTime()
@@ -432,75 +661,57 @@ internal class RemoteViewerSession(
             val frame = if (timed) payload.copyOfRange(8, payload.size) else payload
             val av1 = kind == OpenRemoteViewerCore.KIND_VIDEO_AV1 || kind == OpenRemoteViewerCore.KIND_VIDEO_AV1_TIMED
             if (closed || decodeExecutor.isShutdown) return
-            try {
-                decodeExecutor.execute {
-                    if (closed) return@execute
-                    val started = System.nanoTime()
-                    val before = if (colorDecoding) decoder.inputTimestamp else 0
-                    if (av1) decoder.decodeAv1(frame, receiveStartNs.takeIf { it > 0 }) else {
-                        val beforeWall = System.nanoTime()
-                        val wallUs = System.currentTimeMillis() * 1000
-                        val afterWall = System.nanoTime()
-                        val timing = if (!colorDecoding && afterWall >= beforeWall && afterWall - beforeWall <= 1_000_000L)
-                            FrameLatencyAnchor.read(frame, wallUs, beforeWall) else null
-                        decoder.decode(frame, timing, receiveStartNs.takeIf { it > 0 })
-                    }
-                    if (colorDecoding) {
-                        val after = decoder.inputTimestamp
-                        colorFrameTimestamp = if (after == before) 0 else after
-                    }
-                    val elapsedMs = (System.nanoTime() - started) / 1e6
-                    decodeTotalMs += elapsedMs
-                    decodeCount++
-                    val now = System.nanoTime()
-                    val outputNs = synchronized(outputStatsLock) { lastOutputNs }
-                    if (!colorDecoding && decodeWatch.observe(outputNs != watchedOutputNs, now)) {
-                        mainHandler.post { if (!closed) emit(mapOf("kind" to "decode-failed")) }
-                    }
-                    watchedOutputNs = outputNs
-                    if (now - statsAtNs >= 1_000_000_000L) {
-                        val windowNs = now - statsAtNs
-                        statsAtNs = now
-                        val (outCount, maxGapNs, gaps) = synchronized(outputStatsLock) {
-                            val snapshot = Triple(outputCount, largestOutputGapNs, outputGaps50 to outputGaps)
-                            outputGaps50 = 0
-                            outputGaps = 0
-                            outputCount = 0
-                            largestOutputGapNs = 0L
-                            snapshot
+            val nowNs = System.nanoTime()
+            var requestKeyframe = false
+            var shouldSchedule = false
+            var droppedTotal = 0
+            synchronized(videoQueueLock) {
+                if (!closed) {
+                    val oldest = pendingVideoQueue.firstOrNull()
+                    if (oldest != null && (nowNs - oldest.queuedAtNs > 180_000_000L || pendingVideoQueue.size >= 16)) {
+                        videoBacklogDrops += pendingVideoQueue.size
+                        droppedTotal = videoBacklogDrops
+                        pendingVideoQueue.clear()
+                        waitingRecoveryKeyframe = true
+                        if (nowNs - lastKeyframeRequestNs >= 500_000_000L) {
+                            lastKeyframeRequestNs = nowNs
+                            requestKeyframe = true
                         }
-                        val sample = mutableMapOf<String, Any?>(
-                            "kind" to "local-frame-stats",
-                            "decodeMs" to (decodeTotalMs / maxOf(decodeCount, 1)),
-                            "outputFps" to (outCount * 1e9 / windowNs),
-                            "outputGapsOver50Ms" to gaps.first,
-                            "outputGapsOver100Ms" to gaps.second,
-                        )
-                        synchronized(frameLatencyLock) {
-                            if (receiveIntervalCount > 0) sample["receiveIntervalMs"] = receiveIntervalTotal / receiveIntervalCount
-                            receiveIntervalTotal = 0.0
-                            receiveIntervalCount = 0
-                            if (frameLatencyCount > 0) {
-                                sample["frameLatencyMs"] = frameLatencyTotal / frameLatencyCount
-                                sample["frameLatencyErrorMs"] = frameLatencyErrorUs / 1000.0
-                                sample["frameLatencySource"] = frameLatencySource
-                                sample["frameLatencyEndpoint"] = if (frameLatencyCallbackEstimate) "callback" else "surface"
+                    }
+                    if (waitingRecoveryKeyframe) {
+                        if (looksLikeSyncFrame(av1, frame)) {
+                            waitingRecoveryKeyframe = false
+                            pendingVideoQueue.addLast(QueuedVideoFrame(frame, av1, receiveStartNs, nowNs))
+                            if (!videoDrainActive) {
+                                videoDrainActive = true
+                                shouldSchedule = true
                             }
-                            frameLatencyTotal = 0.0
-                            frameLatencyCount = 0
-                            frameLatencyErrorUs = 0
-                            frameLatencySource = ""
-                            frameLatencyCallbackEstimate = false
+                        } else if (nowNs - lastKeyframeRequestNs >= 500_000_000L) {
+                            lastKeyframeRequestNs = nowNs
+                            requestKeyframe = true
                         }
-                        if (maxGapNs > 0L) {
-                            sample["largestOutputGapMs"] = maxGapNs / 1e6
+                    } else {
+                        pendingVideoQueue.addLast(QueuedVideoFrame(frame, av1, receiveStartNs, nowNs))
+                        if (!videoDrainActive) {
+                            videoDrainActive = true
+                            shouldSchedule = true
                         }
-                        decodeTotalMs = 0.0
-                        decodeCount = 0
-                        mainHandler.post { emit(sample) }
                     }
                 }
-            } catch (_: Throwable) {
+            }
+            if (requestKeyframe) {
+                android.util.Log.w("OpenRemote", "video decode backlog dropped=$droppedTotal, requesting keyframe")
+                send(mapOf("kind" to "request-keyframe"))
+            }
+            if (shouldSchedule) {
+                try {
+                    decodeExecutor.execute { drainVideoQueue() }
+                } catch (_: Throwable) {
+                    synchronized(videoQueueLock) {
+                        videoDrainActive = false
+                        pendingVideoQueue.clear()
+                    }
+                }
             }
             return
         }
@@ -598,6 +809,23 @@ internal class RemoteViewerSession(
                             mainHandler.post { receive(parsed) }
                         }
                     }
+                    "stream-offer" -> enqueueVideo {
+                        val rows = parsed["streamModes"] as? List<*> ?: emptyList<Any>()
+                        send(mapOf("kind" to "stream-answer", "id" to parsed["id"],
+                            "streamModes" to RemoteVideoDecoder.streamModes(rows)))
+                    }
+                    "stream-track" -> enqueueVideo {
+                        val w = (parsed["width"] as? Number)?.toInt() ?: return@enqueueVideo
+                        val h = (parsed["height"] as? Number)?.toInt() ?: return@enqueueVideo
+                        decoder.armStream(w, h) {
+                            if (!closed) send(mapOf("kind" to "video-presented", "id" to parsed["id"],
+                                "width" to w, "height" to h))
+                        }
+                    }
+                    "video-applied", "video-error" -> enqueueVideo {
+                        decoder.armStream(0, 0, null)
+                        mainHandler.post { receive(parsed) }
+                    }
                     "display-frame" -> enqueueVideo {
                         if (colorDecoding) {
                             val timestamp = colorFrameTimestamp
@@ -638,6 +866,7 @@ internal class RemoteViewerSession(
             val request = event["id"] as? String
             val mode = event["codec"]
             hdrRequest = request.takeIf { mode == "h265-hdr" }
+            trueColorRequest = request.takeIf { mode == AndroidTrueColor.codec }
             trueColorTexture?.release()
             trueColorTexture = null
             colorReported = false
@@ -647,6 +876,11 @@ internal class RemoteViewerSession(
             hdrCheck?.let(mainHandler::removeCallbacks)
             hdrCheck = null
             if (mode == AndroidTrueColor.codec && request != null) {
+                if (nativeVideo && videoToken != null) {
+                    // Render 4:4:4 directly on the unified RemoteVideoUnderlay SurfaceView.
+                    emit(event)
+                    return
+                }
                 val entry = try { registry.createSurfaceTexture() } catch (_: Exception) { null }
                 if (entry == null) {
                     colorUnavailable(AndroidTrueColor.codec)
@@ -675,8 +909,13 @@ internal class RemoteViewerSession(
                 if (epoch != micEpoch) return
                 when (event["kind"]) {
                     "microphone-setup" -> if (micTimeout != null) {
-                        waitForMicrophone(epoch, 125_000, "virtual-device-install-cancelled")
-                        emit(mapOf("kind" to "microphone-setup"))
+                        val stage = event["stage"] as? String ?: ""
+                        when (stage) {
+                            "download" -> waitForMicrophone(epoch, 215_000, "mic-download-timeout")
+                            "install" -> waitForMicrophone(epoch, 180_000, "mic-setup-timeout")
+                            else -> waitForMicrophone(epoch, 125_000, "virtual-device-install-cancelled")
+                        }
+                        emit(mapOf("kind" to "microphone-setup", "stage" to stage))
                     }
                     "microphone-ready" -> {
                         micTimeout?.let(mainHandler::removeCallbacks) ?: return
@@ -691,6 +930,106 @@ internal class RemoteViewerSession(
         emit(event)
     }
 
+    internal fun attachVideo(view: RemoteVideoSurface, surface: Surface) {
+        attachVideoTarget(view, view.generation, surface)
+    }
+
+    internal fun detachVideo(view: RemoteVideoSurface, lost: Boolean) {
+        detachVideoTarget(view, view.generation, lost)
+    }
+
+    internal fun attachUnderlay(
+        token: Any,
+        generation: Long,
+        surface: Surface,
+        onReady: (() -> Unit)? = null,
+    ) {
+        attachVideoTarget(token, generation, surface, onReady)
+    }
+
+    internal fun detachUnderlay(token: Any, lost: Boolean) {
+        detachVideoTarget(token, videoGeneration, lost)
+    }
+
+    private fun attachVideoTarget(
+        token: Any,
+        generation: Long,
+        surface: Surface,
+        onReady: (() -> Unit)? = null,
+    ) {
+        if (!nativeVideo || closed || pictureKept) return
+        if (generation < videoGeneration) return
+        if (generation == videoGeneration && videoToken != null && videoToken !== token) return
+        videoGeneration = generation
+        videoToken = token
+        android.util.Log.i("OpenRemote", "native-video attach gen=$generation")
+        enqueueVideo {
+            decoder.setVideoSurface(
+                surface,
+                ready = {
+                    if (!closed && videoToken === token && surface.isValid) {
+                        android.util.Log.i("OpenRemote", "native-video ready gen=$generation")
+                        onReady?.let { mainHandler.post(it) }
+                        emit(mapOf("kind" to "native-display-ready", "generation" to generation))
+                    }
+                },
+                unavailable = {
+                    mainHandler.post {
+                        if (!closed && videoToken === token) {
+                            videoToken = null
+                            decoder.setRenderPaused(false)
+                            android.util.Log.w("OpenRemote", "native-video unavailable gen=$generation why=surface_error")
+                            emit(
+                                mapOf(
+                                    "kind" to "native-display-unavailable",
+                                    "generation" to generation,
+                                    "why" to "surface_error",
+                                ),
+                            )
+                        }
+                    }
+                },
+            )
+        }
+    }
+
+    private fun detachVideoTarget(token: Any, generation: Long, lost: Boolean) {
+        if (videoToken !== token) return
+        videoToken = null
+        decoder.setRenderPaused(false)
+        enqueueVideo { decoder.setVideoSurface(null, null, null) }
+        if (lost && !closed && !pictureKept) {
+            // Surface destruction during backgrounding or rotation is transient;
+            // restore the cover texture until surfaceCreated re-attaches.
+            android.util.Log.i("OpenRemote", "native-video detached gen=$generation")
+            emit(mapOf("kind" to "native-display-detached", "generation" to generation))
+        }
+    }
+
+    /**
+     * Freezes/resumes MediaCodec surface rendering in place while a Flutter
+     * panel or dialog is open over the native underlay. Because SurfaceFlinger
+     * retains the last hardware-rendered frame on the SurfaceView directly,
+     * there is zero screenshot color/resolution shift, zero compositor bandwidth
+     * contention during UI animations, and 1-frame resume on close.
+     */
+    fun setOverlayPaused(paused: Boolean, onResumeRefresh: () -> Unit, onResult: (Long?) -> Unit) {
+        if (!paused) {
+            decoder.setRenderPaused(false)
+            if (!closed && videoToken != null) onResumeRefresh()
+            android.util.Log.i("OpenRemote", "native-video overlay resume")
+            onResult(null)
+            return
+        }
+        if (closed || !nativeVideo || videoToken == null || trueColorTexture != null) {
+            onResult(null)
+            return
+        }
+        decoder.setRenderPaused(true)
+        android.util.Log.i("OpenRemote", "native-video overlay freeze")
+        onResult(null)
+    }
+
     internal fun attachHdr(view: RemoteHdrSurface, surface: android.view.Surface) {
         if (closed) return
         hdrSurface = view
@@ -703,24 +1042,37 @@ internal class RemoteViewerSession(
         enqueueVideo { decoder.setHDRSurface(null) }
     }
 
+    internal fun onUnderlayDisplayChanged(supportsHdr10: Boolean) {
+        if (hdrRequest != null && !supportsHdr10) {
+            hdrUnavailable(null)
+        }
+    }
+
     private fun hdrPresented(request: String, timestamp: Long) {
         if (closed || hdrRequest != request) return
-        val view = hdrSurface ?: return
+        val hasTarget = hdrSurface != null || (nativeVideo && videoToken != null)
+        if (!hasTarget) return
         hdrCheck?.let(mainHandler::removeCallbacks)
         hdrCheck = null
         val now = android.os.SystemClock.uptimeMillis()
-        if (view.headroom <= 1f) {
+        val headroom = hdrSurface?.headroom ?: hdrHeadroomProvider()
+        if (headroom <= 1f) {
             if (now < hdrDeadline) {
                 val check = Runnable { hdrPresented(request, timestamp) }
                 hdrCheck = check
                 mainHandler.postDelayed(check, 100)
             } else {
-                hdrUnavailable(view)
+                hdrUnavailable(hdrSurface)
             }
             return
         }
         hdrDeadline = now + 600
         colorFramePresented("h265-hdr", request, timestamp)
+    }
+
+    private fun trueColorPresented(request: String, timestamp: Long) {
+        if (closed || trueColorRequest != request || trueColorTexture != null) return
+        colorFramePresented(AndroidTrueColor.codec, request, timestamp)
     }
 
     private fun trueColorConsumed(track: TrueColorTexture) {
@@ -777,7 +1129,7 @@ internal class RemoteViewerSession(
     }
 
     internal fun hdrUnavailable(view: RemoteHdrSurface?) {
-        if (hdrRequest != null && (hdrSurface == null || hdrSurface === view)) {
+        if (hdrRequest != null && (view == null || hdrSurface == null || hdrSurface === view)) {
             colorUnavailable("h265-hdr")
         }
     }
@@ -870,7 +1222,8 @@ internal class RemoteViewerSession(
                 multiScreenDecoders = producers.mapValues { (_, surface) ->
                     RemoteVideoDecoder(producer = surface, mainHandler = mainHandler,
                         onVideoSize = { _, _ -> }, onDecoderName = {}, onOutput = {},
-                        onKeyframeNeeded = { send(mapOf("kind" to "request-keyframe")) }).also {
+                        onKeyframeNeeded = { send(mapOf("kind" to "request-keyframe")) },
+                        softwareDecode = softwareDecode).also {
                         it.setSmooth(smooth)
                     }
                 }
@@ -937,6 +1290,7 @@ internal class RemoteViewerSession(
                         onKeyframeNeeded = {
                             send(mapOf("kind" to "window-keyframe", "slot" to entry.slot))
                         },
+                        softwareDecode = softwareDecode,
                         onDecoderName = { name ->
                             entry.decoderName = name
                         },
@@ -984,7 +1338,7 @@ internal class RemoteViewerSession(
 
     fun quality(value: Map<String, Any?>) {
         val kind = value["kind"] as? String ?: return
-        if (kind in setOf("multiscreen-set", "quality-set", "video-format-set", "video-codec-set", "display-mode-set", "session-set", "cursor-stream",
+        if (kind in setOf("multiscreen-set", "quality-set", "video-format-set", "video-codec-set", "display-mode-set", "session-set", "cursor-stream", "media-pause",
                 "display-set", "display-add", "display-remove", "display-config", "display-primary", "display-confirm", "display-retry", "unlock-request",
                 "window-list-request", "window-open", "window-close", "window-resize", "window-focus", "window-keyframe", "window-main-pause",
                 "gamepad-connect", "gamepad-state", "gamepad-disconnect")) {
@@ -1043,6 +1397,41 @@ internal class RemoteViewerSession(
         if (epoch != 0 || error != null) emit(mapOf("kind" to "microphone-state", "enabled" to false, "error" to error))
     }
 
+    @android.annotation.TargetApi(34)
+    fun hdrRegionLuma(crop: List<Double>, done: (Int?) -> Unit) {
+        val video = hdrSurface ?: return done(null)
+        val surface = video.getView() as? android.view.SurfaceView ?: return done(null)
+        if (closed || hdrRequest == null || crop.any { it !in 0.0..1.0 }) return done(null)
+        val rect = android.graphics.Rect(
+            (crop[0] * frameWidth).toInt(), (crop[1] * frameHeight).toInt(),
+            (crop[2] * frameWidth).toInt(), (crop[3] * frameHeight).toInt(),
+        )
+        if (rect.isEmpty) return done(null)
+        val tile = Bitmap.createBitmap(15, 15, Bitmap.Config.ARGB_8888)
+        try {
+            PixelCopy.request(surface, rect, tile, { status ->
+                val value = try {
+                    if (status == PixelCopy.SUCCESS && !closed && hdrSurface === video) {
+                        val pixels = IntArray(15 * 15)
+                        tile.getPixels(pixels, 0, 15, 0, 0, 15, 15)
+                        for (i in pixels.indices) {
+                            val p = pixels[i]
+                            pixels[i] = (54 * (p shr 16 and 255) + 183 * (p shr 8 and 255) + 19 * (p and 255)) shr 8
+                        }
+                        pixels.sort()
+                        pixels[pixels.size / 2]
+                    } else null
+                } finally {
+                    tile.recycle()
+                }
+                done(value)
+            }, mainHandler)
+        } catch (_: IllegalArgumentException) {
+            tile.recycle()
+            done(null)
+        }
+    }
+
     fun screenshot(onResult: (Map<String, Any?>?) -> Unit) {
         if (hdrRequest != null) return onResult(null)
         val w = frameWidth
@@ -1051,7 +1440,7 @@ internal class RemoteViewerSession(
         if (w.toLong() * h > 35_000_000) return onResult(null)
         val pixels = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         try {
-            PixelCopy.request(trueColorTexture?.surface ?: producer.surface, pixels, { result ->
+            PixelCopy.request(trueColorTexture?.surface ?: decoder.videoSurface, pixels, { result ->
                 if (result != PixelCopy.SUCCESS) {
                     pixels.recycle()
                     onResult(null)
@@ -1102,6 +1491,7 @@ internal class RemoteViewerSession(
         stopMicrophone()
         runCatching { unregisterNetwork?.invoke() }
         unregisterNetwork = null
+        liveRefresh.stop()
         audio.stop()
         closeCore()
     }
@@ -1117,8 +1507,15 @@ internal class RemoteViewerSession(
         hdrCheck?.let(mainHandler::removeCallbacks)
         hdrCheck = null
         hdrSurface = null
+        videoToken = null
+        decoder.setRenderPaused(false)
         val colorTexture = trueColorTexture
         trueColorTexture = null
+        synchronized(videoQueueLock) {
+            pendingVideoQueue.clear()
+            waitingRecoveryKeyframe = false
+        }
+        liveRefresh.stop()
         audio.stop()
         closeCore()
         sendExecutor.shutdown()
@@ -1128,7 +1525,9 @@ internal class RemoteViewerSession(
             decodeWindowDecoders.values.forEach { it.second.release() }
             decodeWindowDecoders.clear()
             decoder.release()
-            if (colorTexture != null) mainHandler.post { colorTexture.release() }
+            if (colorTexture != null) {
+                mainHandler.post { colorTexture.release() }
+            }
         }
         windowSlots.clear()
         try {
@@ -1169,6 +1568,121 @@ internal class RemoteViewerSession(
     }
 
     companion object {
+        fun buildLocalColorDiagnostics(
+            hdrSupported: Boolean,
+            trueColorResult: AndroidTrueColor.ProbeResult,
+            nativeVideo: Boolean,
+            softwareDecode: Boolean = false,
+            hdrDecode: Triple<List<String>, String, String> = RemoteVideoDecoder.hdrDiagnostics(),
+        ): Map<String, Any> {
+            val hdrDecodeOk = hdrDecode.first.isNotEmpty()
+            val osVersion = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})"
+            val chip = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                Build.SOC_MODEL.takeIf { it.isNotBlank() && it != Build.UNKNOWN } ?: Build.HARDWARE
+            } else {
+                Build.HARDWARE
+            }
+            val displayHdrState = when {
+                Build.VERSION.SDK_INT < 34 -> "unsupported"
+                hdrSupported -> "enabled"
+                else -> "unsupported"
+            }
+            val displayHdrDetail = when {
+                Build.VERSION.SDK_INT < 34 -> "Android < 14 (API ${Build.VERSION.SDK_INT})"
+                hdrSupported -> "HDR10 display advertised"
+                else -> "Display does not advertise HDR_TYPE_HDR10"
+            }
+            val hdrCap = if (softwareDecode) {
+                mapOf(
+                    "supported" to false,
+                    "reason" to "software_decode_enabled",
+                    "detail" to "CPU decode selected",
+                )
+            } else when {
+                Build.VERSION.SDK_INT < 34 -> mapOf(
+                    "supported" to false,
+                    "reason" to "os_too_old",
+                    "detail" to osVersion,
+                )
+                !hdrSupported -> mapOf(
+                    "supported" to false,
+                    "reason" to "display_no_hdr10",
+                    "detail" to displayHdrDetail,
+                )
+                else -> mapOf(
+                    "supported" to hdrDecodeOk,
+                    "reason" to hdrDecode.second,
+                    "detail" to hdrDecode.third,
+                )
+            }
+            val cap444 = if (softwareDecode) {
+                mapOf(
+                    "supported" to false,
+                    "reason" to "software_decode_enabled",
+                    "detail" to "CPU decode selected",
+                )
+            } else {
+                mapOf(
+                    "supported" to trueColorResult.decoders.isNotEmpty(),
+                    "reason" to trueColorResult.reason,
+                    "detail" to trueColorResult.detail,
+                )
+            }
+            val decList = RemoteVideoDecoder.decoders()
+            val hwH264 = decList.contains("h264:hardware")
+            val hwH265 = decList.contains("h265:hardware")
+            val swH265 = RemoteVideoDecoder.canDecodeHevcSoftware()
+            val hwAv1 = decList.contains("av1:hardware")
+            val capH264 = if (softwareDecode) {
+                mapOf("supported" to true, "reason" to "software_only", "detail" to "CPU decode selected")
+            } else {
+                mapOf(
+                    "supported" to true,
+                    "reason" to if (hwH264) "ok" else "software_only",
+                    "detail" to if (hwH264) "MediaCodec H.264 (HW)" else "MediaCodec H.264",
+                )
+            }
+            val capH265 = if (softwareDecode) {
+                mapOf(
+                    "supported" to swH265,
+                    "reason" to if (swH265) "software_only" else "hw_decode_unsupported",
+                    "detail" to if (swH265) "CPU decode selected" else "HEVC software decoder unavailable",
+                )
+            } else {
+                mapOf(
+                    "supported" to hwH265,
+                    "reason" to if (hwH265) "ok" else "hw_decode_unsupported",
+                    "detail" to if (hwH265) "MediaCodec H.265 (HW)" else "HEVC hardware decoder unavailable",
+                )
+            }
+            val capAv1 = if (softwareDecode) {
+                mapOf("supported" to false, "reason" to "software_decode_enabled", "detail" to "CPU decode selected")
+            } else {
+                mapOf(
+                    "supported" to hwAv1,
+                    "reason" to if (hwAv1) "ok" else "hw_decode_unsupported",
+                    "detail" to if (hwAv1) "MediaCodec AV1 (HW)" else "AV1 hardware decoder unavailable",
+                )
+            }
+            return mapOf(
+                "h264" to capH264,
+                "h265" to capH265,
+                "av1" to capAv1,
+                "hevc444" to cap444,
+                "hevcHdr" to hdrCap,
+                "env" to mapOf(
+                    "role" to "viewer",
+                    "os" to "android",
+                    "osVersion" to osVersion,
+                    "chip" to chip,
+                    "displayHdrState" to displayHdrState,
+                    "displayHdrDetail" to displayHdrDetail,
+                    "softwareDecode" to softwareDecode,
+                    "nativeVideo" to nativeVideo,
+                ),
+            )
+        }
+
         private fun parseJsonObject(bytes: ByteArray): Map<String, Any?>? {
             return try {
                 jsonToMap(JSONObject(String(bytes, Charsets.UTF_8)))

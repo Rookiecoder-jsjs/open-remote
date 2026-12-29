@@ -266,7 +266,6 @@ class VideoTexture {
  private:
   void NotifyLocked() {
     if (!active_) return;
-    // strategy: W11
     notification_.Publish([this] { return registrar_->MarkTextureFrameAvailable(id_); });
   }
 
@@ -424,12 +423,55 @@ bool ViewerSession::Start(const std::string& server, const EncodableMap& connect
   const bool hevc = VideoDecoder::CanDecodeHevc(surfaces);
   const bool software = VideoDecoder::software();
   auto codecs = CodecsArgument(hevc, !software && VideoDecoder::CanDecodeAv1(surfaces));
-  if (!software && VideoDecoder::CanDecodeHevcColor(surfaces, 1)) codecs += L",h265-444";
+  const auto dec444 = VideoDecoder::ProbeHevcColorDecode(surfaces, 1);
+  if (dec444.supported) codecs += L",h265-444";
   OpenPictureOutput();
-  if (!software && output_ && output_->has_window() && PictureSurface::HasHDROutput() &&
-      VideoDecoder::CanDecodeHevcColor(surfaces, 2)) codecs += L",h265-hdr";
+  const HMONITOR monitor = window_ ? ::MonitorFromWindow(window_, MONITOR_DEFAULTTONEAREST) : nullptr;
+  const auto display_hdr = QueryDisplayHdrStatus({}, monitor, false);
+  const auto dec_hdr = VideoDecoder::ProbeHevcColorDecode(surfaces, 2);
+  ColorCapReport hdr_cap = dec_hdr;
+  if (hdr_cap.supported && !(output_ && output_->has_window())) {
+    hdr_cap.supported = false;
+    hdr_cap.reason = "no_native_surface";
+    hdr_cap.detail = "Native DXGI HDR window output is unavailable";
+  } else if (hdr_cap.supported && !display_hdr.hdr_enabled) {
+    hdr_cap.supported = false;
+    hdr_cap.reason = display_hdr.state == "disabled" ? "display_hdr_off"
+                   : display_hdr.state == "virtual_unsupported" ? "virtual_display_no_hdr"
+                   : "display_no_hdr10";
+    hdr_cap.detail = display_hdr.detail;
+  }
+  if (hdr_cap.supported) codecs += L",h265-hdr";
   if (software) codecs += hevc ? L" -soft-codecs h264,h265" : L" -soft-codecs h264";
   else if (hevc && !VideoDecoder::HardwareHevc(surfaces)) codecs += L" -soft-codecs h265";
+  {
+    ColorDiagnosticsReport diag;
+    diag.role = "viewer";
+    diag.os = "windows";
+    const auto gpu = QueryGpuAdapterInfo(surfaces ? surfaces->device() : nullptr);
+    diag.chip = gpu.name;
+    diag.driver_version = gpu.driver_version;
+    diag.display_hdr_state = display_hdr.state;
+    diag.display_hdr_detail = display_hdr.detail;
+    diag.software_decode = software;
+    diag.native_video = output_ && output_->has_window();
+    const bool hw_hevc = !software && VideoDecoder::HardwareHevc(surfaces);
+    const bool hw_av1 = !software && VideoDecoder::CanDecodeAv1(surfaces);
+    diag.h264 = ColorCapReport{true, software ? "software_only" : "ok",
+                               software ? "CPU decode selected" : "DXVA H.264 (GPU)"};
+    diag.h265 = hevc
+        ? ColorCapReport{true, hw_hevc ? "ok" : "software_only",
+                         hw_hevc ? "DXVA H.265 (GPU)" : (software ? "CPU decode selected" : "H.265 CPU decode")}
+        : ColorCapReport{false, "hw_decode_unsupported", "HEVC decoder unavailable"};
+    diag.av1 = software
+        ? ColorCapReport{false, "software_decode_enabled", "CPU decode selected"}
+        : ColorCapReport{hw_av1, hw_av1 ? "ok" : "hw_decode_unsupported",
+                         hw_av1 ? "DXVA AV1 (GPU)" : "DXVA AV1 hardware decode unavailable"};
+    diag.hevc444 = dec444;
+    diag.hevc_hdr = hdr_cap;
+    Emit({{V("kind"), V("local-color-diagnostics")},
+          {V("colorDiagnostics"), EncodableValue(ColorDiagnosticsToEncodable(diag))}});
+  }
   if (!Spawn(L"viewer -server \"" + Wide(server) + L"\" -codecs " + codecs, &process_)) {
     if (surface_) surface_->Close();
     VideoTexture::Dispose(texture_);
@@ -509,7 +551,6 @@ void ViewerSession::OpenPictureOutput() {
   auto* surfaces = texture_->surfaces();
   if (!surfaces) return;
   const std::weak_ptr<ViewerSession> weak = shared_from_this();
-  // strategy: W9
   const bool threaded = UseAsyncPresentation(surfaces);
   if (threaded && window_) {
     surface_ = std::make_shared<PictureSurface>(window_, [weak] {
@@ -520,7 +561,7 @@ void ViewerSession::OpenPictureOutput() {
   // [texture] keeps [surfaces] alive.
   events.texture = [texture = texture_, surfaces](const DecodedPicture& picture, bool copy,
                                                  std::function<void()> taken) {
-    if (!surfaces->Present(picture)) return false;
+    if (!surfaces->Present(picture, copy)) return false;
     texture->Converted(picture, copy, std::move(taken));
     return true;
   };
@@ -538,13 +579,18 @@ void ViewerSession::OpenPictureOutput() {
   events.window_unavailable = [weak] {
     RemoteLog("viewer: no picture window, Flutter shows the picture");
     OnMain([weak] {
-      if (auto self = weak.lock()) self->Emit({{V("kind"), V("native-display-unavailable")}});
+      if (auto self = weak.lock()) {
+        self->Emit({{V("kind"), V("native-display-unavailable")}, {V("why"), V("window_unavailable")}});
+      }
     });
   };
   events.device_lost = [weak] {
     RemoteLog("viewer: graphics device lost");
     OnMain([weak] {
-      if (auto self = weak.lock()) self->Emit({{V("kind"), V("error")}, {V("error"), V("Video decoder failed")}});
+      if (auto self = weak.lock()) {
+        self->Emit({{V("kind"), V("native-display-unavailable")}, {V("why"), V("device_lost")}});
+        self->Emit({{V("kind"), V("error")}, {V("error"), V("Video decoder failed")}});
+      }
     });
   };
   output_ = std::make_shared<PictureOutput>(surface_, threaded, std::move(events));
@@ -571,7 +617,7 @@ std::shared_ptr<ViewerSession::Screen> ViewerSession::OpenScreen(int slot) {
   PictureOutput::Events events;
   events.texture = [texture, surfaces](const DecodedPicture& picture, bool copy,
                                                                              std::function<void()> taken) {
-    if (!surfaces->Present(picture)) return false;
+    if (!surfaces->Present(picture, copy)) return false;
     texture->Converted(picture, copy, std::move(taken));
     return true;
   };
@@ -704,15 +750,15 @@ void ViewerSession::Quality(EncodableMap command) {
       kind != "display-set" && kind != "display-add" && kind != "display-remove" && kind != "display-config" &&
       kind != "display-primary" &&
       kind != "display-confirm" && kind != "display-retry" && kind != "unlock-request" &&
-      kind != "cursor-stream" &&
+      kind != "cursor-stream" && kind != "media-pause" &&
       kind != "window-list-request" && kind != "window-open" && kind != "window-close" &&
       kind != "window-resize" && kind != "window-focus" && kind != "window-keyframe" &&
       kind != "window-main-pause") {
     return;
   }
-  // Windows' decoder stops at 4K: "original" becomes the 4K box.
+  // Preserve the 4K cap for automatic mode and legacy peers.
   const bool portrait = json::Num(command, "limitHeight") > json::Num(command, "limitWidth");
-  if (kind == "video-format-set" && json::Num(command, portrait ? "limitHeight" : "limitWidth") > 3840) {
+  if (kind == "video-format-set" && !json::Bool(command, "nativePixels") && json::Num(command, portrait ? "limitHeight" : "limitWidth") > 3840) {
     command[V("limitWidth")] = EncodableValue(portrait ? 2400 : 3840);
     command[V("limitHeight")] = EncodableValue(portrait ? 3840 : 2400);
   }
@@ -875,8 +921,11 @@ void ViewerSession::ReceiveEvent(EncodableMap event) {
     if (epoch == 0 || epoch != mic_epoch_) return;
     if (kind == "microphone-setup") {
       if (!mic_timer_) return;
-      WaitForMicrophone(epoch, 125000, "virtual-device-install-cancelled");
-      Emit({{V("kind"), V("microphone-setup")}});
+      const auto stage = json::Str(event, "stage");
+      WaitForMicrophone(epoch, stage == "download" ? 215000 : stage == "install" ? 180000 : 125000,
+                        stage == "download" ? "mic-download-timeout" :
+                        stage == "install" ? "mic-setup-timeout" : "virtual-device-install-cancelled");
+      Emit({{V("kind"), V("microphone-setup")}, {V("stage"), EncodableValue(stage)}});
     } else if (kind == "microphone-ready") {
       if (!mic_timer_) return;
       CancelMicrophoneTimer();
@@ -954,11 +1003,27 @@ void ViewerSession::ReadLoop(std::weak_ptr<ViewerSession> weak, std::shared_ptr<
       });
     };
     bool displayed_picture = false;
+    std::string stream_trial;
+    int stream_width = 0, stream_height = 0;
     uint32_t picture_serial = 0;  // Of the last one given to [pictures].
     std::unique_ptr<VideoDecoder> made;
     const auto submit = [&](DecodedPicture&& picture) {
       displayed_picture = true;
+      // W9. A CPU upload or a stale pre-switch picture cannot commit a trial.
+      const bool match = !stream_trial.empty() && picture.sample && picture.width == stream_width &&
+                         picture.height == stream_height && made->HevcSurfaceAccelerated();
       picture_serial = pictures->Submit(std::move(picture));
+      if (match) {
+        auto id = std::exchange(stream_trial, {});
+        pictures->WhenShown(picture_serial, [weak, id, w = stream_width, h = stream_height] {
+          OnMain([weak, id, w, h] {
+            if (auto self = weak.lock(); self && !self->closed_) {
+              self->writer_->Line({{V("kind"), V("video-presented")}, {V("id"), EncodableValue(id)},
+                                   {V("width"), EncodableValue(w)}, {V("height"), EncodableValue(h)}});
+            }
+          });
+        });
+      }
     };
     if (pictures) {
       made = std::make_unique<VideoDecoder>(texture->surfaces(), submit);
@@ -1050,7 +1115,13 @@ void ViewerSession::ReadLoop(std::weak_ptr<ViewerSession> weak, std::shared_ptr<
                             decoder.Decode(video, video_size, av1, receive_start));
         const auto finished = std::chrono::steady_clock::now();
         if (decoding && decoded && !color_decoder) report_decoder();
-        if (!color_decoder) watch_decoder(decoder.TakeDecoded(), !decoded, finished);
+        // A failed trial is recoverable. A fatal decoder event here would
+        // terminate the session before the sender can restore the old IDR.
+        if (!color_decoder && !stream_trial.empty() && !decoded) {
+          decoder.ResetHevc();
+          continue;
+        }
+        if (!color_decoder && stream_trial.empty()) watch_decoder(decoder.TakeDecoded(), !decoded, finished);
         decode_total += std::chrono::duration<double, std::milli>(finished - started).count();
         ++decode_count;
         if (finished - stats_at >= std::chrono::seconds(1)) {
@@ -1063,6 +1134,8 @@ void ViewerSession::ReadLoop(std::weak_ptr<ViewerSession> weak, std::shared_ptr<
           receive_count = 0;
           const auto display = texture->TakeDisplayStats();
           if (display.average_ms > 0) stats[V("displayMs")] = EncodableValue(display.average_ms);
+          const bool native_active = pictures && pictures->in_window();
+          stats[V("nativeActive")] = EncodableValue(native_active);
           stats[V("outputFps")] = EncodableValue(display.count / seconds);
           stats[V("outputGapsOver50Ms")] = EncodableValue(display.gaps50);
           stats[V("outputGapsOver100Ms")] = EncodableValue(display.gaps);
@@ -1074,8 +1147,26 @@ void ViewerSession::ReadLoop(std::weak_ptr<ViewerSession> weak, std::shared_ptr<
           }
           decode_total = 0;
           decode_count = 0;
-          OnMain([weak, stats] {
-            if (auto self = weak.lock()) self->Emit(stats);
+          OnMain([weak, stats, native_active]() mutable {
+            if (auto self = weak.lock()) {
+              if (self->window_) {
+                HMONITOR monitor = MonitorFromWindow(self->window_, MONITOR_DEFAULTTONEAREST);
+                MONITORINFOEXW mi{};
+                mi.cbSize = sizeof(mi);
+                DEVMODEW dm{};
+                dm.dmSize = sizeof(dm);
+                if (monitor && GetMonitorInfoW(monitor, &mi) &&
+                    EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+                    dm.dmDisplayFrequency > 1) {
+                  stats[V("displayHz")] = EncodableValue(static_cast<double>(dm.dmDisplayFrequency));
+                }
+              }
+              if (native_active && !self->native_ready_logged_) {
+                self->native_ready_logged_ = true;
+                self->Emit({{V("kind"), V("native-display-ready")}});
+              }
+              self->Emit(stats);
+            }
           });
         }
         if (decoding && !decoded) {
@@ -1165,7 +1256,38 @@ void ViewerSession::ReadLoop(std::weak_ptr<ViewerSession> weak, std::shared_ptr<
               ids[EncodableValue(std::to_string(slot))] = EncodableValue(screen->texture->id());
           (*event)[V("textures")] = EncodableValue(std::move(ids));
         }
-        const bool changed_track = json::Str(*event, "kind") == "color-track";
+        const auto stream_event = json::Str(*event, "kind");
+        if (stream_event == "stream-offer") {
+          flutter::EncodableList modes;
+          const auto* field = json::Field(*event, "streamModes");
+          if (const auto* list = field ? std::get_if<flutter::EncodableList>(field) : nullptr) {
+            for (const auto& candidate : *list) {
+              const auto* row = std::get_if<EncodableMap>(&candidate);
+              if (!row || !pictures) continue;
+              const int fps = VideoDecoder::HevcStreamRate(texture->surfaces(), static_cast<int>(json::Num(*row, "width")),
+                  static_cast<int>(json::Num(*row, "height")), static_cast<int>(json::Num(*row, "fps")));
+              if (fps <= 0) continue;
+              auto mode = *row;
+              mode[V("fps")] = EncodableValue(fps);
+              modes.emplace_back(mode);
+            }
+          }
+          OnMain([weak, modes, id = json::Str(*event, "id")] {
+            if (auto self = weak.lock(); self && !self->closed_) {
+              self->writer_->Line({{V("kind"), V("stream-answer")}, {V("id"), EncodableValue(id)},
+                                   {V("streamModes"), EncodableValue(modes)}});
+            }
+          });
+          continue;
+        }
+        if (stream_event == "stream-track") {
+          stream_trial = json::Str(*event, "id");
+          stream_width = static_cast<int>(json::Num(*event, "width"));
+          stream_height = static_cast<int>(json::Num(*event, "height"));
+          continue;
+        }
+        if (stream_event == "video-error" || stream_event == "video-applied") stream_trial.clear();
+        const bool changed_track = stream_event == "color-track";
         if (changed_track) {
           displayed_picture = false;
           const auto codec = json::Str(*event, "codec");

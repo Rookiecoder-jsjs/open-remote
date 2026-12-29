@@ -108,6 +108,13 @@ List<(String, Map<String, Object>)> sampleEvents() {
     'screens': 2,
   });
   add('power_change', {'state': 'thermal', 'level': 2});
+  // A failed connection must be diagnosable from the exported log alone.
+  add('viewer_start', {'attempt': 1});
+  add('dns_failed', {'attempt': 1, 'coreMs': 750});
+  add('session_error', {'attempt': 1});
+  add('rebuild', {'attempt': 2});
+  add('viewer_start', {'attempt': 2});
+  add('error_page', {'attempt': 2});
   for (final step in const [
     'terminal-dial',
     'terminal-join-sent',
@@ -310,5 +317,150 @@ void main() {
       Duration.zero,
     ).finish(const Duration(seconds: 1), 'local_close');
     expect(value, {'durationMs': 1000, 'role': 'viewer', 'why': 'local_close'});
+  });
+
+  test('logs native_display transitions and native flag on mobile and desktop', () {
+    final events = <(String, Map<String, Object>)>[];
+    final summary = ViewerSummary(
+      (event, kv) => events.add((event, kv)),
+      Duration.zero,
+    );
+    summary.observe({'kind': 'native-display-ready'}, const Duration(seconds: 1));
+    summary.observe({'kind': 'native-display-ready'}, const Duration(seconds: 2));
+    summary.observe({
+      'kind': 'local-frame-stats',
+      'outputFps': 119.5,
+      'renderFps': 119.0,
+      'renderMaxGapMs': 12.0,
+      'displayHz': 120.0,
+      'liveDisplayHz': 80.0,
+      'nativeActive': true,
+    }, const Duration(seconds: 2));
+    summary.observe(
+      {'kind': 'native-display-detached'},
+      const Duration(seconds: 5),
+    );
+    summary.observe({
+      'kind': 'native-display-unavailable',
+      'why': 'drawable_miss',
+    }, const Duration(seconds: 13));
+    summary.observe({
+      'kind': 'local-frame-stats',
+      'outputFps': 58.0,
+      'nativeActive': false,
+    }, const Duration(seconds: 13));
+    summary.finish(const Duration(seconds: 20), 'local_close');
+
+    final nativeEvents = events.where((e) => e.$1 == 'native_display').toList();
+    expect(nativeEvents.map((e) => e.$2).toList(), [
+      {'state': 'ready', 'atMs': 1000},
+      {'state': 'detached', 'atMs': 5000},
+      {'state': 'fallback', 'why': 'drawable_miss', 'atMs': 13000},
+    ]);
+
+    final rates = events.where((e) => e.$1 == 'render_rate').toList();
+    expect(rates, hasLength(2));
+    expect(rates.first.$2['native'], 1);
+    expect(rates.first.$2['render100'], 11900);
+    expect(rates.first.$2['displayHz'], 120);
+    expect(rates.first.$2['liveHz'], 80);
+    expect(rates.last.$2['native'], 0);
+    expect(rates.last.$2['output100'], 5800);
+
+    final summaryRow = events.lastWhere((e) => e.$1 == 'session_summary');
+    expect(summaryRow.$2['native'], 0);
+    expect(summaryRow.$2['liveHz'], 80);
+
+    // Unknown fallback reasons are clamped to 'unknown' (no free text leak).
+    final deskEvents = <(String, Map<String, Object>)>[];
+    final desk = ViewerSummary(
+      (event, kv) => deskEvents.add((event, kv)),
+      Duration.zero,
+    );
+    desk.observe({
+      'kind': 'local-frame-stats',
+      'outputFps': 120.0,
+      'nativeActive': true,
+    }, const Duration(seconds: 1));
+    desk.observe({
+      'kind': 'native-display-unavailable',
+      'why': poison,
+    }, const Duration(seconds: 3));
+    desk.finish(const Duration(seconds: 5), 'local_close');
+    expect(
+      deskEvents.firstWhere((e) => e.$1 == 'render_rate').$2,
+      {'atMs': 1000, 'output100': 12000, 'native': 1},
+    );
+    expect(
+      deskEvents.firstWhere((e) => e.$1 == 'native_display').$2,
+      {'state': 'fallback', 'why': 'unknown', 'atMs': 3000},
+    );
+  });
+
+  test('logs video_change, refresh_rate requests, and immediate hz_jump render_rate', () {
+    final events = <(String, Map<String, Object>)>[];
+    final summary = ViewerSummary(
+      (event, kv) => events.add((event, kv)),
+      Duration.zero,
+    );
+    summary.observe({
+      'kind': 'quality-ready',
+      'width': 3840,
+      'height': 2160,
+      'fps': 120,
+    }, const Duration(seconds: 1));
+    summary.observe({
+      'kind': 'refresh-rate-request',
+      'requestedHz': 120,
+      'displayHz': 120,
+    }, const Duration(milliseconds: 1050));
+    summary.observe({
+      'kind': 'local-frame-stats',
+      'outputFps': 92.0,
+      'renderFps': 92.0,
+      'displayHz': 120.0,
+      'liveDisplayHz': 120.0,
+      'nativeActive': true,
+    }, const Duration(seconds: 2));
+    // Adaptation lowers targetFps to 60 and triggers refresh-rate change + jump.
+    summary.observe({
+      'kind': 'video-adapted',
+      'width': 3840,
+      'height': 2160,
+      'fps': 60,
+    }, const Duration(seconds: 4));
+    summary.observe({
+      'kind': 'refresh-rate-request',
+      'requestedHz': 60,
+      'displayHz': 60,
+    }, const Duration(milliseconds: 4050));
+    // Only 3 seconds after last render_rate (< 10s interval), yet >=10 Hz jump
+    // flushes immediately with why='hz_jump'.
+    summary.observe({
+      'kind': 'local-frame-stats',
+      'outputFps': 56.0,
+      'renderFps': 56.0,
+      'displayHz': 60.0,
+      'liveDisplayHz': 59.8,
+      'nativeActive': true,
+    }, const Duration(seconds: 5));
+    summary.finish(const Duration(seconds: 7), 'local_close');
+
+    final videoChanges = events.where((e) => e.$1 == 'video_change').toList();
+    expect(videoChanges.map((e) => e.$2).toList(), [
+      {'atMs': 1000, 'why': 'initial', 'w': 3840, 'h': 2160, 'targetFps': 120},
+      {'atMs': 4000, 'why': 'adapted', 'w': 3840, 'h': 2160, 'targetFps': 60},
+    ]);
+    final refreshReqs = events.where((e) => e.$1 == 'refresh_rate').toList();
+    expect(refreshReqs.map((e) => e.$2).toList(), [
+      {'atMs': 1050, 'requestedHz': 120, 'displayHz': 120},
+      {'atMs': 4050, 'requestedHz': 60, 'displayHz': 60},
+    ]);
+    final rates = events.where((e) => e.$1 == 'render_rate').toList();
+    expect(rates, hasLength(2));
+    expect(rates.last.$2['atMs'], 5000);
+    expect(rates.last.$2['why'], 'hz_jump');
+    expect(rates.last.$2['displayHz'], 60);
+    expect(rates.last.$2['liveHz'], 60);
   });
 }

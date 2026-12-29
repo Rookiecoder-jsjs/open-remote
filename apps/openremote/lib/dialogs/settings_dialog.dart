@@ -314,6 +314,26 @@ class _SettingsTabContent extends StatelessWidget {
                   ),
                 ),
               if (g.supportsLan && g.lan.port > 0) LanPublicRow(g.lan),
+              if (ORRemote.supported) ...[
+                ORListRow(
+                  title: s.requireApproval,
+                  subtitle: s.approvalScope,
+                  trailing: ORSwitch(
+                    value: g.requireApproval,
+                    onChanged: g.savingApproval ? null : g.setRequireApproval,
+                  ),
+                ),
+                if (g.failedApprovalValue case final bool value)
+                  ORListRow(
+                    title: s.saveFailed,
+                    subtitle: value ? s.approvalNotSaved : s.approvalStillRequired,
+                    trailing: ORButton(
+                      label: s.retry,
+                      variant: ORButtonVariant.secondary,
+                      onPressed: () => g.setRequireApproval(value),
+                    ),
+                  ),
+              ],
               if (g.loggedIn || !g.supportsLan) ORListRow(
                 title: s.accessPassword,
                 subtitle: assist == null

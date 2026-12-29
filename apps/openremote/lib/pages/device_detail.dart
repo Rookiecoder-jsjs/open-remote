@@ -185,6 +185,7 @@ class _DeviceDetailPageState extends State<DeviceDetailPage> {
       final tool = await showDeviceTools(
         context,
         phone: m.isPhone,
+        target: device.platform,
         order: order,
         available: (panel) {
           AppScope.of(panel);
@@ -382,7 +383,7 @@ class _DeviceDetailPageState extends State<DeviceDetailPage> {
                     for (final tool in order.take(m.isPhone ? 3 : 4))
                       ORAction(
                         icon: tool.icon,
-                        label: tool.label(s),
+                        label: tool.label(s, device.platform),
                         onTap: actions[tool],
                       ),
                     ORAction(
@@ -427,7 +428,7 @@ class _DeviceDetailPageState extends State<DeviceDetailPage> {
     }
 
     return ColoredBox(
-      color: c.surface,
+      color: context.or.pageBackground,
       child: Column(
         children: [
           ORTopBar(
@@ -497,8 +498,7 @@ Future<void> showDisconnectDialog(BuildContext context, MockDevice device) async
 }
 
 /// "接管当前设备": another device on the account is controlling [device].
-/// Confirming ends that session; [then] runs once the device is ready
-/// (e.g. to connect), or it was only disconnected when null.
+/// Confirming requests takeover. [then] starts the join that asks the host.
 Future<void> showTakeOverDialog(BuildContext context, MockDevice device, {required VoidCallback? then}) async {
   final g = AppScope.of(context);
   String? error;
@@ -518,9 +518,12 @@ Future<void> showTakeOverDialog(BuildContext context, MockDevice device, {requir
             await g.takeOver(device);
             if (context.mounted) Navigator.pop(context, true);
           } on ORClientFailure catch (e) {
+            if (!context.mounted) return;
             setState(() {
               busy = false;
-              error = s.reason(e.message) ?? s.operationFailed;
+              error = e.code == 'http_404'
+                  ? s.takeOverUpdateServer
+                  : s.reason(e.message) ?? s.operationFailed;
             });
           }
         }

@@ -82,8 +82,11 @@ struct DetachedSessionWindow {
   void ApplyBackdrop(bool dark) {
     if (!hwnd) return;
     constexpr DWORD kUseImmersiveDarkMode = 20;
+    constexpr DWORD kCaptionColor = 35;
     constexpr DWORD kSystemBackdropType = 38;
     constexpr int kBackdropMainWindow = 2;
+    constexpr DWORD kColorDefault = 0xFFFFFFFF;
+    constexpr DWORD kColorNone = 0xFFFFFFFE;
     const BOOL dark_flag = dark ? TRUE : FALSE;
     ::DwmSetWindowAttribute(hwnd, kUseImmersiveDarkMode, &dark_flag, sizeof(dark_flag));
     if (WindowsBuild() >= 22621) {
@@ -91,6 +94,10 @@ struct DetachedSessionWindow {
       ::DwmExtendFrameIntoClientArea(hwnd, &margins);
       int type = kBackdropMainWindow;
       native_backdrop = SUCCEEDED(::DwmSetWindowAttribute(hwnd, kSystemBackdropType, &type, sizeof(type)));
+      // Hand the caption band back to Mica instead of the system accent
+      // color, keeping the default border color.
+      const DWORD caption = native_backdrop ? kColorNone : kColorDefault;
+      ::DwmSetWindowAttribute(hwnd, kCaptionColor, &caption, sizeof(caption));
     } else {
       native_backdrop = false;
     }

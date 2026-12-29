@@ -6,6 +6,8 @@
 import 'dart:io';
 import 'dart:isolate';
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, defaultTargetPlatform, kIsWeb, visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:openremote_native/diagnostic_io.dart';
@@ -16,6 +18,13 @@ import 'package:path_provider/path_provider.dart';
 
 import 'app_logger.dart';
 import 'export.dart';
+
+@visibleForTesting
+Future<String?> Function(
+  BuildContext context, {
+  required bool confirm,
+  String? stallSnapshot,
+})? debugExportDiagnosticLogsOverride;
 
 class ExportTile extends StatefulWidget {
   const ExportTile({super.key});
@@ -31,14 +40,34 @@ Future<int> _usage() async {
   );
 }
 
-Future<Bundle> _prepare() async {
-  final path = DiagnosticIO.instance.directory!;
-  final info = await PackageInfo.fromPlatform();
-  final details = await OpenRemoteNative.deviceDetails();
+Future<Bundle> _prepare({String? stallSnapshot}) async {
+  await DiagnosticIO.instance
+      .drain()
+      .timeout(const Duration(milliseconds: 500), onTimeout: () {});
+  final path = DiagnosticIO.instance.directory;
+  String version = 'unknown';
+  String build = 'unknown';
+  try {
+    final info = await PackageInfo.fromPlatform();
+    version = info.version;
+    build = info.buildNumber;
+  } on MissingPluginException {
+    // Optional metadata in test environments.
+  } on PlatformException {
+    // Optional metadata.
+  }
+  Map<String, Object?>? details;
+  try {
+    details = await OpenRemoteNative.deviceDetails();
+  } on MissingPluginException {
+    // Optional metadata in test environments.
+  } on PlatformException {
+    // Optional metadata.
+  }
   const commit = String.fromEnvironment('OPENREMOTE_GIT_COMMIT');
   final metadata = <String, Object>{
-    'version': info.version,
-    'build': info.buildNumber,
+    'version': version,
+    'build': build,
     'commit': RegExp(r'^[a-f0-9]{7,40}$').hasMatch(commit) ? commit : 'unknown',
     'os': Platform.operatingSystem,
     'osVersion':
@@ -58,8 +87,111 @@ Future<Bundle> _prepare() async {
     'uiFrameSummary': AppLogger.frames.summary(),
     'dropped': DiagnosticIO.instance.dropped,
   };
-  final snapshot = AppLogger.stall?.call();
+  final snapshot = stallSnapshot ?? AppLogger.stall?.call();
   return Isolate.run(() => buildBundle(path, metadata, snapshot));
+}
+
+/// Packages sanitized local logs (including any active stall snapshot) and
+/// shares them via the system share sheet on mobile or reveals the archive on
+/// desktop. Returns the exported file name, or `null` if cancelled.
+Future<String?> exportDiagnosticLogs(
+  BuildContext context, {
+  bool confirm = true,
+  String? stallSnapshot,
+}) async {
+  if (debugExportDiagnosticLogsOverride case final override?) {
+    return override(context, confirm: confirm, stallSnapshot: stallSnapshot);
+  }
+  final zh = Localizations.localeOf(context).languageCode == 'zh';
+  final title = zh ? '导出诊断日志' : 'Export diagnostic logs';
+  final mobile =
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS);
+  final bundle = await _prepare(stallSnapshot: stallSnapshot);
+  if (!context.mounted) return null;
+  if (confirm) {
+    final sizeLabel = bundle.bytes.length >= mib
+        ? '${(bundle.bytes.length / mib).toStringAsFixed(1)} MB'
+        : '${(bundle.bytes.length / 1024).toStringAsFixed(1)} KB';
+    final ok = await showOUDialog<bool>(
+      context,
+      builder: (ctx) => ORDialog(
+        width: 420,
+        title: title,
+        actions: [
+          ORButton(
+            label: zh ? '取消' : 'Cancel',
+            variant: ORButtonVariant.secondary,
+            onPressed: () => Navigator.pop(ctx),
+          ),
+          ORButton(
+            label: mobile ? (zh ? '分享' : 'Share') : (zh ? '保存' : 'Save'),
+            onPressed: () => Navigator.pop(ctx, true),
+          ),
+        ],
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              zh
+                  ? '只在本机打包，不包含画面、输入内容、账号与网络地址。'
+                  : 'Created locally. Excludes screen content, input, accounts and network addresses.',
+              style: ctx.or.text.body.copyWith(
+                color: ctx.or.colors.textSecondary,
+              ),
+            ),
+            const SizedBox(height: ORSpace.md),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 220),
+              child: SingleChildScrollView(
+                child: Text(
+                  ['$sizeLabel (${bundle.bytes.length} B)', ...bundle.names]
+                      .join('\n'),
+                  style: ctx.or.text.caption.copyWith(
+                    color: ctx.or.colors.textSecondary,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (ok != true) return null;
+  }
+  final stamp = DateTime.now()
+      .toIso8601String()
+      .substring(0, 19)
+      .replaceAll(RegExp('[-:]'), '')
+      .replaceFirst('T', '-');
+  final name = 'openremote-diag-$stamp.zip';
+  if (mobile) {
+    final android = defaultTargetPlatform == TargetPlatform.android;
+    final root = android
+        ? await getApplicationSupportDirectory()
+        : await getApplicationDocumentsDirectory();
+    final folder = await Directory('${root.path}/Transfers/Diagnostics')
+        .create(recursive: true);
+    final file = await File('${folder.path}/$name').writeAsBytes(bundle.bytes);
+    if (android) {
+      await const MethodChannel('openremote/session_window')
+          .invokeMethod<void>('shareTransferFile', file.path);
+    } else {
+      await const MethodChannel('openremote/downloads')
+          .invokeMethod<void>('share', {'location': file.path});
+    }
+  } else {
+    final folder =
+        await getDownloadsDirectory() ??
+        await getApplicationDocumentsDirectory();
+    await folder.create(recursive: true);
+    final file = await File('${folder.path}/$name').create(exclusive: true);
+    await file.writeAsBytes(bundle.bytes);
+    await OpenRemoteNative.revealInFileManager(file.path);
+  }
+  return name;
 }
 
 class _ExportTileState extends State<ExportTile> {
@@ -96,93 +228,15 @@ class _ExportTileState extends State<ExportTile> {
   Future<void> _export() async {
     setState(() => _busy = true);
     try {
-      final bundle = await _prepare();
-      if (!mounted) return;
-      final mobile = Platform.isAndroid || Platform.isIOS;
-      final sizeLabel = bundle.bytes.length >= mib
-          ? '${(bundle.bytes.length / mib).toStringAsFixed(1)} MB'
-          : '${(bundle.bytes.length / 1024).toStringAsFixed(1)} KB';
-      final ok = await showOUDialog<bool>(
-        context,
-        builder: (ctx) => ORDialog(
-          width: 420,
-          title: title,
-          actions: [
-            ORButton(
-              label: zh ? '取消' : 'Cancel',
-              variant: ORButtonVariant.secondary,
-              onPressed: () => Navigator.pop(ctx),
-            ),
-            ORButton(
-              label: mobile ? (zh ? '分享' : 'Share') : (zh ? '保存' : 'Save'),
-              onPressed: () => Navigator.pop(ctx, true),
-            ),
-          ],
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                zh
-                    ? '只在本机打包，不包含画面、输入内容、账号与网络地址。'
-                    : 'Created locally. Excludes screen content, input, accounts and network addresses.',
-                style: ctx.or.text.body.copyWith(
-                  color: ctx.or.colors.textSecondary,
-                ),
-              ),
-              const SizedBox(height: ORSpace.md),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxHeight: 220),
-                child: SingleChildScrollView(
-                  child: Text(
-                    ['$sizeLabel (${bundle.bytes.length} B)', ...bundle.names]
-                        .join('\n'),
-                    style: ctx.or.text.caption.copyWith(
-                      color: ctx.or.colors.textSecondary,
-                    ),
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-      );
-      if (ok != true) return;
-      final stamp = DateTime.now()
-          .toIso8601String()
-          .substring(0, 19)
-          .replaceAll(RegExp('[-:]'), '')
-          .replaceFirst('T', '-');
-      final name = 'openremote-diag-$stamp.zip';
-      if (mobile) {
-        final root = Platform.isAndroid
-            ? await getApplicationSupportDirectory()
-            : await getApplicationDocumentsDirectory();
-        final folder = await Directory('${root.path}/Transfers/Diagnostics')
-            .create(recursive: true);
-        final file = await File('${folder.path}/$name')
-            .writeAsBytes(bundle.bytes);
-        if (Platform.isAndroid) {
-          await const MethodChannel('openremote/session_window')
-              .invokeMethod<void>('shareTransferFile', file.path);
-        } else {
-          await const MethodChannel('openremote/downloads')
-              .invokeMethod<void>('share', {'location': file.path});
-        }
-      } else {
-        final folder =
-            await getDownloadsDirectory() ??
-            await getApplicationDocumentsDirectory();
-        await folder.create(recursive: true);
-        final file = await File('${folder.path}/$name').create(exclusive: true);
-        await file.writeAsBytes(bundle.bytes);
-        await OpenRemoteNative.revealInFileManager(file.path);
-        if (mounted) {
-          showOUToast(
-            context,
-            zh ? '已保存：$name' : 'Saved: $name',
-          );
-        }
+      final name = await exportDiagnosticLogs(context);
+      if (name != null &&
+          mounted &&
+          defaultTargetPlatform != TargetPlatform.android &&
+          defaultTargetPlatform != TargetPlatform.iOS) {
+        showOUToast(
+          context,
+          zh ? '已保存：$name' : 'Saved: $name',
+        );
       }
     } catch (_) {
       if (mounted) {

@@ -223,6 +223,20 @@ func (s *viewerSession) sendAWDLRisk(dc *webrtc.DataChannel) {
 	}
 }
 
+func (s *viewerSession) syncMediaPause() {
+	if !s.mediaPauseDirty || s.accepted.Mode == sigproto.ModeDisplay {
+		return
+	}
+	dc := s.channels["quality-v1"]
+	if dc == nil || dc.ReadyState() != webrtc.DataChannelStateOpen {
+		return
+	}
+	paused := s.mediaPaused
+	if body, err := json.Marshal(hostio.QualityMessage{Kind: hostio.MediaPause, Paused: &paused}); err == nil && dc.SendText(string(body)) == nil {
+		s.mediaPauseDirty = false
+	}
+}
+
 // Called with the active media lock held via onActive.
 func (s *viewerSession) handleQualityChannelMessage(dc *webrtc.DataChannel, message webrtc.DataChannelMessage) {
 	var reply hostio.QualityMessage
@@ -236,6 +250,10 @@ func (s *viewerSession) handleQualityChannelMessage(dc *webrtc.DataChannel, mess
 	case hostio.SecondDisplayViewOnly:
 		if s.accepted.Mode == sigproto.ModeDisplay && reply.ViewOnly != nil {
 			s.out.event(Event{Kind: reply.Kind, ViewOnly: reply.ViewOnly})
+		}
+	case hostio.SystemAudioUnavailable, hostio.SystemAudioRestored:
+		if s.accepted.Audio && s.accepted.Mode != sigproto.ModeDisplay {
+			s.out.event(Event{Kind: reply.Kind})
 		}
 	case "codec-track":
 		if hostio.ValidQualityID(reply.ID) && hostio.ValidCodecPreference(reply.Codec) && reply.Codec != hostio.CodecAuto {
@@ -260,19 +278,36 @@ func (s *viewerSession) handleQualityChannelMessage(dc *webrtc.DataChannel, mess
 			reply.Codecs[i].SoftwareDecode = slices.Contains(SoftwareCodecs, reply.Codecs[i].Codec)
 		}
 		s.out.event(Event{Kind: reply.Kind, ID: reply.ID, Error: reply.Error, ErrorCode: reply.ErrorCode, Codec: reply.Codec,
-			CodecPreference: hostio.JoinCodecChoice(reply.Preference, reply.PreferredBackend), Codecs: reply.Codecs, Encoder: displayText(reply.Encoder), Capture: displayText(reply.Capture)})
+			CodecPreference: hostio.JoinCodecChoice(reply.Preference, reply.PreferredBackend), Codecs: reply.Codecs,
+			Encoder: displayText(reply.Encoder), Capture: displayText(reply.Capture),
+			ColorDiagnostics: hostio.SanitizeColorDiagnostics(reply.ColorDiagnostics)})
+	case "stream-offer", "stream-options":
+		if reply.StreamCapsVersion != hostio.StreamCapsVersion || reply.Codec != hostio.CodecH265 ||
+			!hostio.ValidQualityID(reply.ID) || !hostio.ValidStreamModes(reply.StreamModes) || !hostio.ValidStreamBlocks(reply.StreamBlocks) {
+			return
+		}
+		if reply.Kind == "stream-offer" {
+			s.mediaOutput.streamOffer = reply.ID
+			s.mediaOutput.streamID = ""
+		} else {
+			if s.mediaOutput.streamOffer != reply.ID {
+				return
+			}
+			s.mediaOutput.streamID = reply.ID
+		}
+		s.out.event(Event{Kind: reply.Kind, StreamCapsVersion: reply.StreamCapsVersion, ID: reply.ID, Codec: reply.Codec, StreamModes: reply.StreamModes, StreamBlocks: reply.StreamBlocks})
 	case "capabilities":
 		if reply.Version == 1 {
 			if reply.MaxBitrate < hostio.MinVideoBitrate || reply.MaxBitrate > hostio.MaxVideoBitrate {
 				reply.MaxBitrate = 0
 			}
-			s.out.event(Event{Kind: "quality-ready", VideoFormat: reply.VideoFormat && hostio.ValidVideoState(reply), ExtendedSizes: reply.ExtendedSizes,
+			s.out.event(Event{Kind: "quality-ready", NativeTouch: reply.NativeTouch, VideoFormat: reply.VideoFormat && hostio.ValidVideoState(reply), ExtendedSizes: reply.ExtendedSizes,
 				LimitWidth: reply.LimitWidth, LimitHeight: reply.LimitHeight, Width: reply.Width, Height: reply.Height, FPS: reply.FPS,
 				Modes: reply.Modes, Mode: reply.Mode, Encoder: displayText(reply.Encoder), Capture: displayText(reply.Capture), MaxBitrate: reply.MaxBitrate,
 				EncoderBackend: hostio.ValidEncoderBackend(reply.EncoderBackend), EncoderFallback: reply.EncoderFallback,
 				EncoderFallbackReason: hostio.SanitizeTelemetryText(reply.EncoderFallbackReason, 120),
 				GPUName:               hostio.SanitizeTelemetryText(reply.GPUName, 128), GPUDriverVersion: hostio.SanitizeTelemetryText(reply.GPUDriverVersion, 64),
-				HostEnv: hostio.SanitizeHostEnv(reply.HostEnv)})
+				HostEnv: hostio.SanitizeHostEnv(reply.HostEnv), ColorDiagnostics: hostio.SanitizeColorDiagnostics(reply.ColorDiagnostics)})
 		}
 	case "video-adapted":
 		if hostio.ValidVideoState(reply) {
@@ -282,7 +317,10 @@ func (s *viewerSession) handleQualityChannelMessage(dc *webrtc.DataChannel, mess
 		}
 	case "video-applied", "video-error":
 		if len(reply.ID) > 0 && len(reply.ID) <= 48 && (reply.Kind == "video-error" || hostio.ValidVideoState(reply)) {
-			s.out.event(Event{Kind: reply.Kind, ID: reply.ID, Error: reply.Error, ErrorCode: reply.ErrorCode, Fatal: reply.Fatal, LimitWidth: reply.LimitWidth, LimitHeight: reply.LimitHeight, Width: reply.Width, Height: reply.Height, FPS: reply.FPS, Encoder: displayText(reply.Encoder), Capture: displayText(reply.Capture)})
+			if reply.ID == s.mediaOutput.streamTrial {
+				s.mediaOutput.streamTrial = ""
+			}
+			s.out.event(Event{Kind: reply.Kind, NativePixels: reply.NativePixels, ID: reply.ID, Error: reply.Error, ErrorCode: reply.ErrorCode, Fatal: reply.Fatal, LimitWidth: reply.LimitWidth, LimitHeight: reply.LimitHeight, Width: reply.Width, Height: reply.Height, FPS: reply.FPS, Encoder: displayText(reply.Encoder), Capture: displayText(reply.Capture)})
 			if reply.Kind == "video-error" && reply.Fatal {
 				receipt, _ := json.Marshal(hostio.QualityMessage{Kind: "video-fatal-received", ID: reply.ID})
 				_ = dc.SendText(string(receipt))
@@ -369,6 +407,13 @@ func (s *viewerSession) handleCommand(cmd Command, ok bool) bool {
 		return false
 	case "multiscreen-set":
 		s.setMultiScreen(cmd.Enabled)
+		return false
+	case hostio.MediaPause:
+		if s.accepted.Mode != sigproto.ModeDisplay && s.mediaPaused != cmd.Paused {
+			s.mediaPaused = cmd.Paused
+			s.mediaPauseDirty = true
+			s.syncMediaPause()
+		}
 		return false
 	case "window-list-request", "window-open", "window-close", "window-resize", "window-focus", "window-keyframe", "window-main-pause":
 		s.handleWindowCommand(cmd)
@@ -485,8 +530,33 @@ func (s *viewerSession) handleCommand(cmd Command, ok bool) bool {
 			}
 		}
 		s.out.event(Event{Kind: "codec-error", ID: cmd.ID, Error: "无法发送编码切换请求"})
+	case "stream-answer", "video-presented":
+		s.mediaOutput.withActive(s.pc, func() {
+			if cmd.Kind == "stream-answer" && cmd.ID != s.mediaOutput.streamOffer || cmd.Kind == "video-presented" && cmd.ID != s.mediaOutput.streamTrial {
+				return
+			}
+			request := hostio.QualityMessage{Kind: cmd.Kind, ID: cmd.ID, StreamCapsVersion: hostio.StreamCapsVersion, Codec: hostio.CodecH265, StreamModes: cmd.StreamModes, Width: cmd.Width, Height: cmd.Height}
+			if dc := s.channels["quality-v1"]; dc != nil && hostio.ValidStreamControl(request) {
+				if data, err := json.Marshal(request); err == nil {
+					_ = dc.SendText(string(data))
+				}
+			}
+		})
 	case "video-format-set":
-		request := hostio.QualityMessage{Kind: "set-video", ID: cmd.ID, LimitWidth: cmd.LimitWidth, LimitHeight: cmd.LimitHeight, FPS: cmd.FPS, FixedSize: cmd.FixedSize}
+		var streamID string
+		if cmd.NativePixels {
+			s.mediaOutput.withActive(s.pc, func() {
+				streamID = s.mediaOutput.streamID
+				if streamID != "" {
+					s.mediaOutput.streamTrial = cmd.ID
+				}
+			})
+			if streamID == "" {
+				s.out.event(Event{Kind: "video-error", ID: cmd.ID, Error: "主被控尚未协商此分辨率"})
+				return false
+			}
+		}
+		request := hostio.QualityMessage{Kind: "set-video", NativePixels: cmd.NativePixels, StreamID: streamID, ID: cmd.ID, LimitWidth: cmd.LimitWidth, LimitHeight: cmd.LimitHeight, FPS: cmd.FPS, FixedSize: cmd.FixedSize}
 		if dc := s.channels["quality-v1"]; dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen && hostio.ValidVideoFormat(request) {
 			if body, e := json.Marshal(request); e == nil && dc.SendText(string(body)) == nil {
 				return false
@@ -515,7 +585,7 @@ func (s *viewerSession) handleCommand(cmd Command, ok bool) bool {
 		}
 		s.out.event(Event{Kind: "mode-error", ID: cmd.ID, Error: "无法切换分辨率"})
 	case "quality-set":
-		request := hostio.QualityMessage{Kind: "set", ID: cmd.ID, Bitrate: cmd.Bitrate}
+		request := hostio.QualityMessage{Kind: "set", ID: cmd.ID, Bitrate: cmd.Bitrate, AutoBitrate: cmd.AutoBitrate}
 		if dc := s.channels["quality-v1"]; dc != nil && dc.ReadyState() == webrtc.DataChannelStateOpen && hostio.ValidQualityRequest(request) {
 			if body, err := json.Marshal(request); err == nil && dc.SendText(string(body)) == nil {
 				return false
@@ -605,12 +675,12 @@ func (s *viewerSession) forwardInput(raw json.RawMessage) {
 		d.ChannelDown++
 		return
 	}
-	if (input.IsMotion() || display && input.Kind == "wheel") && dc.BufferedAmount() >= 16000 {
+	if (input.IsMotion() || input.IsTouchMoveOnly() || display && input.Kind == "wheel") && dc.BufferedAmount() >= 16000 {
 		d.Backlog++
 		return
 	}
 	body, err := hostio.EncodeInput(input)
-	if err != nil || dc.SendText(string(body)) != nil {
+	if err != nil || len(body) > 384 || dc.SendText(string(body)) != nil {
 		d.SendFailed++
 		return
 	}

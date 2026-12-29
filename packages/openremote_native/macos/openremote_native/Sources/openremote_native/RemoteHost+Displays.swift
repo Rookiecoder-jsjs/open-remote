@@ -295,6 +295,10 @@ extension RemoteHostSession {
             "encoder": capture.encoderName, "capture": "ScreenCaptureKit",
           ]
             .merging(self.modeState(capture.display)) { $1 })
+        self.writer.sendJSON([
+          "kind": "color-diagnostics",
+          "colorDiagnostics": RemoteColorDiagnostics.host(displayID: capture.display),
+        ])
         capture.requestKeyframe()
         done()
       }

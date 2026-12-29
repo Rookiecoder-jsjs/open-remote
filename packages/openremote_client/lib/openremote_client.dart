@@ -85,6 +85,8 @@ abstract class _OpenRemoteClientBase {
     void Function(bool online)? onState,
     void Function()? onDevicesChanged,
     void Function()? onNotificationsChanged,
+    Future<String> Function(String id, String mode, String name, String platform)? onTakeover,
+    void Function(String id)? onTakeoverEnded,
     Future<List<QuickLaunchApp>> Function()? onListApps,
     List<Map<String, Object>>? wakeInterfaces,
     Future<List<Map<String, Object>>?> Function()? refreshWakeInterfaces,
@@ -145,6 +147,9 @@ abstract class _OpenRemoteClientBase {
       onNotificationsChanged == null ? null : () {
         if (_generation == generation) onNotificationsChanged();
       },
+      onTakeover == null ? null : (id, mode, name, platform) =>
+          _generation == generation ? onTakeover(id, mode, name, platform) : Future.value('deny'),
+      onTakeoverEnded,
     );
   }
 

@@ -74,7 +74,7 @@ FFMPEG_DIR="$PWD/.build/linux-ffmpeg/out" ./scripts/package-linux-app.sh
 
 ## 网页与测试
 
-Docker 部署请参考[可选的网页客户端](../README.zh-CN.md#可选的网页客户端)。本地调试时，完成通用准备后运行 `./scripts/build-web.sh`，再从仓库根目录执行以下命令，打开 <http://127.0.0.1:8080/>。
+Docker 部署请参考[可选的网页客户端](SELF_HOSTING.zh-CN.md#可选的网页客户端)。本地调试时，完成通用准备后运行 `./scripts/build-web.sh`，再从仓库根目录执行以下命令，打开 <http://127.0.0.1:8080/>。
 
 ```sh
 go run ./cmd/open-remote signal -account-dir .build/accounts -flutter-web-dir "$PWD/.build/web"

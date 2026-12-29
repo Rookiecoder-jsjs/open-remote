@@ -102,6 +102,62 @@ type Approval struct {
 	VideoEncoder string   `json:"videoEncoder,omitempty"`
 }
 
+const (
+	MaxTouchContacts = 10
+	MaxTouchID       = 63
+	MaxTouchCoord    = 65535
+
+	TouchPhaseDown   = 1
+	TouchPhaseMove   = 2
+	TouchPhaseUp     = 3
+	TouchPhaseCancel = 4
+)
+
+// TouchPoints stores up to MaxTouchContacts flat [id, phase, x, y] tuples in a
+// fixed-size comparable value so hostio.Input remains comparable with ==.
+type TouchPoints struct {
+	Count uint8
+	Data  [MaxTouchContacts * 4]int32
+}
+
+func MakeTouchPoints(values ...int) TouchPoints {
+	var tp TouchPoints
+	limit := min(len(values), len(tp.Data))
+	tp.Count = uint8(limit)
+	for i := 0; i < limit; i++ {
+		tp.Data[i] = int32(values[i])
+	}
+	return tp
+}
+
+func (t TouchPoints) IsZero() bool  { return t.Count == 0 }
+func (t TouchPoints) Len() int      { return int(t.Count) }
+func (t TouchPoints) Contacts() int { return int(t.Count) / 4 }
+
+func (t TouchPoints) MarshalJSON() ([]byte, error) {
+	if t.Count == 0 {
+		return []byte("[]"), nil
+	}
+	return json.Marshal(t.Data[:t.Count])
+}
+
+func (t *TouchPoints) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		*t = TouchPoints{}
+		return nil
+	}
+	var values []int32
+	if err := json.Unmarshal(data, &values); err != nil {
+		return err
+	}
+	if len(values) > len(t.Data) {
+		return errors.New("too many touch elements")
+	}
+	*t = TouchPoints{Count: uint8(len(values))}
+	copy(t.Data[:], values)
+	return nil
+}
+
 // Input is a user gesture in the viewer. Native hosts map browser key names to platform key codes.
 type Input struct {
 	Kind         string  `json:"kind"`
@@ -121,6 +177,12 @@ type Input struct {
 	MultiScreenEpoch uint32 `json:"multiScreenEpoch,omitempty"`
 	TargetWindow     uint64 `json:"targetWindow,omitempty"`
 	WindowEpoch      uint32 `json:"windowEpoch,omitempty"`
+
+	// Compact multi-touch frame (kind == "touch"): flat [id, phase, x, y, ...]
+	// tuples (up to 10 contacts) keeping the encoded packet strictly <= 384 bytes
+	// even with max-length epochs and target metadata.
+	Touch       TouchPoints `json:"t,omitzero"`
+	TouchCancel bool        `json:"tc,omitempty"`
 }
 
 // ForSecondDisplay permits only gestures anchored to the captured display.
@@ -131,6 +193,68 @@ func (input Input) ForSecondDisplay() bool {
 
 func (input Input) IsMotion() bool {
 	return input.Kind == "move" || input.Kind == "move-relative"
+}
+
+// IsTouchEnd reports whether this touch frame cancels all touches or ends at
+// least one active contact (up/cancel), so transport rate limits never drop it.
+func (input Input) IsTouchEnd() bool {
+	if input.Kind != "touch" {
+		return false
+	}
+	if input.TouchCancel {
+		return true
+	}
+	for i := 1; i < int(input.Touch.Count); i += 4 {
+		if input.Touch.Data[i] == TouchPhaseUp || input.Touch.Data[i] == TouchPhaseCancel {
+			return true
+		}
+	}
+	return false
+}
+
+// IsTouchMoveOnly reports whether this touch frame carries only contact motion
+// updates (no down/up/cancel transitions), so extreme send backlogs can shed it
+// without corrupting active contact lifecycles.
+func (input Input) IsTouchMoveOnly() bool {
+	n := int(input.Touch.Count)
+	if input.Kind != "touch" || input.TouchCancel || n == 0 || n%4 != 0 {
+		return false
+	}
+	for i := 1; i < n; i += 4 {
+		if input.Touch.Data[i] != TouchPhaseMove {
+			return false
+		}
+	}
+	return true
+}
+
+func validTouchInput(input Input) bool {
+	if input.AtPointer {
+		return false
+	}
+	n := int(input.Touch.Count)
+	if input.TouchCancel {
+		return n == 0
+	}
+	if n < 4 || n%4 != 0 || n/4 > MaxTouchContacts {
+		return false
+	}
+	var seen uint64
+	for i := 0; i < n; i += 4 {
+		id, phase, x, y := int(input.Touch.Data[i]), int(input.Touch.Data[i+1]), int(input.Touch.Data[i+2]), int(input.Touch.Data[i+3])
+		if id < 0 || id > MaxTouchID ||
+			phase < TouchPhaseDown || phase > TouchPhaseCancel ||
+			x < 0 || x > MaxTouchCoord ||
+			y < 0 || y > MaxTouchCoord {
+			return false
+		}
+		bit := uint64(1) << uint(id)
+		if seen&bit != 0 {
+			return false
+		}
+		seen |= bit
+	}
+	return true
 }
 
 func ParseInput(data []byte) (Input, bool) {
@@ -157,13 +281,15 @@ func ParseInput(data []byte) (Input, bool) {
 	validDelta := input.DX >= -1200 && input.DX <= 1200 && input.DY >= -1200 && input.DY <= 1200
 	switch input.Kind {
 	case "move-relative":
-		return input, validDelta && (input.DX != 0 || input.DY != 0)
+		return input, input.TargetDisplay == "" && input.TargetWindow == 0 && validDelta && (input.DX != 0 || input.DY != 0)
 	case "move":
 		return input, validPosition
 	case "click":
 		return input, validPosition && input.Button >= 0 && input.Button <= 4
 	case "wheel":
 		return input, validPosition && validDelta
+	case "touch":
+		return input, validTouchInput(input)
 	case "key":
 		return input, len(input.Key) > 0 && len(input.Key) <= 24
 	case "text":

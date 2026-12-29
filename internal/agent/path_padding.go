@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/pepedd864/open-remote/internal/agent/gcc"
+	"github.com/pepedd864/open-remote/internal/hostio"
 	"github.com/pion/interceptor"
 	"github.com/pion/rtp"
 )
@@ -16,7 +17,7 @@ import (
 // Padding uses the active video sequence space and the same TWCC writer as
 // media. Save the entire train's cost first, without charging the next GOP
 // or granting a faster media rate. Audio and repairs keep priority.
-const probePadBytes = 240
+const probePadBytes = hostio.VideoProbePaddingBytes
 const probePadCost = 12 + probePadBytes + senderPacketExtra
 
 type pathPadding struct {
@@ -75,7 +76,7 @@ func (p *senderPacer) takePadding(now time.Time, retry *time.Duration) (senderPa
 		q.last = now
 		q.rate = offer
 		durationMS := 12
-		maxCount := 384
+		maxCount := hostio.VideoProbeMaxPackets
 		if gentleRelay {
 			if p.rate < 2_000_000 {
 				durationMS = 20
@@ -124,7 +125,18 @@ func (p *senderPacer) takePadding(now time.Time, retry *time.Duration) (senderPa
 		q.count, q.sent = 0, 0
 		return senderPacket{}, false
 	}
+	// Prepayment covers the pacing clock only. Abort a probe that would
+	// borrow from the user's next frame or distort its packet spacing.
+	if !p.videoLimit.take(now, float64(q.header.MarshalSize()+probePadBytes+senderPacketExtra)) {
+		q.count, q.sent = 0, 0
+		return senderPacket{}, false
+	}
 	h := q.header
+	// Admission can already describe the NEXT picture, even midway
+	// through a train. Keep padding attached to the last wire marker.
+	if q.stream.markerValid && q.stream.markerType == h.PayloadType {
+		h.Timestamp = q.stream.lastMarker
+	}
 	h.SequenceNumber = q.stream.next
 	q.stream.next++
 	q.sent++

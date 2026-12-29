@@ -71,8 +71,10 @@ type videoAssembler struct {
 	now       time.Time
 	assembled func(time.Duration)
 	timedEmit func([]byte, time.Time) bool
+	buffers   frameBuffers
 	hevc      bool // H.265 payloads (RFC 7798).
 	av1       bool
+	probe     probeBoundary
 }
 
 type videoFrame struct {
@@ -83,6 +85,7 @@ type videoFrame struct {
 	data                        []byte
 	h264                        codecs.H264Packet
 	h265                        codecs.H265Depacketizer
+	hevcFU                      hevcFragments
 	av1                         codecs.AV1Depacketizer
 }
 
@@ -90,11 +93,17 @@ type videoFrame struct {
 // fence output by peer before an assembled frame reaches the renderer.
 // [assembled] (optional) gets each emitted frame's first-packet-to-complete time.
 func receiveVideoFrames(pc *webrtc.PeerConnection, track *webrtc.TrackRemote, emit func([]byte, time.Time), assembled func(time.Duration)) {
+	receiveWithBuffers(pc, track, emit, assembled, nil)
+}
+
+// Only the synchronous main H.26x output opts into buffer reuse. Other
+// consumers, including LabReceiver, can retain the slices they are passed.
+func receiveWithBuffers(pc *webrtc.PeerConnection, track *webrtc.TrackRemote, emit func([]byte, time.Time), assembled func(time.Duration), buffers frameBuffers) {
 	mime := track.Codec().MimeType
-	output := newFrameQueue(emit)
+	output := newFrameQueue(buffers.recycleAfter(emit))
 	defer output.close()
 	a := videoAssembler{
-		pending: make(map[uint16]*rtp.Packet), assembled: assembled,
+		pending: make(map[uint16]*rtp.Packet), assembled: assembled, buffers: buffers,
 		timedEmit: func(data []byte, first time.Time) bool {
 			return output.push(time.Now(), data, first)
 		},
@@ -105,17 +114,20 @@ func receiveVideoFrames(pc *webrtc.PeerConnection, track *webrtc.TrackRemote, em
 		attrs interceptor.Attributes
 		mime  string
 		err   error
+		end   *videoReadBlock
 	}
+	var reads videoReads
+	reads.free = make(chan *videoReadBlock, videoCachedBlocks)
 	rtpCh := make(chan rtpReadResult, 64)
 	go func() {
 		defer close(rtpCh)
 		for {
-			pkt, attrs, err := track.ReadRTP()
+			pkt, attrs, end, err := reads.read(track)
 			var pktMime string
 			if err == nil {
 				pktMime = track.Codec().MimeType
 			}
-			rtpCh <- rtpReadResult{pkt: pkt, attrs: attrs, mime: pktMime, err: err}
+			rtpCh <- rtpReadResult{pkt: pkt, attrs: attrs, mime: pktMime, err: err, end: end}
 			if err != nil {
 				return
 			}
@@ -173,12 +185,14 @@ func receiveVideoFrames(pc *webrtc.PeerConnection, track *webrtc.TrackRemote, em
 		}
 		var now time.Time
 		wasNeedIDR := a.needIDR
+		var end *videoReadBlock
 		select {
 		case res, ok := <-rtpCh:
 			if !ok || res.err != nil {
 				return
 			}
 			now = time.Now()
+			end = res.end
 			receivedPackets++
 			if res.pkt.PayloadType != payloadType {
 				nextMime := res.mime
@@ -225,6 +239,7 @@ func receiveVideoFrames(pc *webrtc.PeerConnection, track *webrtc.TrackRemote, em
 				a.expire(now, nil)
 			}
 		}
+		reads.consumed(end, &a)
 		if a.started {
 			gaps.pruneBefore(a.next)
 		}
@@ -291,13 +306,19 @@ func (a *videoAssembler) reorderWindow() int {
 	return w
 }
 
+func (a *videoAssembler) repairingKeyframe() bool {
+	if !a.frame.active || a.frame.discard {
+		return false
+	}
+	return a.isKeyframe(a.frame.data) || len(a.pending) != 0 && a.frame.awaitingIRAP()
+}
+
 func (a *videoAssembler) gapWait() time.Duration {
-	// strategy: V2
 	wait := a.wait
 	if wait == 0 {
 		wait = videoReorderWait
 	}
-	if a.needIDR && (len(a.pending) >= keyframeBurstPacketCount || (a.frame.active && !a.frame.discard && a.isKeyframe(a.frame.data))) {
+	if a.needIDR && (len(a.pending) >= keyframeBurstPacketCount || a.repairingKeyframe()) {
 		return min(maxVideoReorderWait, max(wait, keyframeReorderWait))
 	}
 	return wait
@@ -313,6 +334,10 @@ func (a *videoAssembler) push(packet *rtp.Packet, now time.Time, emit func([]byt
 		if len(a.pending) == 0 {
 			a.next = seq
 		}
+	}
+	if seq != a.next && a.insideProbeTrain(packet) {
+		// After drain, pruneBefore cancels the NACKs for this gap.
+		a.next = seq
 	}
 	distance := int(int16(seq - a.next))
 	window := a.reorderWindow()
@@ -354,7 +379,6 @@ func (a *videoAssembler) push(packet *rtp.Packet, now time.Time, emit func([]byt
 // The older pictures cannot be shown without a reference, yet each of their
 // gaps would hold the keyframe back for another reorder wait.
 func (a *videoAssembler) skipToKeyframe(packet *rtp.Packet) {
-	// strategy: V3
 	same := func(seq uint16) bool {
 		p := a.pending[seq]
 		return p != nil && p.Timestamp == packet.Timestamp
@@ -403,6 +427,9 @@ func (a *videoAssembler) drain(now time.Time, emit func([]byte)) {
 		delete(a.arrivals, a.next)
 		a.next++
 		a.consume(packet, arrived, emit)
+		if len(packet.Payload) == 0 && a.probe.valid && len(a.pending) != 0 && a.pending[a.next] == nil {
+			a.advanceQueuedProbe()
+		}
 	}
 	if a.next != before {
 		a.tailStalled = false
@@ -418,7 +445,15 @@ func (a *videoAssembler) arm(now time.Time, advanced bool) {
 	}
 	if advanced || a.due.IsZero() {
 		a.gapStart = now
-		a.due = now.Add(a.gapWait())
+		// NACKs for the next hole started while the previous one was
+		// blocking drain. Once the reference is lost, count that wait
+		// once. Keep a full wait for a key being repaired or a late tail.
+		if advanced && a.needIDR && len(a.pending) > 0 && !a.repairingKeyframe() {
+			if seen := a.arrivals[a.nearestPending().SequenceNumber]; !seen.IsZero() && seen.Before(now) {
+				a.gapStart = seen
+			}
+		}
+		a.due = a.gapStart.Add(a.gapWait())
 		return
 	}
 	if !a.gapStart.IsZero() {
@@ -486,6 +521,9 @@ func (a *videoAssembler) markLoss(timestamp uint32) {
 
 func (a *videoAssembler) consume(packet *rtp.Packet, arrived time.Time, emit func([]byte)) {
 	if len(packet.Payload) == 0 { // RTP padding still advances the sequence.
+		if !a.probe.contains(packet) {
+			a.probe.valid = false
+		}
 		return
 	}
 	frame := &a.frame
@@ -493,7 +531,10 @@ func (a *videoAssembler) consume(packet *rtp.Packet, arrived time.Time, emit fun
 		if frame.active && !frame.discard {
 			a.needIDR = true
 		}
-		*frame = videoFrame{active: true, timestamp: packet.Timestamp, first: arrived}
+		*frame = videoFrame{active: true, timestamp: packet.Timestamp, first: arrived, data: a.buffers.take()}
+		if a.hevc && a.buffers != nil {
+			frame.hevcFU.parts = frame.hevcFU.small[:0]
+		}
 	} else if !arrived.IsZero() && (frame.first.IsZero() || arrived.Before(frame.first)) {
 		frame.first = arrived
 	}
@@ -510,6 +551,7 @@ func (a *videoAssembler) consume(packet *rtp.Packet, arrived time.Time, emit fun
 		// A rejected AU also cleared its predecessors from the decoder queue.
 		// Close the reference gate before drain can consume another buffered AU.
 		a.needIDR = a.timedEmit != nil && !a.timedEmit(frame.data, frame.first)
+		a.probe = probeBoundary{valid: !a.needIDR, ssrc: packet.SSRC, timestamp: packet.Timestamp, marker: packet.SequenceNumber, payloadType: packet.PayloadType}
 		if a.timedEmit == nil && emit != nil {
 			emit(frame.data)
 		}
@@ -589,6 +631,11 @@ func (f *videoFrame) append(payload []byte, hevc bool) bool {
 	fu, header := payload[0]&31 == 28, 1
 	if hevc {
 		fu, header = len(payload) >= 2 && payload[0]>>1&0x3F == 49, 2
+		// PACI can carry its own fragments. Keep that entire access unit
+		// on one depacketizer if an extension has been encountered.
+		if payload[0]>>1&0x3F == 50 {
+			f.hevcFU.paci = true
+		}
 	}
 	if fu {
 		if len(payload) < header+2 {
@@ -599,6 +646,9 @@ func (f *videoFrame) append(payload []byte, hevc bool) bool {
 			return false
 		}
 		f.fragmented = !end
+		if hevc && !f.hevcFU.paci {
+			return f.appendHEVCFragment(payload, end)
+		}
 	} else if f.fragmented {
 		return false
 	}
@@ -648,7 +698,9 @@ func receive(pc *webrtc.PeerConnection, track *webrtc.TrackRemote, output *route
 				return
 			}
 		}
-		receiveVideoFrames(pc, track, func(data []byte, first time.Time) { output.videoForCodec(pc, codec, data, first) }, output.noteAssemble)
+		receiveWithBuffers(pc, track, func(data []byte, first time.Time) {
+			output.videoForCodec(pc, codec, data, first)
+		}, output.noteAssemble, newFrameBuffers())
 	case webrtc.MimeTypeAV1:
 		var format [8]byte
 		receiveVideoFrames(pc, track, func(data []byte, first time.Time) {

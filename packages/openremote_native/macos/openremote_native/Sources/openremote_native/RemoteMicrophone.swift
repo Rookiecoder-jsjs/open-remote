@@ -161,6 +161,8 @@ enum RemoteMicrophoneDevice {
 enum RemoteMicrophoneSetup {
   enum Failure: String, Error {
     case installFailed = "virtual-device-install-failed"
+    case downloadTimeout = "mic-download-timeout"
+    case downloadFailed = "mic-download-network"
     case cancelled = "virtual-device-install-cancelled"
     case restartRequired = "virtual-device-restart-required"
   }
@@ -179,13 +181,15 @@ enum RemoteMicrophoneSetup {
     return driverOnDisk ? Failure.restartRequired.rawValue : "no-virtual-device"
   }
 
-  static func prepare() async throws -> AudioDeviceID {
+  @MainActor
+  static func prepare(onInstall: () -> Void = {}) async throws -> AudioDeviceID {
     if let device = RemoteMicrophoneDevice.blackHole() { return device }
     if driverOnDisk { throw Failure.restartRequired }
 
-    let deadline = ProcessInfo.processInfo.systemUptime + 120
     let package = try await verifiedPackage()
     try Task.checkCancellation()
+    onInstall()
+    let deadline = ProcessInfo.processInfo.systemUptime + 120
     let installer = try await NSWorkspace.shared.open(
       [package], withApplicationAt: URL(fileURLWithPath: "/System/Library/CoreServices/Installer.app"),
       configuration: NSWorkspace.OpenConfiguration())
@@ -207,6 +211,15 @@ enum RemoteMicrophoneSetup {
     throw driverOnDisk ? Failure.restartRequired : Failure.cancelled
   }
 
+  static func downloadConfiguration() -> URLSessionConfiguration {
+    // Keep the system proxy policy, including PAC and bypass rules. No proxy
+    // override or changes to the app's remote connections.
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.timeoutIntervalForRequest = 25
+    configuration.timeoutIntervalForResource = 180
+    return configuration
+  }
+
   private static func verifiedPackage() async throws -> URL {
     let caches = try FileManager.default.url(for: .cachesDirectory, in: .userDomainMask,
       appropriateFor: nil, create: true)
@@ -215,13 +228,17 @@ enum RemoteMicrophoneSetup {
     let package = folder.appendingPathComponent(packageName)
     if verifiedData(at: package) != nil { return package }
 
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.timeoutIntervalForRequest = 15
-    configuration.timeoutIntervalForResource = 25
-    let session = URLSession(configuration: configuration)
+    let session = URLSession(configuration: downloadConfiguration())
     defer { session.finishTasksAndInvalidate() }
     let url = URL(string: "https://existential.audio/downloads/\(packageName)")!
-    let (download, response) = try await session.download(from: url)
+    let download: URL
+    let response: URLResponse
+    do {
+      (download, response) = try await session.download(from: url)
+    } catch let error as URLError {
+      if error.code == .cancelled { throw Failure.cancelled }
+      throw error.code == .timedOut ? Failure.downloadTimeout : Failure.downloadFailed
+    }
     defer { try? FileManager.default.removeItem(at: download) }
     guard (response as? HTTPURLResponse)?.statusCode == 200, let data = verifiedData(at: download)
     else { throw Failure.installFailed }

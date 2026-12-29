@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSignedChecksum(t *testing.T) {
@@ -56,5 +57,69 @@ func TestSignedChecksum(t *testing.T) {
 	}
 	if feedLists(signed, feedKey, "0.4.0", digest) {
 		t.Error("accepted a feed signed with another key")
+	}
+}
+
+func TestFetchSignedFeedSelectsHighestValidSerial(t *testing.T) {
+	public, private, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, otherPrivate, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := base64.StdEncoding.EncodeToString(public)
+	sign := func(payload string, signer ed25519.PrivateKey) []byte {
+		data, err := json.Marshal(map[string]any{
+			"payload":   payload,
+			"signature": ed25519.Sign(signer, []byte(payload)),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+
+	older := sign(`{"serial":4,"pages":["http://plain.example/{tag}","https://cnb.example/releases/tag/{tag}"],"releases":[{"tag_name":"v0.4.0"}]}`, private)
+	newer := sign(`{"serial":7,"pages":["https://cnb.example/releases/tag/{tag}"],"releases":[{"tag_name":"v0.4.1","body":"notes"}]}`, private)
+	forged := sign(`{"serial":99,"pages":["https://evil.example/{tag}"],"releases":[{"tag_name":"v9.9.9"}]}`, otherPrivate)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/older":
+			w.Write(older)
+		case "/newer":
+			w.Write(newer)
+		case "/forged":
+			w.Write(forged)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	feed, err := FetchSignedFeed(
+		context.Background(),
+		server.Client(),
+		[]string{server.URL + "/missing", server.URL + "/older", server.URL + "/forged", server.URL + "/newer"},
+		key,
+		150*time.Millisecond,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if feed.Serial != 7 || len(feed.Releases) != 1 || feed.Releases[0].TagName != "v0.4.1" {
+		t.Fatalf("unexpected feed: %+v", feed)
+	}
+	if len(feed.Pages) != 1 || feed.Pages[0] != "https://cnb.example/releases/tag/{tag}" {
+		t.Fatalf("unexpected pages: %+v", feed.Pages)
+	}
+	parsedOlder, err := ParseSignedFeed(older, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(parsedOlder.Pages) != 1 || parsedOlder.Pages[0] != "https://cnb.example/releases/tag/{tag}" {
+		t.Fatalf("expected non-https page filtered out, got %+v", parsedOlder.Pages)
 	}
 }

@@ -6,18 +6,28 @@
 part of 'phone_session.dart';
 
 /// Computes the viewport insets to avoid physical screen cutouts (Dynamic Island,
-/// notch, punch-hole) on left, right, and top edges. Bottom home-indicator /
-/// gesture-bar insets are excluded so iPad and landscape phones never gain extra
-/// blank bottom space, while portrait bottom cutouts are cleared by the bottom
-/// dock's [SafeArea]. Returns [EdgeInsets.zero] when [avoidObstructions] is off.
+/// notch, punch-hole) on left, right, and top edges. When [physicalCutout] is
+/// provided (iOS single-side cutout query), only the actual cutout side is
+/// inset so the opposite rounded edge is never wasted. Bottom home-indicator /
+/// gesture-bar insets are excluded. Returns [EdgeInsets.zero] when
+/// [avoidObstructions] is off.
 @visibleForTesting
 EdgeInsets sessionObstructionInsets({
   required EdgeInsets padding,
   required EdgeInsets viewPadding,
   required bool landscape,
   required bool avoidObstructions,
+  EdgeInsets? physicalCutout,
 }) {
   if (!avoidObstructions) return EdgeInsets.zero;
+  if (physicalCutout != null) {
+    return EdgeInsets.fromLTRB(
+      physicalCutout.left,
+      physicalCutout.top,
+      physicalCutout.right,
+      0,
+    );
+  }
   final left = math.max(viewPadding.left, padding.left);
   final right = math.max(viewPadding.right, padding.right);
   final top = math.max(viewPadding.top, padding.top);
@@ -47,16 +57,41 @@ extension _SessionStage on _PhoneSessionPageState {
       math.max(viewPad.right, pad.right),
       math.max(viewPad.bottom, pad.bottom),
     );
+    final physicalSafe = _iosPhysicalCutout;
     final viewportInset = sessionObstructionInsets(
       padding: pad,
       viewPadding: viewPad,
       landscape: landscape,
       avoidObstructions: _m.avoidObstructions,
+      physicalCutout: physicalSafe,
     );
-    // Keep landscape right dock and side panel inside the right safe area so
-    // notches, Dynamic Island and punch-holes never cover interactive buttons.
-    final dockRight = landscape ? rawSafe.right : 0.0;
-    final dockTop = landscape ? rawSafe.top : 0.0;
+    // Keep landscape right dock and side panel clear of any right-side cutout;
+    // when the physical cutout is on the opposite side, flush the edge-docked
+    // bar directly to 0.0 just like Android.
+    final effectiveLeftSafe =
+        physicalSafe != null ? physicalSafe.left : rawSafe.left;
+    final effectiveTopSafe =
+        physicalSafe != null
+            ? (landscape ? 0.0 : physicalSafe.top)
+            : (landscape ? 0.0 : rawSafe.top);
+    final effectiveRightSafe =
+        physicalSafe != null ? physicalSafe.right : rawSafe.right;
+    final dockRight = landscape ? effectiveRightSafe : 0.0;
+    final dockTop = landscape ? effectiveTopSafe : 0.0;
+    // Floating top-corner UI (editor bar, notices) needs ~20 pt horizontal
+    // corner clearance on curved-corner phones in landscape while edge-docked
+    // chrome (right dock, left vk-pill) stays flush at 0.0 on the non-cutout
+    // side. Keep the translucent stats HUD tightly tucked into the top-left
+    // corner (flush with any left physical cutout, 12 pt on curved landscape
+    // non-cutout side, 4 pt on portrait / flat screens).
+    final hasSideCutout = rawSafe.left > 0 || rawSafe.right > 0;
+    final cornerSafe = landscape && hasSideCutout ? 20.0 : 0.0;
+    final statsInset = EdgeInsets.only(
+      left: effectiveLeftSafe > 0
+          ? effectiveLeftSafe
+          : (landscape && hasSideCutout ? 12.0 : ORSpace.xs),
+      top: effectiveTopSafe + ORSpace.xs,
+    );
     final keyboardInset = media.viewInsets.bottom;
     final controlsEnabled = _controlAllowed;
     final showShortcutKeys = controlsEnabled && _keyboardFocus.hasFocus && keyboardInset > 0;
@@ -159,15 +194,33 @@ extension _SessionStage on _PhoneSessionPageState {
           context,
           viewportInset: viewportInset,
           overlayInset: EdgeInsets.fromLTRB(
-            rawSafe.left,
-            rawSafe.top,
-            landscape ? sideRight : rawSafe.right,
+            math.max(effectiveLeftSafe, cornerSafe),
+            effectiveTopSafe,
+            landscape
+                ? math.max(sideRight, cornerSafe)
+                : math.max(effectiveRightSafe, cornerSafe),
             0,
           ),
+          statsInset: statsInset,
           keysInset: landscape
-              ? EdgeInsets.fromLTRB(rawSafe.left, rawSafe.top, dockRight + dockWidth, 0)
-              : EdgeInsets.fromLTRB(rawSafe.left, rawSafe.top, rawSafe.right, 0),
-          handleInset: EdgeInsets.fromLTRB(rawSafe.left, rawSafe.top, dockRight, 0),
+              ? EdgeInsets.fromLTRB(
+                  effectiveLeftSafe,
+                  effectiveTopSafe,
+                  dockRight + dockWidth,
+                  0,
+                )
+              : EdgeInsets.fromLTRB(
+                  effectiveLeftSafe,
+                  effectiveTopSafe,
+                  effectiveRightSafe,
+                  0,
+                ),
+          handleInset: EdgeInsets.fromLTRB(
+            effectiveLeftSafe,
+            effectiveTopSafe,
+            dockRight,
+            0,
+          ),
           toolbarVisible: visible,
           showShortcutKeys: showShortcutKeys,
           coveredHeight: coveredHeight,
@@ -177,11 +230,18 @@ extension _SessionStage on _PhoneSessionPageState {
     // The dock floats over the picture and slides away when hidden.
     Widget sliding(Widget child, Offset hidden) => IgnorePointer(
       ignoring: pending || !visible,
-      child: AnimatedSlide(
-        duration: ORMotion.normal,
-        curve: ORMotion.standard,
-        offset: visible ? Offset.zero : hidden,
-        child: AnimatedOpacity(duration: ORMotion.normal, opacity: visible ? 1 : 0, child: child),
+      child: ORBlurOpacityScope(
+        opacity: visible ? 1.0 : 0.0,
+        child: AnimatedSlide(
+          duration: ORMotion.normal,
+          curve: ORMotion.standard,
+          offset: visible ? Offset.zero : hidden,
+          child: AnimatedOpacity(
+            duration: ORMotion.normal,
+            opacity: visible ? 1 : 0,
+            child: child,
+          ),
+        ),
       ),
     );
     final devices = _peripherals.value;
@@ -193,12 +253,64 @@ extension _SessionStage on _PhoneSessionPageState {
               : Column(
                   children: [
                     Expanded(child: stage),
-                    ClipRect(child: sliding(sessionDock, const Offset(0, 1.1))),
+                    ColoredBox(
+                      color: Colors.black,
+                      child: ClipRect(
+                        child: sliding(sessionDock, const Offset(0, 1.1)),
+                      ),
+                    ),
                   ],
                 ),
         ),
-        if (!_lockPortraitOnExit && _hasPeripherals && !_hintDismissed && !_inPip)
+        if (_mouseLockHintTimer?.isActive == true && !_inPip)
           Positioned(
+            // Keep the adjacent panel and dock animations mounted on expiry.
+            key: const ValueKey('mouse-lock-overlay'),
+            top: rawSafe.top + 8,
+            left: rawSafe.left + 12,
+            right: (landscape ? sideRight : rawSafe.right) + 12,
+            child: IgnorePointer(
+              child: Center(
+                child: Semantics(
+                  liveRegion: true,
+                  child: SessionCardSurface(
+                    key: const ValueKey('pointer-capture-hint'),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(
+                          _lastAnnouncedLock ? Icons.mouse_outlined : Icons.lock_open_rounded,
+                          size: 14,
+                          color: Colors.white,
+                        ),
+                        const SizedBox(width: 4),
+                        Flexible(
+                          child: Text(
+                            _lastAnnouncedLock ? s.mouseLocked : s.mouseUnlocked,
+                            style: context.or.text.body.copyWith(
+                              fontSize: 12,
+                              height: 1.33,
+                              fontWeight: FontWeight.w500,
+                              color: Colors.white,
+                              decoration: TextDecoration.none,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          )
+        else if (!_lockPortraitOnExit &&
+            _hasPeripherals &&
+            !_immersiveMouse.canToggle &&
+            !_hintDismissed &&
+            !_inPip)
+          Positioned(
+            key: const ValueKey('peripheral-names-overlay'),
             top: rawSafe.top + 8,
             left: 48,
             right: 48,
@@ -210,10 +322,7 @@ extension _SessionStage on _PhoneSessionPageState {
                   child: Text(
                     [
                       ?devices.primaryKeyboardName,
-                      if (_immersiveMouse.platformCaptured)
-                        s.mouseCaptureHint
-                      else
-                        ?devices.primaryMouseName,
+                      ?devices.primaryMouseName,
                       '×',
                     ].join(' · '),
                     style: const TextStyle(color: Colors.white),
@@ -246,19 +355,22 @@ extension _SessionStage on _PhoneSessionPageState {
             child: ClipRect(
               child: IgnorePointer(
                 ignoring: !_sidePanel,
-                child: AnimatedSlide(
-                  duration: ORMotion.normal,
-                  curve: ORMotion.standard,
-                  offset: _sidePanel ? Offset.zero : const Offset(1.05, 0),
-                  child: _OperationsSheet(
-                    side: true,
-                    session: this,
-                    onRotate: () => _m.landscape = !_m.landscape,
-                    onExit: () => Navigator.pop(context),
-                    onScreenshot: () {
-                      _closeSidePanel();
-                      unawaited(_takeScreenshot());
-                    },
+                child: ORBlurOpacityScope(
+                  opacity: _sidePanel ? 1.0 : 0.0,
+                  child: AnimatedSlide(
+                    duration: ORMotion.normal,
+                    curve: ORMotion.standard,
+                    offset: _sidePanel ? Offset.zero : const Offset(1.05, 0),
+                    child: _OperationsSheet(
+                      side: true,
+                      session: this,
+                      onRotate: () => _m.landscape = !_m.landscape,
+                      onExit: () => Navigator.pop(context),
+                      onScreenshot: () {
+                        _closeSidePanel();
+                        unawaited(_takeScreenshot());
+                      },
+                    ),
                   ),
                 ),
               ),
@@ -292,6 +404,7 @@ extension _SessionStage on _PhoneSessionPageState {
     BuildContext context, {
     EdgeInsets viewportInset = EdgeInsets.zero,
     EdgeInsets overlayInset = EdgeInsets.zero,
+    EdgeInsets statsInset = EdgeInsets.zero,
     EdgeInsets keysInset = EdgeInsets.zero,
     EdgeInsets handleInset = EdgeInsets.zero,
     required bool toolbarVisible,
@@ -346,23 +459,33 @@ extension _SessionStage on _PhoneSessionPageState {
         );
         final keysArea = Rect.fromLTRB(keysLeft, keysTop, keysRight, keysBottom);
         final base = _baseScreenRect(viewport, coveredHeight);
+        final stageRect = Offset.zero & stage;
         _lastBaseRect = base;
         _lastStageViewport = viewport;
-        _pan = _clampPan(_pan, viewport, base, _zoom);
+        _lastStageRect = stageRect;
+        _pan = _clampPan(_pan, viewport, base, _zoom, stageRect);
         if (viewport != _lastViewport) {
           _lastViewport = viewport;
           if (_controlAllowed) {
-            _pan = _panToRevealCursor(viewport, base);
+            _pan = _panToRevealCursor(viewport, base, stageRect);
           }
         }
-        final screen = _pictureAt(base, _zoom, _pan);
-        _pictureRect = screen.intersect(viewport);
+        final screen = _pictureAt(base, _zoom, _pan, stageRect);
+        final visibleRect = screen.intersect(stageRect);
+        _pictureRect = visibleRect.width > 0 && visibleRect.height > 0
+            ? visibleRect
+            : Rect.zero;
+        _syncAndroidOverlayPause();
+        _syncAndroidNativeBlur(context);
+        _syncAndroidUnderlayHole(deferred: true);
         void moveCursor(Offset delta) =>
-            _moveCursorByPixels(delta, viewport, base);
+            _moveCursorByPixels(delta, viewport, base, stageRect);
         final controls = _controlAllowed && !_inPip;
+        final nativeTouchStage = _nativeTouchActive;
         final showLocalCursor = _usesLocalCursor && _controlAllowed;
 
         return ClipRect(
+          key: _stageKey,
           child: Stack(
             clipBehavior: Clip.none,
             children: [
@@ -375,124 +498,153 @@ extension _SessionStage on _PhoneSessionPageState {
                       PointerDeviceKind.touch,
                       PointerDeviceKind.stylus,
                     },
-                    onScaleStart: (d) {
-                      // Flutter also feeds pan/zoom into ScaleGestureRecognizer,
-                      // even with supportedDevices restricted to touch/stylus.
-                      _trackpadScale = d.kind == PointerDeviceKind.trackpad;
-                      if (_trackpadScale) return;
-                      _scaleStartZoom = _zoom;
-                      _scaleStartPan = _pan;
-                      _scaleStartFocal = d.localFocalPoint;
-                      _lastFocal = d.localFocalPoint;
-                      _twoFingerGesture = null;
-                      _touchDragging = false;
-                      if (controls &&
-                          _m.touchMode &&
-                          !_stageHadMultiplePointers &&
-                          d.pointerCount == 1) {
-                        _twoFingerTap.reset();
-                        final p = _stageToRemote(_stageTouchOrigin, screen);
-                        _m.cursor = p;
-                        _sendMove(p);
-                        _sendButton(0, down: true);
-                        _touchDragging = true;
-                      }
-                    },
-                    onScaleUpdate: (d) {
-                      if (_trackpadScale) return;
-                      if (d.pointerCount >= 2) {
-                        if (_touchDragging) {
-                          _sendButton(0, down: false);
-                          _touchDragging = false;
-                        }
-                        final travel = d.localFocalPoint - _scaleStartFocal;
-                        // Classify once so a scroll cannot turn into a zoom mid-swipe.
-                        if (_twoFingerGesture == null) {
-                          if (!controls || (d.scale - 1).abs() > 0.08) {
-                            _twoFingerGesture = _TwoFingerGesture.zoom;
-                          } else if (travel.distance >= 8) {
-                            _twoFingerGesture = _TwoFingerGesture.scroll;
-                          }
-                        }
-                        if (_twoFingerGesture != null) {
-                          _twoFingerTap.reset();
-                        }
-                        if (_twoFingerGesture == _TwoFingerGesture.zoom) {
-                          final nextZoom = (_scaleStartZoom * d.scale).clamp(
-                            1.0,
-                            4.0,
-                          );
-                          final nextPan = _clampPan(
-                            _scaleStartPan + travel,
-                            viewport,
-                            base,
-                            nextZoom,
-                          );
-                          _setState(() {
-                            if (nextZoom != _zoom) {
-                              _zoomIndicatorTimer?.cancel();
-                              _showZoomIndicator = true;
-                            }
-                            _zoom = nextZoom;
-                            _pan = nextZoom <= 1.01 ? Offset.zero : nextPan;
-                          });
-                        } else if (_twoFingerGesture ==
-                            _TwoFingerGesture.scroll) {
-                          final delta = d.localFocalPoint - _lastFocal;
-                          const scrollGain = 7.0;
-                          _sendWheel(
-                            (-delta.dx * scrollGain).round(),
-                            (-delta.dy * scrollGain).round(),
-                          );
-                          _lastFocal = d.localFocalPoint;
-                        }
-                        return;
-                      }
-
-                      // Single finger.
-                      if (_stageHadMultiplePointers) return;
-                      if (!controls) {
-                        // In view-only mode, single finger pans when zoomed in.
-                        if (_zoom > 1.02) {
-                          _setState(
-                            () => _pan = _clampPan(
-                              _pan + d.focalPointDelta,
-                              viewport,
-                              base,
-                              _zoom,
-                            ),
-                          );
-                        }
-                        return;
-                      }
-                      if (_m.touchMode) {
-                        final p = _stageToRemote(d.localFocalPoint, screen);
-                        _m.cursor = p;
-                        _sendMove(p);
-                      } else {
-                        moveCursor(d.focalPointDelta);
-                      }
-                    },
-                    onScaleEnd: (_) {
-                      if (_trackpadScale) return;
-                      if (_twoFingerGesture == _TwoFingerGesture.zoom &&
-                          _showZoomIndicator) {
-                        _zoomIndicatorTimer?.cancel();
-                        _zoomIndicatorTimer = Timer(
-                          const Duration(milliseconds: 600),
-                          () {
-                            if (mounted) {
-                              _setState(() => _showZoomIndicator = false);
+                    onScaleStart: nativeTouchStage
+                        ? null
+                        : (d) {
+                            // Flutter also feeds pan/zoom into ScaleGestureRecognizer,
+                            // even with supportedDevices restricted to touch/stylus.
+                            _trackpadScale =
+                                d.kind == PointerDeviceKind.trackpad;
+                            if (_trackpadScale) return;
+                            _scaleStartZoom = _zoom;
+                            _scaleStartPan = _pan;
+                            _scaleStartFocal = d.localFocalPoint;
+                            _lastFocal = d.localFocalPoint;
+                            _twoFingerGesture = null;
+                            _touchDragging = false;
+                            if (controls &&
+                                _m.touchMode &&
+                                !_isZoomed &&
+                                !_stageHadMultiplePointers &&
+                                d.pointerCount == 1) {
+                              _twoFingerTap.reset();
+                              final p = _stageToRemote(
+                                _stageTouchOrigin,
+                                screen,
+                              );
+                              _m.cursor = p;
+                              _sendMove(p);
+                              _sendButton(0, down: true);
+                              _touchDragging = true;
                             }
                           },
-                        );
-                      }
-                      if (_touchDragging) {
-                        _sendButton(0, down: false);
-                        _touchDragging = false;
-                      }
-                    },
-                    onTapUp: !controls
+                    onScaleUpdate: nativeTouchStage
+                        ? null
+                        : (d) {
+                            if (_trackpadScale) return;
+                            if (d.pointerCount >= 2) {
+                              if (_touchDragging) {
+                                _sendButton(0, down: false);
+                                _touchDragging = false;
+                              }
+                              final travel =
+                                  d.localFocalPoint - _scaleStartFocal;
+                              // Classify once so a scroll cannot turn into a zoom mid-swipe.
+                              if (_twoFingerGesture == null) {
+                                if (!controls || (d.scale - 1).abs() > 0.08) {
+                                  _twoFingerGesture = _TwoFingerGesture.zoom;
+                                } else if (travel.distance >= 8) {
+                                  _twoFingerGesture = _TwoFingerGesture.scroll;
+                                }
+                              }
+                              if (_twoFingerGesture != null) {
+                                _twoFingerTap.reset();
+                              }
+                              if (_twoFingerGesture == _TwoFingerGesture.zoom) {
+                                final nextZoom = (_scaleStartZoom * d.scale)
+                                    .clamp(1.0, 4.0);
+                                final nextPan = _clampPan(
+                                  _scaleStartPan + travel,
+                                  viewport,
+                                  base,
+                                  nextZoom,
+                                  stageRect,
+                                );
+                                _setState(() {
+                                  if (nextZoom != _zoom) {
+                                    _zoomIndicatorTimer?.cancel();
+                                    _showZoomIndicator = true;
+                                  }
+                                  _zoom = nextZoom;
+                                  _pan = nextZoom <= 1.01
+                                      ? Offset.zero
+                                      : nextPan;
+                                });
+                              } else if (_twoFingerGesture ==
+                                  _TwoFingerGesture.scroll) {
+                                final delta = d.localFocalPoint - _lastFocal;
+                                const scrollGain = 7.0;
+                                _sendWheel(
+                                  (-delta.dx * scrollGain).round(),
+                                  (-delta.dy * scrollGain).round(),
+                                );
+                                _lastFocal = d.localFocalPoint;
+                              }
+                              return;
+                            }
+
+                            // Single finger.
+                            if (_stageHadMultiplePointers) return;
+                            if (!controls) {
+                              // In view-only mode, single finger pans when zoomed in.
+                              if (_isZoomed) {
+                                _setState(
+                                  () => _pan = _clampPan(
+                                    _pan + d.focalPointDelta,
+                                    viewport,
+                                    base,
+                                    _zoom,
+                                    stageRect,
+                                  ),
+                                );
+                              }
+                              return;
+                            }
+                            if (_m.touchMode) {
+                              if (_touchDragging) {
+                                final p = _stageToRemote(
+                                  d.localFocalPoint,
+                                  screen,
+                                );
+                                _m.cursor = p;
+                                _sendMove(p);
+                              } else if (_isZoomed) {
+                                _setState(
+                                  () => _pan = _clampPan(
+                                    _pan + d.focalPointDelta,
+                                    viewport,
+                                    base,
+                                    _zoom,
+                                    stageRect,
+                                  ),
+                                );
+                              }
+                            } else {
+                              moveCursor(d.focalPointDelta);
+                            }
+                          },
+                    onScaleEnd: nativeTouchStage
+                        ? null
+                        : (_) {
+                            if (_trackpadScale) return;
+                            if (_twoFingerGesture == _TwoFingerGesture.zoom &&
+                                _showZoomIndicator) {
+                              _zoomIndicatorTimer?.cancel();
+                              _zoomIndicatorTimer = Timer(
+                                const Duration(milliseconds: 600),
+                                () {
+                                  if (mounted) {
+                                    _setState(() => _showZoomIndicator = false);
+                                  }
+                                },
+                              );
+                            }
+                            if (_touchDragging) {
+                              _sendButton(0, down: false);
+                              _touchDragging = false;
+                            }
+                          },
+                    onTapUp: !controls || nativeTouchStage
                         ? null
                         : (d) {
                             if (_stageHadMultiplePointers) return;
@@ -504,25 +656,36 @@ extension _SessionStage on _PhoneSessionPageState {
                               _sendTapClick(0);
                             }
                           },
-                    child: const ColoredBox(color: Colors.black),
+                    child: _punchAndroidVideoHole
+                        ? CustomPaint(
+                            painter: _StageHoleMaskPainter(_pictureRect!),
+                            child: const SizedBox.expand(),
+                          )
+                        : const ColoredBox(color: Colors.black),
                   ),
-                  holdDrag: controls && !_m.touchMode,
+                  holdDrag:
+                      controls && !nativeTouchStage && (!_m.touchMode || _isZoomed),
                   screen: screen,
                   moveCursor: moveCursor,
                 ),
               ),
               Positioned.fromRect(
                 rect: viewport,
-                child: ClipRect(
+                child: SizedBox(
                   key: const ValueKey('phone-session-viewport'),
                   child: _Entrance(
                     key: ValueKey('picture-${!_live || _hasShownPicture}'),
                     completed: _skipEntrance,
                     duration: const Duration(milliseconds: 520),
                     scale: _live ? 1.06 : 1.03,
-                    child: _remotePicture(
-                      screen.shift(-viewport.topLeft),
-                      showLocalCursor: showLocalCursor,
+                    child: StatsPicture(
+                      key: _statsPicture,
+                      child: _remotePicture(
+                        screen.shift(-viewport.topLeft),
+                        screenInStage: screen,
+                        stageRect: stageRect,
+                        showLocalCursor: showLocalCursor,
+                      ),
                     ),
                   ),
                 ),
@@ -539,7 +702,7 @@ extension _SessionStage on _PhoneSessionPageState {
                                 key: const ValueKey(
                                   'switching-to-control-overlay',
                                 ),
-                                label: _switchingWaitingApproval && _remote?.isAssist == true
+                                label: _switchingWaitingApproval && _remote?.expectsAssistPrompt == true
                                     ? s.waitingControlApproval(
                                         widget.deviceName,
                                       )
@@ -563,19 +726,16 @@ extension _SessionStage on _PhoneSessionPageState {
                                       : 'connecting',
                                 ),
                                 deviceName: widget.deviceName,
-                                phase: _phase == RemotePhase.waiting && _remote?.isAssist != true
+                                phase: _phase == RemotePhase.waiting && _remote?.expectsAssistPrompt != true
                                     ? RemotePhase.connecting
                                     : _phase,
                                 error: _error,
-                                detail: _recovery.detail,
                                 notice: _connectionCovered && notice?.opening != true ? notice : null,
                                 reconnecting: _connectedOnce || widget.connection.generation > 0,
                                 connected: _connectedOnce,
-                                diagnosticsLabel: _diagnostics == null && _phase != RemotePhase.failed
-                                    ? null
-                                    : _copyDiagnosticsLabel,
-                                onCopyDiagnostics: () =>
-                                    unawaited(_copyDiagnostics()),
+                                onCopyDiagnostics: SessionDiagnostics.enabled
+                                    ? _copyDiagnostics
+                                    : null,
                                 retryLabel: _assistProblem != null
                                     ? s.connectWithCode
                                     : _offerAutomaticRoute
@@ -598,11 +758,16 @@ extension _SessionStage on _PhoneSessionPageState {
                   right: rightOverlay + ORSpace.md,
                   child: Center(child: SessionNoticeBanner(notice: notice, overPicture: true)),
                 ),
-              if (_m.stats && !_inPip && (_sessionReady || _recoveringPicture))
+              if (_m.stats &&
+                  !_inPip &&
+                  !_vkEditing &&
+                  !_vkMenuOpen &&
+                  (_sessionReady || _recoveringPicture))
                 Positioned(
-                  left: leftOverlay + ORSpace.md,
-                  top: topOverlay + ORSpace.md,
+                  left: statsInset.left,
+                  top: statsInset.top,
                   child: SessionNetworkOverlay(
+                    picture: _statsPicture,
                     stats: _live
                         ? _hudStats
                         : sessionNetworkPreviewStats.copyWith(since: _since),
@@ -770,7 +935,7 @@ extension _SessionStage on _PhoneSessionPageState {
                 ),
               // Virtual keys from the current layout, or the layout editor.
               if (_vkEditing)
-                ..._vkEditorLayer(context, keysArea)
+                ..._vkEditorLayer(context, keysArea, barInset: overlayInset)
               else if (_sessionReady || _recoveringPicture) ...[
                 ..._vkControls(
                   context,
@@ -781,7 +946,8 @@ extension _SessionStage on _PhoneSessionPageState {
                 ),
                 if (controls && _vkEditor == null)
                   ..._vkPill(context, keysArea),
-                if (_vkEditor != null) ..._vkEditorLayer(context, keysArea),
+                if (_vkEditor != null)
+                  ..._vkEditorLayer(context, keysArea, barInset: overlayInset),
               ],
               // Keep the editor mounted when the shortcut row appears above it.
               Positioned(
@@ -839,98 +1005,308 @@ extension _SessionStage on _PhoneSessionPageState {
     );
   }
 
-  Widget _remotePicture(Rect screen, {required bool showLocalCursor}) {
+  bool get _androidUnderlayActive {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return false;
+    final picture = _held?.viewer ?? _viewer;
+    final hdr = _held?.hdr ?? _showHDR;
+    final color = _held == null ? _colorTextureId : _held!.colorTexture;
+    final target = _held == null ? _mobileVideo : _heldVideo;
+    if (!_live ||
+        _connectionCovered ||
+        picture == null ||
+        _videoSize == null && _held == null ||
+        _remoteWindows.activeMobileTextureId != null ||
+        (_held == null ? _multiScreen.merged : _held!.screens) != null) {
+      return false;
+    }
+    final path = MainVideoPath.select(
+      platform: defaultTargetPlatform,
+      nativeVideo: target?.id == picture.id,
+      hdr: hdr,
+      separateColorTexture: color != null,
+    );
+    return path == MainVideoPath.mobileNative && _mobileVideoShown;
+  }
+
+  bool get _androidOverlayFreezesVideo =>
+      _sidePanel || _bottomSheetOpen || _modalOpen || _vkLibraryOpen;
+
+  bool get _punchAndroidVideoHole =>
+      _androidUnderlayActive &&
+      _pictureRect != null &&
+      !_pictureRect!.isEmpty;
+
+  void _syncAndroidNativeBlur(BuildContext context) {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    final controller = ORNativeBlurScope.maybeControllerOf(context);
+    _androidNativeBlur = controller;
+    if (controller == null) return;
+    if (_androidNativeBlurSupported == null) {
+      _androidNativeBlurSupported = false;
+      unawaited(
+        OpenRemoteNative.supportsNativeBlur().then((supported) {
+          if (!mounted) return;
+          _androidNativeBlurSupported = supported;
+          if (supported && _androidUnderlayActive) {
+            _androidNativeBlur?.active = true;
+          }
+        }),
+      );
+    }
+    final want = _androidUnderlayActive && _androidNativeBlurSupported == true;
+    if (controller.active != want) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        final next =
+            _androidUnderlayActive && _androidNativeBlurSupported == true;
+        if (_androidNativeBlur?.active != next) {
+          _androidNativeBlur?.active = next;
+        }
+      });
+    }
+  }
+
+  void _syncAndroidOverlayPause() {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    final wantPause = _androidUnderlayActive && _androidOverlayFreezesVideo;
+    if (wantPause == _overlayPauseRequested) return;
+    _overlayPauseRequested = wantPause;
+    final viewer = _held?.viewer ?? _viewer;
+    if (viewer != null) {
+      unawaited(viewer.setNativeVideoOverlayPaused(wantPause));
+    }
+  }
+
+  void _syncAndroidUnderlayHole({bool deferred = false}) {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    final want = _punchAndroidVideoHole;
+    if (MobileVideo.underlayHole.value == want) return;
+    if (!deferred) {
+      MobileVideo.underlayHole.value = want;
+      return;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      final next = _punchAndroidVideoHole;
+      if (MobileVideo.underlayHole.value != next) {
+        MobileVideo.underlayHole.value = next;
+      }
+    });
+  }
+
+  Widget _mainVideo(
+    ORRemoteViewer picture,
+    bool hdr, {
+    required Rect screen,
+    required Rect screenInStage,
+    required Rect visibleInStage,
+    required Rect visibleInViewport,
+    required Rect stageRect,
+  }) {
+    final color = _held == null ? _colorTextureId : _held!.colorTexture;
+    final target = _held == null ? _mobileVideo : _heldVideo;
+    final path = MainVideoPath.select(
+      platform: defaultTargetPlatform,
+      nativeVideo: target?.id == picture.id,
+      hdr: hdr,
+      // Android 4:4:4 is verified on its own SurfaceTexture, not on SurfaceView.
+      separateColorTexture: color != null,
+    );
+    if (path == MainVideoPath.mobileHdr) {
+      return Stack(
+        clipBehavior: Clip.none,
+        children: [
+          Positioned.fromRect(
+            rect: screen,
+            child: StatsNativeVideo(
+              id: picture.id,
+              child: _videoSurface(
+                'openremote_native/hdr',
+                picture.id,
+                picture.id,
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+    final texture = Stack(
+      clipBehavior: Clip.none,
+      children: [
+        Positioned.fromRect(
+          rect: screen,
+          child: Texture(
+            textureId: color ?? picture.textureId,
+            filterQuality: FilterQuality.medium,
+          ),
+        ),
+      ],
+    );
+    if (path != MainVideoPath.mobileNative || target == null) return texture;
+    return MobileVideo(
+      target: target,
+      texture: texture,
+      onShownChanged: (shown) {
+        if (!mounted || _mobileVideoShown == shown) return;
+        _setState(() {
+          _mobileVideoShown = shown;
+          if (!shown) _overlayPauseRequested = false;
+        });
+        _syncAndroidOverlayPause();
+        _syncAndroidUnderlayHole();
+      },
+      surface: (generation) => defaultTargetPlatform == TargetPlatform.android
+          ? _AndroidUnderlayVideo(
+              key: ValueKey(('android-underlay', picture.id, generation)),
+              viewer: picture,
+              generation: generation,
+              stageKey: _stageKey,
+              screen: screenInStage,
+              clip: stageRect,
+            )
+          : Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Positioned.fromRect(
+                  rect: visibleInViewport.isEmpty ? screen : visibleInViewport,
+                  child: _IOSNativeVideo(
+                    key: ValueKey(('ios-native-video', picture.id, generation)),
+                    viewer: picture,
+                    screenInStage: screenInStage,
+                    visibleInStage: visibleInStage,
+                    child: _videoSurface(
+                      'openremote_native/mobile-video',
+                      picture.id,
+                      {'id': picture.id, 'generation': generation},
+                    ),
+                  ),
+                ),
+              ],
+            ),
+    );
+  }
+
+  Widget _videoSurface(String type, String id, Object arguments) {
+    final key = ValueKey((type, id));
+    if (defaultTargetPlatform == TargetPlatform.iOS) {
+      return UiKitView(
+        key: key,
+        viewType: type,
+        creationParams: arguments,
+        creationParamsCodec: const StandardMessageCodec(),
+        hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+      );
+    }
+    return PlatformViewLink(
+      key: key,
+      viewType: type,
+      surfaceFactory: (context, controller) => AndroidViewSurface(
+        controller: controller as AndroidViewController,
+        gestureRecognizers: const {},
+        hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+      ),
+      onCreatePlatformView: (params) =>
+          PlatformViewsService.initExpensiveAndroidView(
+              id: params.id,
+              viewType: params.viewType,
+              layoutDirection: Directionality.of(context),
+              creationParams: arguments,
+              creationParamsCodec: const StandardMessageCodec(),
+            )
+            ..addOnPlatformViewCreatedListener(params.onPlatformViewCreated)
+            ..create(),
+    );
+  }
+
+  Widget _remotePicture(
+    Rect screen, {
+    required Rect screenInStage,
+    required Rect stageRect,
+    required bool showLocalCursor,
+  }) {
     final picture = _held?.viewer ?? _viewer;
     final hdr = _held?.hdr ?? _showHDR;
     final mobileWindowTex = _remoteWindows.activeMobileTextureId;
+    final rawVisible = screenInStage.intersect(stageRect);
+    final visibleInStage = rawVisible.width > 0 && rawVisible.height > 0
+        ? rawVisible
+        : Rect.zero;
+    final visibleInViewport = visibleInStage.isEmpty
+        ? Rect.zero
+        : visibleInStage.shift(screen.topLeft - screenInStage.topLeft);
+    final livePicture =
+        _live &&
+        !_connectionCovered &&
+        (mobileWindowTex != null ||
+            (picture != null && (_held != null || _videoSize != null)));
+    final useMainVideo =
+        livePicture &&
+        mobileWindowTex == null &&
+        (_held == null ? _multiScreen.merged : _held!.screens) == null &&
+        picture != null;
     return Stack(
       clipBehavior: Clip.none,
       children: [
         // Remote video texture (or wallpaper placeholder while connecting / in demo).
-        Positioned.fromRect(
-          rect: screen,
-          child: IgnorePointer(
-            child:
-                _live &&
-                    !_connectionCovered &&
-                    (mobileWindowTex != null ||
-                        (picture != null &&
-                            (_held != null || _videoSize != null)))
-                ? Stack(
-                    fit: StackFit.expand,
-                    children: [
-                      if (mobileWindowTex != null)
-                        Texture(
-                          textureId: mobileWindowTex,
-                          filterQuality: FilterQuality.medium,
-                        )
-                      else if ((_held == null ? _multiScreen.merged : _held!.screens) case final layout?)
-                        MultiScreenPicture(layout: layout, mainTexture: picture!.textureId)
-                      else if (hdr && defaultTargetPlatform == TargetPlatform.iOS)
-                        UiKitView(
-                          key: ValueKey(picture!.id),
-                          viewType: 'openremote_native/hdr',
-                          creationParams: picture.id,
-                          creationParamsCodec: const StandardMessageCodec(),
-                          hitTestBehavior:
-                              PlatformViewHitTestBehavior.transparent,
-                        )
-                      else if (hdr &&
-                          defaultTargetPlatform == TargetPlatform.android)
-                        PlatformViewLink(
-                          key: ValueKey(picture!.id),
-                          viewType: 'openremote_native/hdr',
-                          surfaceFactory: (context, controller) =>
-                              AndroidViewSurface(
-                                controller: controller as AndroidViewController,
-                                gestureRecognizers: const {},
-                                hitTestBehavior:
-                                    PlatformViewHitTestBehavior.transparent,
-                              ),
-                          onCreatePlatformView: (params) =>
-                              PlatformViewsService.initExpensiveAndroidView(
-                                  id: params.id,
-                                  viewType: params.viewType,
-                                  layoutDirection: Directionality.of(context),
-                                  creationParams: picture.id,
-                                  creationParamsCodec:
-                                      const StandardMessageCodec(),
-                                )
-                                ..addOnPlatformViewCreatedListener(
-                                  params.onPlatformViewCreated,
-                                )
-                                ..create(),
-                        )
-                      else if (picture != null)
-                        Texture(
-                          textureId: (_held == null ? _colorTextureId : _held!.colorTexture) ?? picture.textureId,
-                          filterQuality: FilterQuality.medium,
-                        ),
-                      if (_m.privacyScreen)
-                        ColoredBox(
-                          color: Colors.black.withValues(alpha: 0.12),
-                          child: Align(
-                            alignment: Alignment.topLeft,
-                            child: Padding(
-                              padding: const EdgeInsets.all(8),
-                              child: Icon(
-                                AppIcons.shield,
-                                color: Colors.white.withValues(alpha: 0.55),
-                                size: 18,
-                              ),
-                            ),
-                          ),
-                        ),
-                    ],
-                  )
-                : _RemoteDesktop(
-                    seed: widget.seed,
-                    wallpaper: widget.wallpaper,
-                    privacy: _m.privacyScreen,
-                    showFakeWindow: !_live,
-                  ),
+        if (useMainVideo)
+          Positioned.fill(
+            child: IgnorePointer(
+              child: _mainVideo(
+                picture,
+                hdr,
+                screen: screen,
+                screenInStage: screenInStage,
+                visibleInStage: visibleInStage,
+                visibleInViewport: visibleInViewport,
+                stageRect: stageRect,
+              ),
+            ),
+          )
+        else
+          Positioned.fromRect(
+            rect: screen,
+            child: IgnorePointer(
+              child: livePicture
+                  ? (mobileWindowTex != null
+                        ? Texture(
+                            textureId: mobileWindowTex,
+                            filterQuality: FilterQuality.medium,
+                          )
+                        : MultiScreenPicture(
+                            layout:
+                                (_held == null
+                                    ? _multiScreen.merged
+                                    : _held!.screens)!,
+                            mainTexture: picture!.textureId,
+                          ))
+                  : _RemoteDesktop(
+                      seed: widget.seed,
+                      wallpaper: widget.wallpaper,
+                      privacy: _m.privacyScreen,
+                      showFakeWindow: !_live,
+                    ),
+            ),
           ),
-        ),
+        if (livePicture && _m.privacyScreen)
+          Positioned.fromRect(
+            rect: screen,
+            child: IgnorePointer(
+              child: ColoredBox(
+                color: Colors.black.withValues(alpha: 0.12),
+                child: Align(
+                  alignment: Alignment.topLeft,
+                  child: Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: Icon(
+                      AppIcons.shield,
+                      color: Colors.white.withValues(alpha: 0.55),
+                      size: 18,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
         if (showLocalCursor)
           Positioned.fromRect(
             rect: screen,
@@ -971,4 +1347,246 @@ extension _SessionStage on _PhoneSessionPageState {
       ],
     );
   }
+}
+
+/// Paints opaque black everywhere outside [hole], punching a transparent window
+/// in Flutter's translucent SurfaceView so the native Android underlay
+/// SurfaceView composites directly behind it without Hybrid Composition.
+class _StageHoleMaskPainter extends CustomPainter {
+  const _StageHoleMaskPainter(this.hole);
+
+  final Rect hole;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final path = Path()
+      ..fillType = PathFillType.evenOdd
+      ..addRect(Offset.zero & size)
+      ..addRect(hole);
+    canvas.drawPath(path, Paint()..color = Colors.black);
+  }
+
+  @override
+  bool shouldRepaint(_StageHoleMaskPainter oldDelegate) =>
+      oldDelegate.hole != hole;
+}
+
+/// Binds the Activity-level Android underlay SurfaceView to this widget's
+/// global physical pixel bounds without using Flutter PlatformView Hybrid
+/// Composition (`initExpensiveAndroidView`).
+class _AndroidUnderlayVideo extends StatefulWidget {
+  const _AndroidUnderlayVideo({
+    super.key,
+    required this.viewer,
+    required this.generation,
+    required this.stageKey,
+    required this.screen,
+    required this.clip,
+  });
+
+  final ORRemoteViewer viewer;
+  final int generation;
+  final GlobalKey stageKey;
+  final Rect screen;
+  final Rect clip;
+
+  @override
+  State<_AndroidUnderlayVideo> createState() => _AndroidUnderlayVideoState();
+}
+
+class _AndroidUnderlayVideoState extends State<_AndroidUnderlayVideo> {
+  (int, int, int, int, int, int, int, int, int)? _lastSent;
+  bool _syncScheduled = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _scheduleSync();
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _scheduleSync();
+  }
+
+  @override
+  void didUpdateWidget(covariant _AndroidUnderlayVideo oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.viewer.id != widget.viewer.id) {
+      unawaited(oldWidget.viewer.detachNativeVideoUnderlay());
+      _lastSent = null;
+    }
+    if (oldWidget.generation != widget.generation ||
+        oldWidget.screen != widget.screen ||
+        oldWidget.clip != widget.clip) {
+      _scheduleSync();
+    }
+  }
+
+  void _scheduleSync() {
+    if (_syncScheduled) return;
+    _syncScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _syncScheduled = false;
+      if (!mounted) return;
+      _syncNow();
+    });
+  }
+
+  void _syncNow() {
+    final dpr = MediaQuery.devicePixelRatioOf(context);
+    final stageBox =
+        widget.stageKey.currentContext?.findRenderObject() as RenderBox?;
+    late final Offset tl;
+    late final Offset br;
+    int clipLeft;
+    int clipTop;
+    int clipWidth;
+    int clipHeight;
+    if (stageBox != null && stageBox.hasSize && stageBox.attached) {
+      // Compute from stageBox (outside _Entrance's opening scale transition)
+      // so the underlay never latches a transient 1.06x entrance rect.
+      tl = stageBox.localToGlobal(widget.screen.topLeft);
+      br = stageBox.localToGlobal(widget.screen.bottomRight);
+      final clipTl = stageBox.localToGlobal(widget.clip.topLeft);
+      final clipBr = stageBox.localToGlobal(widget.clip.bottomRight);
+      clipLeft = (clipTl.dx * dpr).round();
+      clipTop = (clipTl.dy * dpr).round();
+      clipWidth = ((clipBr.dx - clipTl.dx) * dpr).round();
+      clipHeight = ((clipBr.dy - clipTl.dy) * dpr).round();
+    } else {
+      final box = context.findRenderObject() as RenderBox?;
+      if (box == null || !box.hasSize || !box.attached) return;
+      tl = box.localToGlobal(Offset.zero);
+      br = box.localToGlobal(box.size.bottomRight(Offset.zero));
+      clipLeft = (tl.dx * dpr).round();
+      clipTop = (tl.dy * dpr).round();
+      clipWidth = ((br.dx - tl.dx) * dpr).round();
+      clipHeight = ((br.dy - tl.dy) * dpr).round();
+    }
+    final left = (tl.dx * dpr).round();
+    final top = (tl.dy * dpr).round();
+    final width = ((br.dx - tl.dx) * dpr).round();
+    final height = ((br.dy - tl.dy) * dpr).round();
+    if (width <= 0 || height <= 0 || clipWidth <= 0 || clipHeight <= 0) return;
+
+    final key = (
+      widget.generation,
+      left,
+      top,
+      width,
+      height,
+      clipLeft,
+      clipTop,
+      clipWidth,
+      clipHeight,
+    );
+    if (key == _lastSent) return;
+    _lastSent = key;
+    unawaited(
+      widget.viewer.setNativeVideoUnderlay(
+        generation: widget.generation,
+        left: left,
+        top: top,
+        width: width,
+        height: height,
+        clipLeft: clipLeft,
+        clipTop: clipTop,
+        clipWidth: clipWidth,
+        clipHeight: clipHeight,
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    unawaited(widget.viewer.detachNativeVideoUnderlay());
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    _scheduleSync();
+    return const SizedBox.expand();
+  }
+}
+
+/// Syncs the normalized UV crop rectangle to the iOS Metal video view whenever
+/// pinch-zoom or panning clips the remote picture against the stage bounds,
+/// keeping the `UiKitView` / `CAMetalLayer` capped to physical screen pixels.
+class _IOSNativeVideo extends StatefulWidget {
+  const _IOSNativeVideo({
+    super.key,
+    required this.viewer,
+    required this.screenInStage,
+    required this.visibleInStage,
+    required this.child,
+  });
+
+  final ORRemoteViewer viewer;
+  final Rect screenInStage;
+  final Rect visibleInStage;
+  final Widget child;
+
+  @override
+  State<_IOSNativeVideo> createState() => _IOSNativeVideoState();
+}
+
+class _IOSNativeVideoState extends State<_IOSNativeVideo> {
+  (int, int, int, int) _lastSent = (0, 0, 100000, 100000);
+
+  @override
+  void initState() {
+    super.initState();
+    _syncCrop();
+  }
+
+  @override
+  void didUpdateWidget(covariant _IOSNativeVideo oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.viewer.id != widget.viewer.id) {
+      _lastSent = (0, 0, 100000, 100000);
+    }
+    if (oldWidget.screenInStage != widget.screenInStage ||
+        oldWidget.visibleInStage != widget.visibleInStage) {
+      _syncCrop();
+    }
+  }
+
+  void _syncCrop() {
+    final full = widget.screenInStage;
+    final vis = widget.visibleInStage;
+    if (full.width <= 0 || full.height <= 0 || vis.width <= 0 || vis.height <= 0) {
+      return;
+    }
+    final u0 = ((vis.left - full.left) / full.width).clamp(0.0, 1.0).toDouble();
+    final v0 = ((vis.top - full.top) / full.height).clamp(0.0, 1.0).toDouble();
+    final uw = (vis.width / full.width)
+        .clamp(1e-4, math.max(1e-4, 1.0 - u0))
+        .toDouble();
+    final vh = (vis.height / full.height)
+        .clamp(1e-4, math.max(1e-4, 1.0 - v0))
+        .toDouble();
+    final key = (
+      (u0 * 100000).round(),
+      (v0 * 100000).round(),
+      (uw * 100000).round(),
+      (vh * 100000).round(),
+    );
+    if (key == _lastSent) return;
+    _lastSent = key;
+    widget.viewer.setNativeVideoCrop(u0: u0, v0: v0, uw: uw, vh: vh);
+  }
+
+  @override
+  void dispose() {
+    if (_lastSent != (0, 0, 100000, 100000)) {
+      widget.viewer.setNativeVideoCrop(u0: 0, v0: 0, uw: 1, vh: 1);
+    }
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }

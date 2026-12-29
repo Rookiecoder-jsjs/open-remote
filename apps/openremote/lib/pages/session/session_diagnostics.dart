@@ -71,6 +71,7 @@ class SessionDiagnostics {
   void inputAttempt(String kind, bool enabled) {
     if (!const {
       'move',
+      'move-relative',
       'button',
       'click',
       'wheel',
@@ -196,6 +197,10 @@ class SessionDiagnostics {
               'decodeMs',
               'displayMs',
               'outputFps',
+              'renderFps',
+              'renderMaxGapMs',
+              'displayHz',
+              'liveDisplayHz',
               'largestOutputGapMs',
               'frameLatencyMs',
               'frameLatencyErrorMs',

@@ -25,6 +25,7 @@ func SendSideBWEPathCapacity(limit func() int) Option {
 // PathReport separates permission for clean direct bursts from evidence
 // of congestion. Random loss alone grants neither.
 type PathReport struct {
+	BurstLimited                                   bool
 	Media, Clean, Pressure, Rising, ProbeConfirmed bool
 	AckBps, LossBP                                 int
 }
@@ -63,6 +64,10 @@ func (w *deliveryWindow) sample(now time.Time, end cc.Acknowledgment, total int)
 }
 
 type pathCapacity struct {
+	evidence     pathEvidence
+	dropBound    bool // require a fresh bandwidth proof before optimistic media raises
+	guard        burstGuard
+	paceUntil    time.Time
 	recovering   bool
 	relay        bool
 	delivery     deliveryWindow
@@ -85,6 +90,149 @@ type pathCapacity struct {
 	probeLastDep                              time.Time
 	bits, packets, probeSent, probeLost       int
 	invalid, used                             bool
+}
+
+// A path change can add a fixed propagation delay in both directions.
+// Keep the initial backoff. Do not treat a stable offset as fresh queue
+// growth on every report. This never grants a probe or clean-path credit.
+type pathEvidence struct {
+	step, previous                         time.Duration
+	since, last, window                    time.Time
+	near, corroborated, deliveredAt        time.Time
+	verified, resumeUntil                  time.Time
+	packets, lost                          int
+	severe, recentDelivery, sparseDelivery bool
+	calibrated                             bool // a full media window previously confirmed this offset
+}
+
+// A brief TWCC gap invalidates throughput, not necessarily propagation
+// delay. The gap can precede the step or interrupt its initial validation.
+// Retain only the timing hypothesis. Grace requires pre-gap verification,
+// and a second gap cannot extend it without fresh media delivery.
+func (s *pathEvidence) resume(now time.Time, forward time.Duration, media bool) {
+	old := *s
+	*s = pathEvidence{}
+	if !media || old.severe || old.last.IsZero() || now.Sub(old.last) >= 1500*time.Millisecond {
+		return
+	}
+	if old.step == 0 {
+		// The first shifted packet may itself arrive in a late report.
+		// Keep the previous observation, never substitute a zero baseline.
+		s.last, s.previous = old.last, old.previous
+		return
+	}
+	if (forward-old.step).Abs() > 5*time.Millisecond || now.Sub(old.near) >= 1500*time.Millisecond {
+		return
+	}
+	s.step, s.since, s.calibrated = old.step, old.since, old.calibrated
+	if old.verified.IsZero() || now.Sub(old.verified) >= 1500*time.Millisecond {
+		return
+	}
+	s.resumeUntil = now.Add(350 * time.Millisecond)
+	if expires := old.verified.Add(1500 * time.Millisecond); expires.Before(s.resumeUntil) {
+		s.resumeUntil = expires
+	}
+}
+
+func (s *pathEvidence) observe(now time.Time, forward time.Duration, packets, lost int, direct bool) {
+	if !direct {
+		*s = pathEvidence{}
+		return
+	}
+	if packets == 0 {
+		return
+	}
+	if now.Sub(s.last) > 300*time.Millisecond {
+		s.resume(now, forward, packets > lost)
+	}
+	if now.Sub(s.window) > 500*time.Millisecond {
+		s.window, s.packets, s.lost = now, 0, 0
+		s.severe, s.recentDelivery, s.sparseDelivery = false, false, false
+	}
+	recent := !s.last.IsZero()
+	s.last = now
+	s.packets += packets
+	s.lost += lost
+	if packets == lost {
+		return
+	}
+	// Only a step from the baseline qualifies. A slowly growing queue
+	// followed by a plateau is still congestion. The original offset is
+	// retained so small, successive increases cannot hide a growing queue.
+	if recent && s.previous < 10*time.Millisecond && forward >= 18*time.Millisecond && forward <= 80*time.Millisecond {
+		s.step, s.since = forward, now
+	}
+	// Compare the lower edge of the new plateau with the original step.
+	// One late feedback batch is common on Wi-Fi. Continued growth, even
+	// slow growth, must stop the hold without ratcheting its reference up.
+	if s.step > 0 {
+		if forward < s.step && (now.Sub(s.since) < 250*time.Millisecond ||
+			s.calibrated && forward >= 18*time.Millisecond && s.step-forward <= 5*time.Millisecond) {
+			s.step = forward
+		}
+		if (forward - s.step).Abs() <= 5*time.Millisecond {
+			s.near = now
+		}
+		left := forward < 15*time.Millisecond || forward < s.step-5*time.Millisecond
+		if left || now.Sub(s.near) > 150*time.Millisecond {
+			// A real queue above a proven propagation step must cost
+			// bandwidth immediately. Remember only the old delay, never
+			// its delivery or hold credit, in case the queue drains.
+			s.corroborated, s.deliveredAt = time.Time{}, time.Time{}
+			s.verified, s.resumeUntil = time.Time{}, time.Time{}
+			if left || !s.calibrated || s.severe || now.Sub(s.near) >= 1500*time.Millisecond {
+				s.step, s.since = 0, time.Time{}
+				s.calibrated = false
+			}
+		}
+	}
+	s.previous = forward
+}
+
+func (s *pathEvidence) stable(now, lastCut time.Time, extraRTT time.Duration, delivered, rate int) bool {
+	if s.step == 0 || now.Sub(s.near) > 150*time.Millisecond || extraRTT < 2*s.step-max(8*time.Millisecond, s.step/2) {
+		return false
+	}
+	// The receiver can wait for a timer before returning TWCC. A slow
+	// report alone neither confirms nor immediately revokes the RTT change.
+	if extraRTT <= 2*s.step+max(40*time.Millisecond, s.step) {
+		s.corroborated = now
+	}
+	// A quiet desktop may offer only a few small packets. A fresh
+	// window with low loss can maintain an established propagation delay
+	// when both clocks still agree. It cannot establish one or grant a raise.
+	quiet := s.calibrated && s.sparseDelivery && s.near.Equal(now) && s.corroborated.Equal(now)
+	if delivered > 0 && (quiet || delivered >= rate/2 || s.recentDelivery && delivered >= min(rate/3, 1_000_000)) {
+		s.deliveredAt = now
+	}
+	if !lastCut.After(s.since) || now.Sub(s.since) < 350*time.Millisecond ||
+		now.Sub(s.corroborated) > 300*time.Millisecond {
+		return false
+	}
+	if now.Sub(s.deliveredAt) <= 500*time.Millisecond {
+		s.calibrated = true
+		s.verified = s.deliveredAt
+		s.resumeUntil = time.Time{}
+		return true
+	}
+	return now.Before(s.resumeUntil) && s.near.Equal(now)
+}
+
+// A drop-only bottleneck need not inflate RTT. Count actual media packets,
+// not probe losses or the number of reports. Never infer a cap from a single
+// large picture or a sparse control/idle window.
+func (s *pathEvidence) limited(now time.Time, delivered, rate int) bool {
+	s.window = now
+	s.sparseDelivery = s.packets >= 2 && s.lost*100 <= 22*s.packets
+	s.recentDelivery = s.packets >= 32 && s.sparseDelivery
+	bad := s.packets >= 32 && s.lost*3 >= s.packets && delivered < rate*2/3
+	confirmed := s.severe && bad
+	s.severe = bad
+	if bad {
+		s.calibrated = false
+	}
+	s.packets, s.lost = 0, 0
+	return confirmed
 }
 
 func (r *pathCapacity) markProof(now time.Time) {
@@ -112,6 +260,7 @@ func (r *pathCapacity) update(now time.Time, rtt time.Duration, acks []cc.Acknow
 		r.started = now
 	}
 	if now.Sub(r.lastFeedback) > 300*time.Millisecond {
+		// observe checks the media gap separately, including probe-only intervals.
 		r.lossDelivery, r.delivered = deliveryWindow{}, 0
 		r.lossValid = false
 		r.delivery = deliveryWindow{}
@@ -254,6 +403,11 @@ func (r *pathCapacity) update(now time.Time, rtt time.Duration, acks []cc.Acknow
 			r.lossValid = true
 		} else {
 			r.lossBP = (4*r.lossBP + sample + 2) / 5
+			// Rounding leaves 1 and 2 bp as fixed points even on a
+			// perfectly clean path. Never round away an actual loss.
+			if mediaLost == 0 && r.lossBP <= 2 {
+				r.lossBP = 0
+			}
 		}
 	} else if lost == 0 && proof > 0 && !r.invalid && !stretched && !queued && r.lossBP > 0 {
 		// Clean, unstretched padding trains on a quiet link decay stale media
@@ -266,17 +420,33 @@ func (r *pathCapacity) update(now time.Time, rtt time.Duration, acks []cc.Acknow
 	lossPressure := r.lossBP > 1000 && (growing || mediaPackets >= 4 && !media) || r.relay && (mediaPackets > 0 || lost > 0) && r.lossBP >= 500
 	// A compressed click burst is not proof. Require a complete delivery
 	// window on both clocks before using 85% of its actual goodput.
+	r.evidence.observe(now, transit, mediaPackets, mediaLost, !r.relay && validRTT)
+	limited := false
 	if !media || !validRTT {
 		r.lossDelivery, r.delivered = deliveryWindow{}, 0
 	} else if bps := r.lossDelivery.sample(now, last, r.stats.ackBytes); bps > 0 {
 		r.delivered, r.deliveredAt = bps, now
-		if !r.relay && !queued && !growing {
+		limited = !r.relay && r.evidence.limited(now, bps, r.rate)
+		if limited {
+			lossPressure = true
+		}
+		if !r.relay && !queued && !growing && !limited {
 			r.markProof(now)
 		}
 	}
 	floor := 0
 	if !r.relay && now.Sub(r.deliveredAt) <= 300*time.Millisecond {
 		floor = min(limit, r.delivered*85/100)
+	}
+	freshDelivery := r.delivered
+	if now.Sub(r.deliveredAt) > 300*time.Millisecond {
+		freshDelivery = 0
+	}
+	if media && validRTT && !r.relay && !limited && !r.evidence.severe && r.lossBP <= 2500 &&
+		transit <= r.evidence.step+15*time.Millisecond && r.evidence.stable(now, r.lastCut, rtt-r.base, freshDelivery, r.rate) {
+		// Bounded jitter on a corroborated step is not new forward
+		// pressure. Keep the raw offset for clean-path and probe gating.
+		queued, rising, lossPressure = false, false, false
 	}
 	r.stats.rising, r.stats.confirmed = rising, false
 	r.stats.pressure = queued || rising || lossPressure
@@ -293,7 +463,11 @@ func (r *pathCapacity) update(now time.Time, rtt time.Duration, acks []cc.Acknow
 	if queued || lossPressure {
 		r.invalid, r.slowTrial = true, false
 		if now.Sub(r.lastCut) >= 250*time.Millisecond && r.rate > floor {
-			if lossPressure {
+			if limited {
+				r.dropBound = true
+				r.rate = min(r.rate, r.delivered)
+				r.stats.lossCuts++
+			} else if lossPressure {
 				r.rate = int(int64(r.rate) * int64(20000-r.lossBP) / 20000)
 				r.stats.lossCuts++
 			} else {
@@ -329,6 +503,9 @@ func (r *pathCapacity) update(now time.Time, rtt time.Duration, acks []cc.Acknow
 		next := min(r.rate*3/2, proof*keep/100, limit)
 		slow := cleanProbe && stretched && next < r.rate
 		if next > r.rate {
+			if r.stats.confirmed {
+				r.dropBound = false
+			}
 			r.stats.raises++
 			r.rate = next
 		} else if slow && r.slowTrial {
@@ -368,11 +545,18 @@ func (r *pathCapacity) update(now time.Time, rtt time.Duration, acks []cc.Acknow
 	} else if media {
 		if bps := r.delivery.sample(now, last, r.stats.ackBytes); bps > 0 {
 			r.stats.ackBps = bps
-			if floor := min(limit, bps*3/2); !r.relay && floor > r.rate {
+			if floor := min(limit, bps*3/2); !r.relay && !r.dropBound && floor > r.rate {
 				r.rate = floor
 				r.stats.mediaRaises++
 				r.markProof(now)
 			}
+		}
+	}
+	if !r.relay {
+		before := r.guard.rate
+		r.rate = r.guard.limit(now, acks, r.rate, proof, cleanProbe && !stretched && !r.invalid && !r.stats.pressure)
+		if before == 0 && r.guard.rate > 0 {
+			r.stats.pressure = true
 		}
 	}
 	r.rate = min(limit, max(380000, r.rate))
@@ -445,7 +629,7 @@ func (e *SendSideBWE) updateCapacity(now time.Time, rtt time.Duration, acks []cc
 	next := e.capacity.update(now, rtt, acks, min(limit, e.maxBitrate))
 	if listener, ok := e.pacer.(interface{ OnPathReport(time.Time, PathReport) }); ok {
 		st := e.capacity.stats
-		listener.OnPathReport(now, PathReport{Media: st.media, Clean: st.clean, Pressure: st.pressure, Rising: st.rising, ProbeConfirmed: st.confirmed, AckBps: st.ackBps, LossBP: e.capacity.lossBP})
+		listener.OnPathReport(now, PathReport{BurstLimited: e.capacity.paceBursts(now), Media: st.media, Clean: st.clean, Pressure: st.pressure, Rising: st.rising, ProbeConfirmed: st.confirmed, AckBps: st.ackBps, LossBP: e.capacity.lossBP})
 	}
 	if next != e.latestBitrate {
 		e.latestBitrate = next
@@ -474,7 +658,9 @@ func (e *SendSideBWE) RefreshPath(now time.Time, reset bool) (int, bool) {
 	}
 	stale := !last.IsZero() && now.Sub(last) > 1500*time.Millisecond
 	if stale && !e.capacity.relay && (e.capacity.satisfied || !e.capacity.lastProof.IsZero()) {
-		if checker, ok := e.pacer.(interface{ FeedbackSilent(time.Time, time.Duration) bool }); ok {
+		if checker, ok := e.pacer.(interface {
+			FeedbackSilent(time.Time, time.Duration) bool
+		}); ok {
 			stale = checker.FeedbackSilent(now, 1500*time.Millisecond) || now.Sub(last) > 10*time.Second
 		}
 	}

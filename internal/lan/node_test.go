@@ -253,12 +253,17 @@ func TestPairedSession(t *testing.T) {
 	}
 }
 func TestPairedServiceRequests(t *testing.T) {
+	t.Run("automatic", func(t *testing.T) { testPairedServiceRequests(t, true) })
+	t.Run("ask", func(t *testing.T) { testPairedServiceRequests(t, false) })
+}
+
+func testPairedServiceRequests(t *testing.T, automatic bool) {
 	for _, mode := range []string{proto.ModeControl, proto.ModeView, proto.ModeFiles, proto.ModeTerminal} {
 		t.Run(mode, func(t *testing.T) {
 			a, b := fixtureFor(t, "a"), fixtureFor(t, "b")
 			pairFixtures(t, a, b, true)
 			b.mu.Lock()
-			b.automatic[a.self.ID] = true
+			b.automatic[a.self.ID] = automatic
 			b.mu.Unlock()
 			ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 			defer cancel()
@@ -286,7 +291,7 @@ func TestPairedServiceRequests(t *testing.T) {
 				t.Fatal(waiting, err)
 			}
 			req, err := sig.Read(ctx, host)
-			if err != nil || req.Kind != "request" || req.Mode != mode || req.Source != a.self.ID || !req.LAN || !req.Verified || req.Account || req.Assist {
+			if err != nil || req.Kind != "request" || req.Mode != mode || req.Source != a.self.ID || !req.LAN || req.Verified != automatic || req.Account || req.Assist {
 				t.Fatalf("wrong pairing or mode: %+v, %v", req, err)
 			}
 			if err = sig.Write(ctx, host, message{Kind: "approval", Mode: mode, Files: mode == proto.ModeFiles}); err != nil {
@@ -345,8 +350,70 @@ func TestRun(t *testing.T) {
 	if json.NewDecoder(out).Decode(&e) != nil || e["port"] != float64(0) || e["kind"] != "ready" {
 		t.Fatal("expected controller only")
 	}
+	enc.Encode(command{Kind: "resume"})
 	enc.Encode(command{Kind: "stop"})
 	if err := <-done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLocalBridgeRebindsAfterSocketReclaim(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	origins := make(chan string, 4)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	b, initial, err := startLocalBridge(ctx, handler, func(next string) {
+		origins <- next
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.close()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(initial)
+	if err != nil {
+		t.Fatalf("initial request failed: %v", err)
+	}
+	resp.Body.Close()
+
+	// Simulate iOS background suspension reclaiming the listening TCP socket,
+	// while another process temporarily occupies the previous port so rebind
+	// must move to a new ephemeral port and emit the updated origin.
+	b.mu.Lock()
+	oldLn := b.ln
+	oldAddr := b.addr
+	b.mu.Unlock()
+	_ = oldLn.Close()
+	blocker, err := net.Listen("tcp4", oldAddr)
+	if err == nil {
+		defer blocker.Close()
+	}
+
+	var rebound string
+	select {
+	case rebound = <-origins:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for localBridge rebind")
+	}
+	if blocker != nil && rebound == initial {
+		t.Fatalf("expected new port while old port was busy, got %s", rebound)
+	}
+
+	resp, err = client.Get(rebound)
+	if err != nil {
+		t.Fatalf("rebound request to %s failed: %v", rebound, err)
+	}
+	resp.Body.Close()
+
+	// ensureAlive on a healthy listener must not disrupt or rebind it.
+	b.ensureAlive()
+	select {
+	case extra := <-origins:
+		t.Fatalf("unexpected rebind on healthy listener: %s", extra)
+	case <-time.After(150 * time.Millisecond):
 	}
 }

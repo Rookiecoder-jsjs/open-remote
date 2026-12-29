@@ -16,6 +16,9 @@ import (
 
 // routeMedia serializes audio and video from the active peer.
 type routeMedia struct {
+	streamOffer string
+	streamID    string
+	streamTrial string
 	// Assembly time of the frames since the last assembleAverage (ms).
 	assembleMu    sync.Mutex
 	assembleTotal float64
@@ -79,6 +82,11 @@ func (m *routeMedia) videoForCodec(pc *webrtc.PeerConnection, codec string, data
 		id := hostio.DisplayFrameID(data)
 		if m.allowDisplayFrame != nil && !m.allowDisplayFrame(id) {
 			return
+		}
+		if m.streamTrial != "" && codec == hostio.CodecH265 {
+			if trial, w, h := hostio.StreamFrame(data); trial == m.streamTrial && hostio.ContainsIDR(data) {
+				m.out.event(Event{Kind: "stream-track", ID: trial, Width: w, Height: h})
+			}
 		}
 		if m.writeVideoSample(hostio.Video, data, first) && id != "" && m.displayFrame != nil {
 			m.displayFrame(id)

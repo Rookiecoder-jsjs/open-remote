@@ -77,6 +77,18 @@ final class RemoteChannel {
     let args = call.arguments as? [String: Any] ?? [:]
     let id = args["id"] as? String ?? ""
     switch call.method {
+    case "pairingServiceSupported":
+      if #available(macOS 13.0, *) {
+        result(Bundle.main.url(forAuxiliaryExecutable: "openremote-pairing") != nil)
+      } else {
+        result(false)
+      }
+    case "pairingServiceAdopt", "pairingServiceRestore", "pairingServiceCertificate", "pairingServiceSign":
+      if #available(macOS 13.0, *) {
+        PairingService.handle(call.method, args) { result($0) }
+      } else {
+        result(nil)
+      }
     case "unlockVaultBiometrics", "unlockVaultWrite", "unlockVaultRead", "unlockVaultDelete":
       UnlockVault.handle(call.method, args) { result($0) }
     case "available":
@@ -218,6 +230,10 @@ final class RemoteChannel {
     case "viewerMute":
       viewers[id]?.setMuted(args["muted"] as? Bool == true)
       result(nil)
+    case "viewerRegionLuma":
+      let video = viewers[id]?.texture.nativeVideo ?? NativeVideoRegistry.shared.video(for: id)
+      let frame = video?.statsFrame
+      ViewerRegionLuma.read(frame?.image, hdr: frame?.hdr == true, crop: args["crop"], result: result)
     case "viewerScreenshot":
       guard let session = viewers[id] else { return result(error("no_session", "Session not found")) }
       let slot = (args["slot"] as? NSNumber)?.intValue ?? 0
@@ -273,6 +289,13 @@ final class RemoteChannel {
       DispatchQueue.global(qos: .userInitiated).async {
         let list = ["encoders": RemoteCodecs.encoders, "decoders": RemoteCodecs.decoders]
         DispatchQueue.main.async { result(list) }
+      }
+    case "localColorDiagnostics":
+      let software = (args["softwareDecode"] as? Bool) ?? VideoDecoder.software
+      DispatchQueue.global(qos: .userInitiated).async {
+        let viewer = RemoteColorDiagnostics.viewer(software: software, hasNativeVideo: true)
+        let host = RemoteColorDiagnostics.host(displayID: CGMainDisplayID())
+        DispatchQueue.main.async { result(["viewer": viewer, "host": host]) }
       }
     case "hostStart":
       guard !Self.isQuitting else { return result(error("app_quitting")) }

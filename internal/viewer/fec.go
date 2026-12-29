@@ -20,15 +20,16 @@ const (
 )
 
 type fecMediaCopy struct {
-	valid   bool
-	seq     uint16
+	seq     int64
 	ts      uint32
+	valid   bool
 	marker  bool
 	pt      uint8
 	payload []byte
 }
 
 type fecParityGroup struct {
+	end     int64 // extended sequence when queued, not when replayed
 	ssrc    uint32
 	baseSeq uint16
 	count   int
@@ -39,6 +40,7 @@ type fecParityGroup struct {
 }
 
 type fecStreamReceiver struct {
+	latest  int64
 	ssrc    uint32
 	ring    [fecRingSize]fecMediaCopy
 	pending []fecParityGroup
@@ -90,7 +92,7 @@ func (r *fecReceiver) onMedia(pkt *rtp.Packet) {
 	}
 	r.mu.Lock()
 	st := r.getOrCreateLocked(pkt.SSRC)
-	if !st.store(pkt) {
+	if !st.store(pkt) || !st.mayComplete(pkt.SequenceNumber) {
 		r.mu.Unlock()
 		return
 	}
@@ -126,20 +128,24 @@ func (r *fecReceiver) onFEC(raw []byte) {
 		xorTS:   binary.BigEndian.Uint32(raw[8:12]),
 		xorLen:  binary.BigEndian.Uint16(raw[12:14]),
 		xorMPT:  raw[14],
-		xorBuf:  append([]byte(nil), raw[hostio.FECHeaderLen:]...),
+		xorBuf:  raw[hostio.FECHeaderLen:], // borrowed only until onFEC returns
 	}
 
 	r.mu.Lock()
 	st := r.getOrCreateLocked(g.ssrc)
+	g.end = st.sequence(g.baseSeq) + int64(g.count-1)
 	var recovered []*rtp.Packet
 	if pkt, state := st.evaluate(g); state == fecRecovered {
 		st.store(pkt)
 		recovered = append(recovered, pkt)
 		recovered = append(recovered, st.tryRecoverPending()...)
 	} else if state == fecNeedMore {
+		// Only an incomplete group outlives the DataChannel callback.
+		g.xorBuf = append([]byte(nil), g.xorBuf...)
 		st.pending = append(st.pending, g)
 		if len(st.pending) > fecMaxPending {
-			st.pending = st.pending[len(st.pending)-fecMaxPending:]
+			st.pending[0] = fecParityGroup{}
+			st.pending = st.pending[1:]
 		}
 	}
 	out := st.out
@@ -164,16 +170,41 @@ const (
 	fecInvalid
 )
 
+// Map a 16-bit RTP sequence to the cycle nearest the media frontier.
+// The first observation can be parity arriving ahead of the media.
+// Only media advances the frontier. Reordered packets must not rewind it.
+func (st *fecStreamReceiver) sequence(seq uint16) int64 {
+	if st.latest == 0 {
+		st.latest = 1<<16 + int64(seq)
+	}
+	return st.latest + int64(int16(seq-uint16(st.latest)))
+}
+
+// A pending group must not become valid again one full cycle later.
+// V2 cannot use a repair that far behind even at its largest window.
+func (st *fecStreamReceiver) obsolete(end int64) bool {
+	return st.latest-end > maxHighRateReorder
+}
+
 func (st *fecStreamReceiver) store(pkt *rtp.Packet) bool {
+	seq := st.sequence(pkt.SequenceNumber)
+	st.latest = max(st.latest, seq)
 	slot := &st.ring[pkt.SequenceNumber%fecRingSize]
-	if slot.valid && slot.seq == pkt.SequenceNumber {
+	if slot.valid && slot.seq == seq {
 		return false
 	}
-	cp := make([]byte, len(pkt.Payload))
+	// Only the locked FEC receiver reads this slot. Media and recovered
+	// packets can both outlive a ring wrap, so never retain their buffers.
+	cp := slot.payload
+	if cap(cp) < len(pkt.Payload) || cap(cp) > videoReceiveMTU {
+		cp = make([]byte, len(pkt.Payload))
+	} else {
+		cp = cp[:len(pkt.Payload)]
+	}
 	copy(cp, pkt.Payload)
 	*slot = fecMediaCopy{
 		valid:   true,
-		seq:     pkt.SequenceNumber,
+		seq:     seq,
 		ts:      pkt.Timestamp,
 		marker:  pkt.Marker,
 		pt:      pkt.PayloadType,
@@ -184,13 +215,16 @@ func (st *fecStreamReceiver) store(pkt *rtp.Packet) bool {
 
 func (st *fecStreamReceiver) lookup(seq uint16) *fecMediaCopy {
 	slot := &st.ring[seq%fecRingSize]
-	if slot.valid && slot.seq == seq {
+	if slot.valid && slot.seq == st.sequence(seq) {
 		return slot
 	}
 	return nil
 }
 
 func (st *fecStreamReceiver) evaluate(g fecParityGroup) (*rtp.Packet, fecEvalState) {
+	if st.obsolete(g.end) {
+		return nil, fecInvalid
+	}
 	missingCount := 0
 	var missingSeq uint16
 	for i := 0; i < g.count; i++ {
@@ -232,8 +266,12 @@ func (st *fecStreamReceiver) evaluate(g fecParityGroup) (*rtp.Packet, fecEvalSta
 	if int(plen) == 0 || int(plen) > len(buf) {
 		return nil, fecInvalid
 	}
-	payload := make([]byte, plen)
-	copy(payload, buf[:plen])
+	// The private scratch is now the recovered payload. Cap the slice
+	// and avoid retaining oversized parity for a small packet.
+	payload := buf[:plen:plen]
+	if len(buf) > videoReceiveMTU {
+		payload = append([]byte(nil), payload...)
+	}
 	return &rtp.Packet{
 		Header: rtp.Header{
 			Version:        2,
@@ -245,6 +283,19 @@ func (st *fecStreamReceiver) evaluate(g fecParityGroup) (*rtp.Packet, fecEvalSta
 		},
 		Payload: payload,
 	}, fecRecovered
+}
+
+// A pending group needs at least two packets. Only a newly stored
+// member can change that. Once a recovery starts, keep the full cascade
+// for overlapping groups. The uint16 difference handles sequence wrap.
+func (st *fecStreamReceiver) mayComplete(seq uint16) bool {
+	for i := range st.pending {
+		g := &st.pending[i]
+		if st.obsolete(g.end) || int(seq-g.baseSeq) < g.count {
+			return true
+		}
+	}
+	return false
 }
 
 func (st *fecStreamReceiver) tryRecoverPending() []*rtp.Packet {
@@ -263,6 +314,7 @@ func (st *fecStreamReceiver) tryRecoverPending() []*rtp.Packet {
 				keep = append(keep, g)
 			}
 		}
+		clear(st.pending[len(keep):])
 		st.pending = keep
 		if !progressed {
 			break

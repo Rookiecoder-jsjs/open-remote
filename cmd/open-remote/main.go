@@ -180,6 +180,7 @@ func main() {
 		codecs := flags.String("codecs", "h264", "video codecs the native viewer can decode")
 		softCodecs := flags.String("soft-codecs", "", "those of -codecs decoded on the CPU")
 		flags.Parse(args)
+		scheduleViewer(ctx)
 		viewer.DecodableCodecs = hostio.ParseCodecs(*codecs)
 		viewer.SoftwareCodecs = hostio.ParseCodecs(*softCodecs)
 		err = viewer.Run(ctx, *origin, isLocalOrigin(*origin), os.Stdin, os.Stdout)
@@ -209,8 +210,11 @@ func main() {
 		logging.Event("error")
 		logging.Flush()
 		log.Print(err)
-		if command == "service" && len(args) > 0 && (args[0] == "install" || args[0] == "vdd-install") {
-			os.Exit(winsvc.InstallExitCode(err))
+		if command == "service" && len(args) > 0 {
+			switch args[0] {
+			case "install", "vdd-install", "vdd-check", "microphone-install", "microphone-check", "microphone-setup":
+				os.Exit(winsvc.InstallExitCode(err))
+			}
 		}
 		os.Exit(1)
 	}
@@ -237,11 +241,19 @@ func serve(ctx context.Context, args []string) error {
 	relayOnly := flags.Bool("relay-only", false, "require TURN for both peers")
 	noRelay := flags.Bool("disable-relay", false, "never offer TURN: peers connect directly or not at all, overriding -turn-url")
 	admin2FA := flags.Bool("admin-require-2fa", true, "require two-step verification for /admin; false lets administrators who have not turned it on sign in with a password")
+	checkUpdates := flags.Bool("check-updates", true, "periodically check the signed release feed for newer server versions to notify /admin")
 	relayKbps := flags.Int("relay-video-kbps", 0, "optional administrator safety limit for TURN video (kbps, 0 disables this override)")
 	maxSession := flags.Duration("max-session", 4*time.Hour, "maximum connected session time (up to 24h)")
 	flags.Parse(args)
+	resolvedServerVersion := strings.TrimPrefix(strings.TrimSpace(*serverVersion), "v")
+	if resolvedServerVersion == "" {
+		candidate := strings.TrimPrefix(strings.TrimSpace(buildVersion), "v")
+		if (signal.Compatibility{ServerVersion: candidate}).Validate() == nil {
+			resolvedServerVersion = candidate
+		}
+	}
 	compatibility := signal.Compatibility{
-		ServerVersion: *serverVersion, MinimumController: *minController, MinimumHost: *minHost,
+		ServerVersion: resolvedServerVersion, MinimumController: *minController, MinimumHost: *minHost,
 		ForceHostUpdate: *forceUpdate,
 	}
 	if err := compatibility.Validate(); err != nil {
@@ -336,7 +348,7 @@ func serve(ctx context.Context, args []string) error {
 		}
 		stats = &signal.RelayStats{Context: ctx, URL: *statsURL, Token: turnrelay.StatsToken(secret)}
 	}
-	broker := signal.NewServer(signal.ServerConfig{RelayStats: stats, TrustedProxy: trustedProxy, RelayOnly: *relayOnly, RelayDisabled: *noRelay, RelayVideoBitrate: *relayKbps * 1000, MaxSession: *maxSession, MaxConnections: *maxConnections, HostKey: hostKey, Accounts: accounts, Mailer: mailer, AdminEmails: adminEmails, AdminWithout2FA: !*admin2FA, UpdatesDirectory: *updatesDir, Compatibility: compatibility, FlutterWebDirectory: *flutterWebDir, IssueICE: func(expiry time.Time) []signal.ICEServer {
+	broker := signal.NewServer(signal.ServerConfig{RelayStats: stats, TrustedProxy: trustedProxy, RelayOnly: *relayOnly, RelayDisabled: *noRelay, RelayVideoBitrate: *relayKbps * 1000, MaxSession: *maxSession, MaxConnections: *maxConnections, HostKey: hostKey, Accounts: accounts, Mailer: mailer, AdminEmails: adminEmails, AdminWithout2FA: !*admin2FA, UpdatesDirectory: *updatesDir, ServerUpdate: signal.ServerUpdateConfig{Enabled: *checkUpdates}, Compatibility: compatibility, FlutterWebDirectory: *flutterWebDir, IssueICE: func(expiry time.Time) []signal.ICEServer {
 		var servers []signal.ICEServer
 		if *stun != "" {
 			servers = append(servers, signal.ICEServer{URLs: []string{*stun}})

@@ -20,6 +20,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"github.com/pepedd864/open-remote/internal/hostio"
 )
 
 // open-remote ctl drives the running OpenRemote app from the command line.
@@ -549,10 +551,12 @@ func parseBitrate(s string) (int, error) {
 		mult, lower = 1e3, strings.TrimSuffix(lower, "k")
 	}
 	v, err := strconv.ParseFloat(lower, 64)
-	if err != nil || v*mult < 100000 {
-		return 0, fmt.Errorf("bad bitrate %q, want e.g. 8m, 8000000 or auto", s)
+	bps := v * mult
+	// A positive range check also rejects NaN and both infinities.
+	if err != nil || !(bps >= hostio.MinVideoBitrate && bps <= hostio.MaxVideoBitrate) {
+		return 0, fmt.Errorf("bad bitrate %q, want %d..%d bps (e.g. 8m) or auto", s, hostio.MinVideoBitrate, hostio.MaxVideoBitrate)
 	}
-	return int(v * mult), nil
+	return int(bps), nil
 }
 
 func clamp(v, lo, hi int) int { return min(max(v, lo), hi) }

@@ -342,9 +342,15 @@ func (st *fecStream) addPacket(header *rtp.Header, payload []byte) {
 	}
 	st.xorMPT ^= mpt
 	if len(payload) > len(st.xorBuf) {
-		grown := make([]byte, len(payload))
-		copy(grown, st.xorBuf)
-		st.xorBuf = grown
+		// resetGroup zeroes the used prefix. Never retain oversized
+		// payloads across groups, even for a malformed local input.
+		if len(payload) > cap(st.xorBuf) {
+			grown := make([]byte, len(payload))
+			copy(grown, st.xorBuf)
+			st.xorBuf = grown
+		} else {
+			st.xorBuf = st.xorBuf[:len(payload)]
+		}
 	}
 	for i, b := range payload {
 		st.xorBuf[i] ^= b
@@ -373,8 +379,12 @@ func (st *fecStream) resetGroup() {
 	st.xorTS = 0
 	st.xorLen = 0
 	st.xorMPT = 0
-	clear(st.xorBuf)
-	st.xorBuf = st.xorBuf[:0]
+	if cap(st.xorBuf) > 1500 {
+		st.xorBuf = nil
+	} else {
+		clear(st.xorBuf)
+		st.xorBuf = st.xorBuf[:0]
+	}
 }
 
 // isRTPKeyframePayload inspects an RTP H.264/H.265 packet payload (single NAL,

@@ -18,8 +18,9 @@ class NvencEncoder final : public DirectEncoder {
  public:
   // Returns nullptr when the adapter is not NVIDIA, nvEncodeAPI64.dll is
   // absent/incompatible, or the driver rejects the low-latency configuration.
+  // [color]: 0 = 8-bit 4:2:0 (NV12), 1 = 8-bit 4:4:4 (AYUV), 2 = 10-bit HDR10 (P010).
   static std::unique_ptr<NvencEncoder> Open(ID3D11Device* device, int width, int height, int fps, int bitrate,
-                                            bool hevc, FILE* log = nullptr);
+                                            bool hevc, FILE* log = nullptr, uint8_t color = 0);
   ~NvencEncoder() override;
 
   bool Encode(ID3D11Texture2D* texture, int64_t pts, int64_t duration, bool idr, const Output& output) override;

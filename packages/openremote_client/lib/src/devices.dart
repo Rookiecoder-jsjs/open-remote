@@ -157,13 +157,13 @@ mixin _OpenRemoteDevicesMixin on _OpenRemoteClientBase {
     await _send('POST', '/api/account/devices/$id/disconnect', token: token);
   }
 
-  /// Ends the session device [id] is serving so this client can connect
-  /// ("接管设备"); completes once the device accepts sessions again.
+  /// Request takeover for the next desktop join. Never fall back to a
+  /// legacy server's unconditional disconnect if the new route is absent.
   Future<void> takeOver(String id) async {
     final token = _requireToken();
     if (!_idPattern.hasMatch(id))
       throw const ORClientFailure(ORClientFailure.invalidRequest);
-    await _send('POST', '/api/account/devices/$id/takeover', token: token);
+    await _send('POST', '/api/account/devices/$id/takeover-request', token: token);
   }
 
   // ---- Remote assistance & favorite devices ----------------------------

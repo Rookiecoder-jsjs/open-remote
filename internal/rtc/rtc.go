@@ -17,11 +17,17 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
+const (
+	iceDisconnected  = 3 * time.Second
+	iceFailed        = 8 * time.Second
+	lanDesktopFailed = 17 * time.Second
+)
+
 // ConfigureSettings applies the shared ICE timeout, loopback, and SCTP sizing
 // configuration to a WebRTC SettingEngine.
 func ConfigureSettings(settings *webrtc.SettingEngine, includeLoopback, loopbackOnly bool, sctpMaxMessage uint32) {
 	settings.SetIncludeLoopbackCandidate(includeLoopback || loopbackOnly)
-	settings.SetICETimeouts(3*time.Second, 8*time.Second, time.Second)
+	settings.SetICETimeouts(iceDisconnected, iceFailed, time.Second)
 	settings.SetSCTPMaxMessageSize(sctpMaxMessage)
 	if loopbackOnly {
 		RestrictToLoopback(settings)
@@ -82,10 +88,30 @@ func PeerConfig(msg sigproto.Message) webrtc.Configuration {
 	return peerConfig(msg, strings.ToLower(strings.TrimSpace(appenv.Get("RELAY_TRANSPORT"))))
 }
 
+func pairedDesktop(msg sigproto.Message) bool {
+	return msg.LAN && (msg.Mode == sigproto.ModeView || msg.Mode == sigproto.ModeControl)
+}
+
+// InitialPeerTimeout keeps the previous 3+8 second startup budget on a
+// paired desktop. Pion also uses the sum of both ICE timers while checking
+// an initial route, before there is a live session to recover.
+func InitialPeerTimeout(msg sigproto.Message, otherwise time.Duration) time.Duration {
+	if pairedDesktop(msg) {
+		return min(otherwise, iceDisconnected+iceFailed)
+	}
+	return otherwise
+}
+
 // RestrictLAN binds media to the address of the authenticated signaling socket.
 func RestrictLAN(se *webrtc.SettingEngine, msg sigproto.Message) {
 	if !msg.LAN {
 		return
+	}
+	// Paired desktops cannot renegotiate ICE. Keep the selected pair for a
+	// short suspend, but still fence input after 3s and never extend the
+	// authenticated LAN socket's lifetime (including revocation and stop).
+	if pairedDesktop(msg) {
+		se.SetICETimeouts(iceDisconnected, lanDesktopFailed, time.Second)
 	}
 	own := net.ParseIP(msg.LANIP)
 	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})

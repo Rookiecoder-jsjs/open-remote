@@ -22,6 +22,14 @@ func TestInstallExitCode(t *testing.T) {
 		want int
 	}{
 		{"success", nil, 0},
+		{"restart", componentFailure(componentRestart, errors.New("reboot")), 14},
+		{"native setup", componentFailure(vddDriverFailed, windows.Errno(0xe0000247)), int(uint32(0xe0000247))},
+		{"win32 setup", componentFailure(vddDriverFailed, windows.Errno(87)), 0x20000057},
+		{"mic cancel", componentFailure(micSetup, windows.ERROR_CANCELLED), 11},
+		{"timeout", cableHTTPError(windows.Errno(12002)), 30},
+		{"network", cableHTTPError(windows.Errno(12007)), 31},
+		{"tls", cableHTTPError(windows.Errno(12175)), 32},
+		{"corrupt", componentFailure(micPackage, errors.New("wrong bytes")), 34},
 		{"foreign display", fmt.Errorf("wrapped: %w", errForeignVDD), 10},
 		{"cancel", windows.ERROR_CANCELLED, 11},
 		{"denied", fmt.Errorf("registry: %w", windows.ERROR_ACCESS_DENIED), 12},

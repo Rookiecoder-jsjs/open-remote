@@ -217,6 +217,54 @@ extension _SessionActions on _PhoneSessionPageState {
     }
   }
 
+  Future<void> _runPortraitSubpage(Future<void> Function() open) async {
+    if (!mounted) return;
+    _dismissHint?.call();
+    _dismissHint = null;
+    _modalOpen = true;
+    _syncMediaPause();
+    _releaseAllInput();
+    _syncMobileInputState();
+    final lockPortrait = !_orientationRestored && _lockPortraitOnExit;
+    if (lockPortrait) {
+      unawaited(_setSessionOrientation(false));
+    }
+    _setImmersive(false);
+    unawaited(_setStatusBar(hidden: false));
+    try {
+      await open();
+    } finally {
+      if (mounted) {
+        _modalOpen = false;
+        _syncMediaPause();
+        if (!_orientationRestored) {
+          _applyOrientation();
+          unawaited(_setStatusBar(hidden: true));
+          _setImmersive(
+            (_lockPortraitOnExit ? _m.landscape : _landscapeNow) && !_inPip,
+          );
+        }
+        _syncMobileInputState();
+      }
+    }
+  }
+
+  Future<void> _openFiles(
+    BuildContext panelContext, {
+    required bool side,
+  }) async {
+    final onFiles = widget.onFiles;
+    if (!mounted || onFiles == null) return;
+    if (side) {
+      _closeSidePanel();
+    } else {
+      Navigator.pop(panelContext);
+    }
+    await _runPortraitSubpage(
+      () => onFiles(context, _relayOnly || _stats.route == 'relay'),
+    );
+  }
+
   Future<void> _openSharedKeyboardSettings(
     BuildContext panelContext, {
     required bool side,
@@ -227,6 +275,8 @@ extension _SessionActions on _PhoneSessionPageState {
       Navigator.pop(panelContext);
     }
     _modalOpen = true;
+    _syncMediaPause();
+    _releaseAllInput();
     _syncMobileInputState();
     try {
       await Navigator.of(context).push(
@@ -239,6 +289,7 @@ extension _SessionActions on _PhoneSessionPageState {
       );
     } finally {
       _modalOpen = false;
+      if (mounted) _syncMediaPause();
       await _keyboardSettings.load();
       await _mobileInput.load();
       _syncMobileInputState();
@@ -248,6 +299,8 @@ extension _SessionActions on _PhoneSessionPageState {
   Future<void> _showAccessibilityDisclosure(BuildContext dialogContext) async {
     final s = S.of(dialogContext);
     _modalOpen = true;
+    _syncMediaPause();
+    _releaseAllInput();
     _syncMobileInputState();
     try {
       final proceed = await showOUDialog<bool>(
@@ -279,6 +332,7 @@ extension _SessionActions on _PhoneSessionPageState {
       }
     } finally {
       _modalOpen = false;
+      if (mounted) _syncMediaPause();
       _syncMobileInputState();
     }
   }
@@ -381,6 +435,7 @@ extension _SessionActions on _PhoneSessionPageState {
   }
 
   void _resetPicture() {
+    _endPointerDrag();
     _zoomIndicatorTimer?.cancel();
     _setState(() {
       _zoom = 1;

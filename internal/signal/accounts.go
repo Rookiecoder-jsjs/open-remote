@@ -663,10 +663,8 @@ func (b *broker) disconnectHostLocked(user, device string) bool {
 	return stopped
 }
 
-// takeOverDevice ends the session a device on the account is serving, so
-// this client can connect instead ("接管设备"). It reserves the device briefly
-// for the caller and returns once the host is idle (resident reset complete or
-// fresh host connection registered), or 504.
+// takeOverDevice only arms the next authenticated join on supported hosts.
+// Legacy hosts and display leases still use the original reset barrier.
 func (b *broker) takeOverDevice(w http.ResponseWriter, r *http.Request) {
 	id, ok := b.config.Accounts.authenticate(r.Header.Get("Authorization"))
 	if !ok {
@@ -695,6 +693,21 @@ func (b *broker) takeOverDevice(w http.ResponseWriter, r *http.Request) {
 		accountError(w, 409, "对方尚未开启同账号控制")
 		return
 	}
+	if entry != nil && entry.busy && (entry.takeoverApproval || presence != nil && presence.takeoverApproval) {
+		err := b.armTakeoverLocked(entry, presence, id, device)
+		b.mu.Unlock()
+		if err != nil {
+			accountError(w, 409, err.Error())
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if lease, active := b.activeTakeoverLocked(baseKey); active && lease.viewer != nil {
+		b.mu.Unlock()
+		accountError(w, 409, errAccountHostBusy.Error())
+		return
+	}
 	b.takeovers[baseKey] = takeoverLease{
 		user:   id.User,
 		key:    id.key,
@@ -712,16 +725,7 @@ func (b *broker) takeOverDevice(w http.ResponseWriter, r *http.Request) {
 	wasResident := entry != nil && entry.resident
 	wasBusy := entry != nil && entry.busy
 	if wasBusy {
-		entry.replacement = nil
-		entry.takenOver = true
-		if wasResident {
-			entry.resetting = true
-			if entry.cancelPair != nil {
-				entry.cancelPair(endCause(sigproto.ErrTakenOver))
-			}
-		} else {
-			entry.stopPresence()
-		}
+		entry.endForTakeoverLocked()
 	}
 	watch := &watcher{owner: id, changed: make(chan struct{}, 1), stop: func() {}}
 	b.watchers[watch] = struct{}{}

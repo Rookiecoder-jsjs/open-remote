@@ -62,8 +62,8 @@ extension AppStateDevices on AppState {
   DateTime sessionSince(MockDevice device) =>
       _sessionSince[device.id] ?? DateTime.now();
 
-  /// Ends the session another device has with [device] (takeover); the
-  /// device is ready for this one when it returns. Throws [ORClientFailure].
+  /// Register intent before opening the new desktop session. A protected
+  /// host stays busy until it approves that join.
   Future<void> takeOver(MockDevice device) async {
     if (!connected) return;
     if (localSession(device) || sessionUnavailable(device)) {

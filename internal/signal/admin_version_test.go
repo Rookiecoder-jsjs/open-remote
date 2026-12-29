@@ -183,12 +183,13 @@ func TestAdminDeviceAndOverviewVersions(t *testing.T) {
 	}
 
 	var overview struct {
+		OnlineUsers    int                  `json:"onlineUsers"`
 		OnlineDevices  int                  `json:"onlineDevices"`
 		ServerVersion  string               `json:"serverVersion"`
 		ClientVersions []clientVersionCount `json:"clientVersions"`
 	}
 	adminRequest(t, server.URL, "GET", "/admin/api/overview", admin.Token, 200, &overview)
-	if overview.OnlineDevices != 3 || overview.ServerVersion != "0.4.0" {
+	if overview.OnlineUsers != 1 || overview.OnlineDevices != 3 || overview.ServerVersion != "0.4.0" {
 		t.Fatalf("overview %+v", overview)
 	}
 	wantVersions := []clientVersionCount{
@@ -490,9 +491,24 @@ func TestAdminAccountsAndDevicesPaginationAndFiltering(t *testing.T) {
 			}
 		}
 	}
+	checkOnline := func(users, devices int) {
+		t.Helper()
+		var overview struct {
+			OnlineUsers   int `json:"onlineUsers"`
+			OnlineDevices int `json:"onlineDevices"`
+		}
+		overview.OnlineUsers = -1 // A missing field must not pass as zero.
+		adminRequest(t, server.URL, "GET", "/admin/api/overview", admin.Token, 200, &overview)
+		if overview.OnlineUsers != users || overview.OnlineDevices != devices {
+			t.Fatalf("overview %+v, want %d users and %d devices", overview, users, devices)
+		}
+	}
+	checkOnline(0, 0)
 	register(u1, Device{ID: devA, Name: "Alpha Mac", Platform: "macos", AppVersion: "0.10.0", AppBuild: "1", Protocol: controlProtocol})
 	register(u1Win, Device{ID: devB, Name: "Alpha PC", Platform: "windows", AppVersion: "0.4.0", AppBuild: "121", Protocol: controlProtocol})
+	checkOnline(1, 2)
 	register(u2, Device{ID: devC, Name: "Beta Phone", Platform: "android"})
+	checkOnline(2, 3)
 
 	store.recordSource("alpha@example.com", devA, "192.0.2.11")
 	store.recordSource("alpha@example.com", devB, "192.0.2.2")
@@ -575,4 +591,6 @@ func TestAdminAccountsAndDevicesPaginationAndFiltering(t *testing.T) {
 	} {
 		adminRequest(t, server.URL, "GET", bad, admin.Token, 400, nil)
 	}
+	adminRequest(t, server.URL, "POST", "/admin/api/accounts/beta@example.com/logout", admin.Token, 204, nil)
+	checkOnline(1, 2)
 }

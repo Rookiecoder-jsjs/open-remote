@@ -900,8 +900,16 @@ std::pair<int, int> EncodedSize(const CaptureFormat& format, const RECT& bounds)
   const bool portrait = sh > sw;
   const int long_limit = (std::max)(format.limit_width, format.limit_height);
   const int short_limit = (std::min)(format.limit_width, format.limit_height);
-  const int limit_w = (std::min)(portrait ? short_limit : long_limit, portrait ? 2304 : 4096);
-  const int limit_h = (std::min)(portrait ? long_limit : short_limit, portrait ? 4096 : 2304);
+  // W1. The negotiated trial has no software fallback.
+  const bool native = format.native_pixels && format.hevc && !format.color && !format.av1 && format.encoder != "software";
+  const int wide = (std::min)(long_limit, native ? 7680 : 4096);
+  const int narrow = (std::min)(short_limit, native ? 4320 : 2304);
+  const int limit_w = portrait ? narrow : wide;
+  const int limit_h = portrait ? wide : narrow;
+  if (native && limit_w <= sw && limit_h <= sh &&
+      std::abs(limit_w * sh - limit_h * sw) < 2 * (std::max)(sw, sh)) {
+    return {limit_w, limit_h};
+  }
   const double scale = (std::min)({1.0, static_cast<double>(limit_w) / sw, static_cast<double>(limit_h) / sh});
   return {(std::max)(2, static_cast<int>(scale * sw) & ~1),
           (std::max)(2, static_cast<int>(scale * sh) & ~1)};
@@ -1098,7 +1106,6 @@ void ScreenStreamer::Run(CaptureFormat format, std::function<bool(const uint8_t*
   // display's 120 ms budget. Permanent failures still fall back immediately.
   const bool managed = format.display.empty() ? !virtual_display::Device().empty()
                                               : virtual_display::IsVirtualDevice(format.display);
-  // strategy: W1
   const CaptureBackendPlan backend_plan =
       ChooseCaptureBackend(format.prefer_dxgi, FollowsInputDesktop(), format.require_extended_display, managed);
   auto desktop = std::make_unique<Desktop>(width, height, format.display, !backend_plan.allow_wgc_fallback);
@@ -1308,7 +1315,6 @@ void ScreenStreamer::Run(CaptureFormat format, std::function<bool(const uint8_t*
     }
   } period{timer};
   auto sleep_until = [this, timer](std::chrono::steady_clock::time_point when) {
-    // strategy: S3
     const auto left = when - std::chrono::steady_clock::now();
     if (left <= std::chrono::steady_clock::duration::zero()) return;
     auto sleep = [&] {
@@ -1589,7 +1595,6 @@ void ScreenStreamer::Run(CaptureFormat format, std::function<bool(const uint8_t*
     // A still screen: a few more passes over the same picture let the
     // encoder sharpen it, then nothing is sent until something changes (or
     // the viewer asks for a keyframe).
-    // strategy: W3
     idle = fresh ? 0 : idle + 1;
     const int cadence = video_cadence_.load();
     if (cadence != previous_cadence) {
@@ -1679,7 +1684,6 @@ void ScreenStreamer::Run(CaptureFormat format, std::function<bool(const uint8_t*
       }
       encode_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t2).count();
     }
-    // strategy: W2
     HANDLE arrived = desktop->frame_event();
     if (!arrived) {
       if (desktop->used_dxgi() && desktop->dxgi_native_pace() && dxgi_fresh) {

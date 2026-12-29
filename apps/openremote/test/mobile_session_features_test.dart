@@ -10,6 +10,7 @@ import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:openremote_app/ctl/session_control.dart';
 import 'package:openremote_app/pages/phone_session.dart';
 import 'package:openremote_app/pages/session/remote_models.dart';
 import 'package:openremote_app/pages/session/session_hint.dart';
@@ -236,6 +237,10 @@ void main() {
           greaterThan(tester.allWidgets.toList().indexOf(tester.widget(display))),
         );
       }
+      final colorSwitch = find.descendant(
+        of: colorRow,
+        matching: find.byType(ORSwitch),
+      );
       await tester.scrollUntilVisible(trueColor.hitTestable(), 110, scrollable: displayScroll);
       if (platform == TargetPlatform.android) {
         expect(
@@ -244,13 +249,11 @@ void main() {
           ),
           findsOneWidget,
         );
+        // Unavailable items show inline reason text and stay non-clickable (no duplicate toast).
         await tester.tap(trueColor);
         await tester.pump();
         expect(codecCommands, isEmpty);
-        expectTopToast(
-          'This Android device did not pass the H.265 4:4:4 hardware decoding check',
-        );
-        await tester.pump(const Duration(seconds: 2));
+        expect(toast, findsNothing);
 
         await event({
           'kind': 'codec-options',
@@ -263,17 +266,13 @@ void main() {
         await tester.tap(trueColor);
         await tester.pump();
         expect(codecCommands, isEmpty);
-        expectTopToast(macReason);
-        await tester.pump(const Duration(milliseconds: 200));
-        await tester.pump(const Duration(seconds: 5));
-        await tester.pump(const Duration(milliseconds: 300));
-        await tester.pump();
+        expect(toast, findsNothing);
 
         options.add({'codec': 'h265-444', 'hardware': true});
         await event({'kind': 'codec-options', 'codec': 'h265', 'codecs': options});
       }
 
-      await tester.tap(trueColor);
+      await tester.tap(colorSwitch);
       await tester.pump();
       expect(codecCommands.single, containsPair('codec', 'h265-444'));
       expect(inColorRow('Switching colour mode…'), findsOneWidget);
@@ -285,11 +284,7 @@ void main() {
       });
       expect(inColorRow('Switching colour mode…'), findsOneWidget);
       expect(toast, findsNothing);
-      final colorCheck = find.descendant(
-        of: colorRow,
-        matching: find.byIcon(Icons.check_rounded),
-      );
-      expect(colorCheck, findsNothing);
+      expect(tester.widget<ORSwitch>(colorSwitch).value, isFalse);
 
       await event({
         'kind': 'codec-error',
@@ -308,7 +303,7 @@ void main() {
       expect(toast, findsNothing);
       expect(inColorRow(timeout), findsOneWidget);
 
-      await tester.tap(trueColor);
+      await tester.tap(colorSwitch);
       await tester.pump();
       expect(codecCommands, hasLength(2));
       await event({
@@ -319,7 +314,7 @@ void main() {
       });
       expect(inPanel('Switching colour mode…'), findsNothing);
       expect(inColorRow(timeout), findsNothing);
-      expect(colorCheck, findsOneWidget);
+      expect(tester.widget<ORSwitch>(colorSwitch).value, isTrue);
       await tester.pumpWidget(const SizedBox.shrink());
     });
   }
@@ -490,55 +485,6 @@ void main() {
     expect(retriedFormat['id'], isNot(latestFormat['id']));
     await applied(retriedFormat);
 
-    await tester.tap(find.text('Bitrate'));
-    await tester.pumpAndSettle();
-    final custom = find.text('Custom limit');
-    final bitratePanel = find.byKey(const ValueKey('session-panel-bitrate'));
-    await tester.scrollUntilVisible(
-      custom.hitTestable(), 100,
-      scrollable: find.descendant(of: bitratePanel, matching: find.byType(Scrollable)),
-    );
-    await tester.tap(custom);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('10 Mbps'));
-    await tester.pumpAndSettle();
-    expect(find.descendant(of: stream, matching: find.text('Custom limit 10 Mbps')), findsOneWidget);
-    final bitrate = commands.singleWhere((c) => c['kind'] == 'quality-set');
-    expect(bitrate['bitrate'], 10000000);
-    expect(commands.where((c) => c['kind'] == 'video-format-set'), hasLength(3));
-    await event({
-      'kind': 'quality-applied',
-      'id': bitrate['id'],
-      'bitrate': 8000000,
-    });
-    expect(commands.where((c) => c['kind'] == 'quality-set'), hasLength(1));
-
-    await tester.tap(find.text('Bitrate'));
-    await tester.pumpAndSettle();
-    await tester.scrollUntilVisible(
-      custom.hitTestable(), 100,
-      scrollable: find.descendant(of: bitratePanel, matching: find.byType(Scrollable)),
-    );
-    await tester.tap(custom);
-    await tester.pumpAndSettle();
-    final customPanel = find.byKey(const ValueKey('session-panel-customBitrate'));
-    await tester.scrollUntilVisible(
-      find.text('500 Mbps').hitTestable(), 140,
-      scrollable: find.descendant(of: customPanel, matching: find.byType(Scrollable)),
-    );
-    await tester.tap(find.text('500 Mbps'));
-    await tester.pumpAndSettle();
-    final highBitrate = commands.last;
-    expect(highBitrate['kind'], 'quality-set');
-    expect(highBitrate['bitrate'], 500000000);
-    await event({
-      'kind': 'quality-applied',
-      'id': highBitrate['id'],
-      'bitrate': 500000000,
-      'target': 16000000,
-    });
-    expect(commands.where((c) => c['kind'] == 'video-format-set'), hasLength(3));
-
     await tester.tap(find.byTooltip('Back'));
     await tester.pumpAndSettle();
     final display = find.byKey(const ValueKey('session-panel-display'));
@@ -580,6 +526,117 @@ void main() {
     await tester.pump(const Duration(seconds: 8));
     expect(readingDisplays, findsNothing);
     expect(find.text('Remote displays unavailable'), findsOneWidget);
+
+    // Exercise modal transitions after the independent display-list timeout.
+    await tester.tap(find.byTooltip('Back'));
+    await tester.pumpAndSettle();
+    final qualityItem = find.descendant(of: controls, matching: find.text('Quality'));
+    await tester.drag(controls, const Offset(0, -300));
+    await tester.pumpAndSettle();
+    await tester.tap(qualityItem);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Bitrate'));
+    await tester.pumpAndSettle();
+    final custom = find.text('Custom');
+    expect(find.text('Auto').hitTestable(), findsOneWidget);
+    expect(find.text('10 Mbps'), findsNothing);
+    await tester.tap(custom.hitTestable());
+    await tester.pumpAndSettle();
+    final field = find.descendant(of: find.byType(ORDialog), matching: find.byType(EditableText));
+    final bitrateSlider = find.descendant(of: find.byType(ORDialog), matching: find.byType(ORSlider));
+    await tester.enterText(field, '500.1');
+    await tester.pumpAndSettle();
+    expect(tester.widget<ORButton>(find.widgetWithText(ORButton, 'Save')).onPressed, isNull);
+    await tester.enterText(field, '10.5');
+    await tester.pumpAndSettle();
+    expect(tester.widget<ORSlider>(bitrateSlider).value, inExclusiveRange(0, 1));
+    expect(commands.where((c) => c['kind'] == 'quality-set'), isEmpty);
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(find.descendant(of: stream, matching: find.text('Custom limit 10.5 Mbps')), findsOneWidget);
+    final bitrate = commands.singleWhere((c) => c['kind'] == 'quality-set');
+    expect(bitrate['bitrate'], 10500000);
+    expect(commands.where((c) => c['kind'] == 'video-format-set'), hasLength(3));
+    await event({
+      'kind': 'quality-applied',
+      'id': bitrate['id'],
+      'bitrate': 8000000,
+    });
+    expect(commands.where((c) => c['kind'] == 'quality-set'), hasLength(1));
+
+    await tester.tap(find.text('Bitrate'));
+    await tester.pumpAndSettle();
+    await tester.tap(custom.hitTestable());
+    await tester.pumpAndSettle();
+    await tester.enterText(field, '5');
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(commands.where((c) => c['kind'] == 'quality-set'), hasLength(1));
+    await tester.tap(custom.hitTestable());
+    await tester.pumpAndSettle();
+    expect(tester.widget<EditableText>(field).controller.text, '8');
+    await tester.drag(bitrateSlider, const Offset(400, 0));
+    await tester.pumpAndSettle();
+    expect(tester.widget<EditableText>(field).controller.text, '500');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    final highBitrate = commands.last;
+    expect(highBitrate['kind'], 'quality-set');
+    expect(highBitrate['bitrate'], 500000000);
+    expect(highBitrate.containsKey('autoBitrate'), isFalse);
+    await event({
+      'kind': 'quality-applied',
+      'id': highBitrate['id'],
+      'bitrate': 500000000,
+      'target': 16000000,
+    });
+    expect(commands.where((c) => c['kind'] == 'video-format-set'), hasLength(3));
+
+    final screen = tester.state(find.byType(PhoneSessionPage)) as CtlScreen;
+    expect(screen.ctlStats!.value.bitrate, 500000000);
+    // 30 Mbps and Auto use the same numeric fallback but are different requests.
+    await tester.tap(find.text('Bitrate'));
+    await tester.pumpAndSettle();
+    await tester.tap(custom.hitTestable());
+    await tester.pumpAndSettle();
+    await tester.enterText(field, '30');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(commands.last['bitrate'], defaultSessionBitrate);
+    expect(commands.last.containsKey('autoBitrate'), isFalse);
+    final manualId = commands.last['id'];
+    await event({'kind': 'quality-applied', 'id': manualId, 'bitrate': defaultSessionBitrate});
+    expect(screen.ctlStats!.value.bitrate, defaultSessionBitrate);
+    await tester.tap(find.text('Bitrate'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Auto').hitTestable());
+    await tester.pumpAndSettle();
+    expect(commands.last['autoBitrate'], isTrue);
+    await event({'kind': 'quality-applied', 'id': commands.last['id'], 'bitrate': defaultSessionBitrate});
+    expect(screen.ctlStats!.value.bitrate, isNull);
+    await event({'kind': 'quality-applied', 'id': manualId, 'bitrate': defaultSessionBitrate});
+    expect(screen.ctlStats!.value.bitrate, isNull);
+
+    // Control commands use the same acknowledgement rules but are not preferences.
+    screen.setBitrate(80000000);
+    await tester.pump();
+    expect(commands.last['bitrate'], 80000000);
+    await event({'kind': 'quality-applied', 'id': commands.last['id'], 'bitrate': 64000000});
+    expect(screen.ctlStats!.value.bitrate, 64000000);
+    screen.setBitrate(null);
+    await tester.pump();
+    expect(commands.last['autoBitrate'], isTrue);
+    await event({'kind': 'quality-applied', 'id': commands.last['id'], 'bitrate': defaultSessionBitrate});
+    expect(screen.ctlStats!.value.bitrate, isNull);
+
+    await tester.tap(find.byTooltip('Back'));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      displayItem.hitTestable(), 80,
+      scrollable: find.descendant(of: controls, matching: find.byType(Scrollable)).first,
+    );
+    await tester.tap(displayItem);
+    await tester.pumpAndSettle();
 
     const physical = {
       'id': '1',
@@ -1034,7 +1091,9 @@ void main() {
     await tester.tap(mic);
     await tester.pumpAndSettle();
     expect(micStates, [true]);
-    await event({'kind': 'microphone-setup'});
+    await event({'kind': 'microphone-setup', 'stage': 'download'});
+    expect(find.text('Downloading the microphone driver on the host…'), findsOneWidget);
+    await event({'kind': 'microphone-setup', 'stage': 'install'});
     expect(
       find.text(
         'Confirm the virtual microphone installation on the remote Mac.',
@@ -1207,7 +1266,7 @@ void main() {
     expect(pending, findsNothing);
     expect(find.text('Remote displays unavailable'), findsOneWidget);
     expect(find.text('The host has no desktop available. Sign in on that computer first'), findsOneWidget);
-    expect(find.text('Details'), findsOneWidget);
+    expect(find.text('Details'), findsNothing);
     expect(find.text(problem), findsNothing);
     expect(find.descendant(of: display, matching: find.text(problem)), findsNothing);
     expect(tester.takeException(), isNull);

@@ -402,6 +402,57 @@ const _installSpinner = SizedBox(
   child: ORLoading(strokeWidth: 2),
 );
 
+typedef _InstallIssue = ({String code, int? number});
+
+// Exit codes from winsvc.InstallExitCode. Tagged Win32 errors stay distinct
+// from the small setup-stage codes and the PnP problem numbers.
+_InstallIssue _displayIssue(int value) {
+  if (value >= 1001 && value <= 1255) return (code: 'vdd_pnp', number: value - 1000);
+  if ((value & 0x20000000) != 0) {
+    return (code: 'vdd_driver', number: value >= 0xe0000000 ? value : value & 0xffff);
+  }
+  final code = switch (value) {
+    10 => 'vdd_conflict',
+    11 => 'cancelled',
+    12 => 'access_denied',
+    13 => 'files_missing',
+    14 => 'vdd_restart',
+    15 => 'vdd_arch',
+    16 => 'vdd_package',
+    17 => 'vdd_repair',
+    18 => 'vdd_missing',
+    19 => 'vdd_check',
+    20 => 'vdd_config',
+    21 => 'vdd_driver',
+    22 => 'vdd_disable',
+    23 => 'vdd_busy',
+    _ => 'install_failed',
+  };
+  return (code: code, number: code == 'install_failed' ? value : null);
+}
+
+Widget _recheck(BuildContext context, VoidCallback? action) => ORIconButton(
+  icon: Icons.refresh_rounded,
+  tooltip: S.of(context).componentRecheck,
+  size: 30,
+  onPressed: action,
+);
+
+Future<void> _showDisplayConflictHelp(BuildContext context) => showOUDialog<void>(
+  context,
+  builder: (context) {
+    final s = S.of(context);
+    return ORDialog(
+      icon: Icons.add_to_queue_outlined,
+      title: s.displayConflictTitle,
+      width: 460,
+      closeTooltip: s.done,
+      actions: [ORButton(label: s.ok, onPressed: () => Navigator.pop(context))],
+      child: Text(s.displayConflictSteps, style: context.or.text.body),
+    );
+  },
+);
+
 /// Windows service and virtual display state for [HostPermissionRows].
 mixin _HostServiceRows<T extends StatefulWidget> on State<T> {
   ({bool installed, bool running, bool virtualDisplay, bool needsUpdate, bool pathChanged})?
@@ -409,7 +460,15 @@ mixin _HostServiceRows<T extends StatefulWidget> on State<T> {
 
   /// What is being installed ('service', 'vdd'), and what failed.
   String? _installing;
-  final _failed = <String, ({String code, int? number})>{};
+  final _failed = <String, _InstallIssue>{};
+  int? _displayCheck;
+  int _checkRevision = 0;
+  bool _checking = false;
+
+  Future<void> _refresh();
+
+  bool get _displayReady =>
+      _service?.virtualDisplay == true && _displayCheck == 0 && _failed['vdd'] == null;
 
   /// The installer sets the helper up, so a healthy one is not mentioned. A row
   /// that needed attention stays to confirm the result.
@@ -421,15 +480,40 @@ mixin _HostServiceRows<T extends StatefulWidget> on State<T> {
     null => false,
   };
 
-  bool get serviceComplete => serviceReady && _service!.virtualDisplay;
+  bool get serviceComplete => serviceReady && _displayReady && _installing == null;
 
-  Future<void> refreshService() async {
-    final service = await ORRemote.hostService();
-    if (!mounted || service == _service) return;
+  Future<void> refreshService({bool force = false}) async {
+    if (!_isWindows || (_checking && !force)) return;
+    final revision = ++_checkRevision;
+    _checking = true;
+    try {
+      final service = await ORRemote.hostService();
+      if (!mounted || revision != _checkRevision) return;
+      var code = _displayCheck;
+      if (force || code == null || service?.virtualDisplay != _service?.virtualDisplay) {
+        code = await ORRemote.checkVirtualDisplay() ?? 19;
+      }
+      if (!mounted || revision != _checkRevision || (service == _service && code == _displayCheck)) return;
+      setState(() {
+        _service = service;
+        _displayCheck = code;
+        _serviceNeededWork |= service != null && !serviceReady;
+      });
+    } finally {
+      if (revision == _checkRevision) _checking = false;
+    }
+  }
+
+  Future<void> _recheckDisplay() async {
+    if (_installing != null) return;
+    setState(() => _installing = 'check');
+    await refreshService(force: true);
+    if (!mounted) return;
     setState(() {
-      _service = service;
-      _serviceNeededWork |= service != null && !serviceReady;
+      _installing = null;
+      _failed.remove('vdd');
     });
+    await _refresh();
   }
 
   Future<void> _install(String what) async {
@@ -438,41 +522,54 @@ mixin _HostServiceRows<T extends StatefulWidget> on State<T> {
       _installing = what;
       _failed.remove(what);
     });
-    ({String code, int? number})? failure;
+    _InstallIssue? failure;
     try {
       final ok = await ORRemote.installHostService(virtualDisplay: what == 'vdd');
       if (!ok) failure = (code: 'unknown', number: null);
     } on PlatformException catch (error) {
-      failure = (code: error.code, number: int.tryParse(error.message ?? ''));
-    } finally {
-      if (mounted) {
-        setState(() {
-          _installing = null;
-          if (failure case final issue?) _failed[what] = issue;
-        });
-      }
+      final number = int.tryParse(error.message ?? '');
+      failure = what == 'vdd' && error.code == 'install_failed' && number != null
+          ? _displayIssue(number)
+          : (code: error.code, number: number);
     }
     if (!mounted) return;
-    await refreshService();
+    await refreshService(force: true);
+    if (!mounted) return;
+    setState(() {
+      _installing = null;
+      if (failure case final issue?) _failed[what] = issue;
+    });
+    await _refresh();
   }
 
   List<Widget> serviceRows(BuildContext context) {
     final service = _service;
     if (service == null) return const [];
     final s = S.of(context);
+    final check = _displayCheck ?? 19;
+    final displayIssue = _failed['vdd'] ??
+        (check == 0 ? (service.virtualDisplay ? null : _displayIssue(17)) : _displayIssue(check));
+    final busy = _installing == 'vdd' || _installing == 'check';
+    final canInstall = check == 18 || check == 17 || (check > 1000 && check <= 1255) ||
+        (check == 0 && !service.virtualDisplay);
+    final displayHint = switch (displayIssue?.code) {
+      'vdd_missing' => s.virtualDisplayDriverHint,
+      null => serviceComplete ? s.virtualDisplayReadyHint : s.displayNeedsService,
+      _ => s.hostInstallError(displayIssue!),
+    };
     Widget trailing(
       String what,
       String label, {
       required bool ready,
     }) => ready
-        ? _grantedBadge(context, label: what == 'service' ? s.helperReady : null)
+        ? _grantedBadge(context, label: s.helperReady)
         : _installing == what
         ? _installSpinner
         : ORButton(
             label: label,
             variant: ORButtonVariant.secondary,
             size: ORButtonSize.small,
-            onPressed: () => unawaited(_install(what)),
+            onPressed: _installing != null ? null : () => unawaited(_install(what)),
           );
     return [
       if (_serviceNeededWork)
@@ -497,15 +594,21 @@ mixin _HostServiceRows<T extends StatefulWidget> on State<T> {
       ORListRow(
         icon: Icons.add_to_queue_outlined,
         title: s.virtualDisplayDriver,
-        subtitle: !service.virtualDisplay && _failed['vdd'] != null
-            ? s.hostInstallError(_failed['vdd']!)
-            : s.virtualDisplayDriverHint,
-        // The service above turns it on and off.
-        trailing: trailing(
-          'vdd',
-          s.install,
-          ready: service.virtualDisplay,
-        ),
+        subtitle: busy ? (_installing == 'vdd' ? s.componentInstalling : s.componentRecheck) : displayHint,
+        trailing: busy
+            ? _installSpinner
+            : Row(mainAxisSize: MainAxisSize.min, children: [
+                if (displayIssue?.code == 'vdd_conflict')
+                  ORButton(
+                    label: s.displayConflictHelp,
+                    variant: ORButtonVariant.secondary,
+                    size: ORButtonSize.small,
+                    onPressed: () => unawaited(_showDisplayConflictHelp(context)),
+                  )
+                else if (canInstall || serviceComplete)
+                  trailing('vdd', check == 18 ? s.install : s.repair, ready: serviceComplete),
+                _recheck(context, _installing == null ? _recheckDisplay : null),
+              ]),
       ),
     ];
   }
@@ -652,6 +755,11 @@ class _HostPermissionRowsState extends State<HostPermissionRows>
   String? _micSetupIssue;
   String? _micInstallError;
   bool _installingMic = false;
+  String? _micProgress;
+  Timer? _micProgressPoll;
+  int _refreshRevision = 0;
+
+  bool get _micBusy => _installingMic || (_micProgress?.isNotEmpty ?? false);
 
   Timer? _poll;
   bool _ready = false;
@@ -673,46 +781,127 @@ class _HostPermissionRowsState extends State<HostPermissionRows>
   @override
   void dispose() {
     _poll?.cancel();
+    _micProgressPoll?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
+  @override
   Future<void> _refresh() async {
+    final revision = ++_refreshRevision;
     final granted = await ORRemote.hostPermissions();
     await refreshService();
+    if (!mounted || revision != _refreshRevision) return;
+    // A setup started remotely or from a previous dialog shares the same
+    // native process. Reopening Settings must not offer a second install.
+    final progress = _isWindows && !_installingMic
+        ? await ORRemote.hostMicrophoneProgress()
+        : null;
     final micSetupIssue = await ORRemote.hostMicrophoneSetupIssue();
-    if (mounted && (granted != _granted || micSetupIssue != _micSetupIssue)) {
+    if (!mounted || revision != _refreshRevision) return;
+    if (granted != _granted || micSetupIssue != _micSetupIssue ||
+        (!_installingMic && progress != _micProgress)) {
       setState(() {
         _granted = granted;
         _micSetupIssue = micSetupIssue;
+        if (!_installingMic) _micProgress = progress;
+        if (micSetupIssue == null && !_micBusy) _micInstallError = null;
       });
     }
     final ready =
         granted.screen &&
         granted.input &&
         (!_isMacOS || granted.fullDisk) &&
-        (_service == null || serviceComplete) &&
-        !_micNeedsDriver(micSetupIssue);
-    if (mounted && ready != _ready) {
+        (!_isWindows || serviceComplete) &&
+        !_micBusy && micSetupIssue == null && _micInstallError == null;
+    if (ready != _ready) {
       _ready = ready;
       widget.onReady?.call(ready);
     }
   }
 
-  Future<void> _installMicrophone() async {
-    if (_installingMic) return;
+  Future<void> _installMicrophone({bool local = false}) async {
+    if (_micBusy) return;
+    final zip = local ? await OpenRemoteNative.pickCablePackage() : null;
+    if (!mounted || _micBusy || (local && zip == null)) return;
     setState(() {
       _installingMic = true;
+      _micProgress = local ? 'verify' : 'download 0 0';
       _micInstallError = null;
     });
-    final error = await ORRemote.installHostMicrophone();
-    if (!mounted) return;
-    await _refresh();
+    _micProgressPoll = _isWindows ? Timer.periodic(const Duration(milliseconds: 400), (_) async {
+      final value = await ORRemote.hostMicrophoneProgress();
+      if (mounted && _installingMic && value != null && value.isNotEmpty && value != _micProgress) {
+        setState(() => _micProgress = value);
+      }
+    }) : null;
+    String? error;
+    try {
+      error = await ORRemote.installHostMicrophone(zip: zip, repair: _micSetupIssue == 'mic-cable-partial');
+    } finally {
+      _micProgressPoll?.cancel();
+      _micProgressPoll = null;
+    }
     if (!mounted) return;
     setState(() {
       _installingMic = false;
+      _micProgress = null;
       _micInstallError = error;
     });
+    await _refresh();
+  }
+
+  Widget _micRow(BuildContext context) {
+    final s = S.of(context);
+    final issue = _micSetupIssue;
+    String detail(String code) => s.micSetupError(code, windows: _isWindows);
+    final repair = issue == 'mic-cable-partial';
+    final setup = repair || _micNeedsDriver(issue);
+    final sound = issue == 'mic-cable-disabled' || issue == 'windows-virtual-device-default-output';
+    final hint = switch (issue) {
+      null => s.micWindowsReady,
+      'windows-virtual-device-missing' => s.micWindowsSetupHint,
+      'no-virtual-device' => s.micSetupHint,
+      _ => detail(issue),
+    };
+    return ORListRow(
+      icon: Icons.mic_outlined,
+      title: s.micVirtualInput,
+      subtitle: _micBusy
+          ? s.micSetupProgress(_micProgress, windows: _isWindows)
+          : _micInstallError == null ? hint : detail(_micInstallError!),
+      trailing: _micBusy
+          ? _installSpinner
+          : Row(mainAxisSize: MainAxisSize.min, children: [
+              if (issue == null && _micInstallError == null) _grantedBadge(context, label: s.helperReady),
+              if (setup)
+                ORButton(
+                  label: repair ? s.repair : s.install,
+                  variant: ORButtonVariant.secondary,
+                  size: ORButtonSize.small,
+                  onPressed: () => unawaited(_installMicrophone()),
+                ),
+              if (_isWindows && setup)
+                ORIconButton(
+                  icon: Icons.folder_open_outlined,
+                  tooltip: s.micImportZip,
+                  size: 30,
+                  onPressed: () => unawaited(_installMicrophone(local: true)),
+                ),
+              if (sound)
+                ORButton(
+                  label: s.micSoundSettings,
+                  variant: ORButtonVariant.secondary,
+                  size: ORButtonSize.small,
+                  onPressed: () => unawaited(ORRemote.openSoundSettings()),
+                ),
+              if (_isWindows || !setup)
+                _recheck(context, () {
+                  setState(() => _micInstallError = null);
+                  unawaited(_refresh());
+                }),
+            ]),
+    );
   }
 
   @override
@@ -721,8 +910,6 @@ class _HostPermissionRowsState extends State<HostPermissionRows>
     if (!ORRemote.supported || granted == null) return const SizedBox.shrink();
     final s = S.of(context);
     final micIssue = _micSetupIssue;
-    final windowsMic = micIssue == 'windows-virtual-device-missing';
-    final micNeedsDriver = _micNeedsDriver(micIssue);
     final system = !widget.guide || !_isWindows;
     // Every row uses the same button: the badge, not the color, tells what is
     // left to do.
@@ -789,24 +976,8 @@ class _HostPermissionRowsState extends State<HostPermissionRows>
                       ),
               ),
             ...serviceRows(context),
-            if (micIssue != null)
-              ORListRow(
-                icon: Icons.mic_outlined,
-                title: s.micVirtualInput,
-                subtitle: _installingMic
-                    ? s.micConfirmLocalInstall(windows: windowsMic)
-                    : micNeedsDriver && _micInstallError == null
-                    ? (windowsMic ? s.micWindowsSetupHint : s.micSetupHint)
-                    : s.microphoneError(_micInstallError ?? micIssue),
-                trailing: _installingMic
-                    ? _installSpinner
-                    : micNeedsDriver
-                    ? button(
-                        s.install,
-                        () => unawaited(_installMicrophone()),
-                      )
-                    : null,
-              ),
+            if (_isWindows || micIssue != null || _micBusy || _micInstallError != null)
+              _micRow(context),
           ],
         ),
       ],

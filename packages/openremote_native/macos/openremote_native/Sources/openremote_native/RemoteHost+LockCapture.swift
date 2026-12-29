@@ -3,10 +3,72 @@
 // See LICENSE and NOTICE (GPLv3 section 7(b) attribution). No warranty.
 // Third-party materials retain their own licenses. See THIRD_PARTY.md.
 
-import Foundation
+import AppKit
+import IOKit.pwr_mgt
+import ScreenCaptureKit
+
+/// Owned by one approved session. Never carry input or an old image into
+/// the replacement capture. A simultaneous local wake and motion coalesce.
+@available(macOS 12.3, *)
+final class LockedDisplayResume {
+  var observer: NSObjectProtocol?
+  var deadline: Timer?
+  var resuming = false
+  let drain: Task<Void, Never>
+
+  init(_ stream: ScreenStreamer) {
+    drain = Task { @MainActor in await stream.stop() }
+  }
+
+  deinit {
+    deadline?.invalidate()
+    if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+  }
+}
 
 @available(macOS 12.3, *)
 extension RemoteHostSession {
+  /// H3: a locked console may lose its capture source when the display
+  /// powers down. Keep the grant and the selected display, not the stream.
+  func waitForLockedDisplay(_ error: NSError, capture: ScreenStreamer) -> Bool {
+    guard error.domain == SCStreamErrorDomain, error.code == SCStreamError.Code.noCaptureSource.rawValue,
+          pairedLAN, accepted, !closed, !ended, secondDisplay == nil, captureMode == "control",
+          !unlockAvailable, unlock.consoleIsLocked == true, !displayOperation, !formatOperation,
+          !videoPaused, selectedDisplay == capture.display, displayResume == nil else { return false }
+    injector?.releaseAll()
+    streamer = nil
+    let pending = LockedDisplayResume(capture)
+    displayResume = pending
+    pending.observer = NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.screensDidWakeNotification, object: nil, queue: .main
+    ) { [weak self, weak pending] _ in
+      guard let self, let pending, self.displayResume === pending else { return }
+      self.resumeLockedDisplay(fromInput: false)
+    }
+    pending.deadline = Timer.scheduledTimer(withTimeInterval: 25, repeats: false) { [weak self, weak pending] _ in
+      guard let self, let pending, self.displayResume === pending else { return }
+      self.finish(error: error.localizedDescription)
+    }
+    return true
+  }
+
+  func resumeLockedDisplay(fromInput: Bool) {
+    guard let pending = displayResume, !pending.resuming, !closed, !ended, accepted,
+          unlock.consoleIsLocked != nil else { return }
+    pending.resuming = true
+    if fromInput {
+      var activity: IOPMAssertionID = 0
+      IOPMAssertionDeclareUserActivity("OpenRemote session" as CFString, kIOPMUserActiveLocal, &activity)
+    }
+    Task { @MainActor [weak self, weak pending] in
+      await pending?.drain.value
+      guard let self, let pending, self.displayResume === pending, !self.closed, !self.ended,
+            self.accepted, self.streamer == nil, self.prepareEvent == nil, self.codecChange == nil,
+            self.unlock.consoleIsLocked != nil else { return }
+      self.startSessionStream()
+    }
+  }
+
   func startLockWatch() {
     guard lockCapture == nil else { return }
     lockCapture = LockCaptureWatch()
@@ -17,6 +79,7 @@ extension RemoteHostSession {
   }
 
   func stopLockWatch() {
+    displayResume = nil
     lockTimer?.invalidate()
     lockTimer = nil
     lockCapture = nil

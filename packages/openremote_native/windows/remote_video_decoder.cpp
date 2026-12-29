@@ -8,6 +8,7 @@
 #include "remote_channel_internal.h"
 #include "remote_media_internal.h"
 
+#include <d3d11_1.h>
 #include <mferror.h>
 #include <wmcodecdsp.h>
 #include <share.h>
@@ -401,6 +402,22 @@ VideoDecoder::~VideoDecoder() = default;
 
 bool VideoDecoder::hardware() const { return impl_->manager != nullptr; }
 
+void VideoDecoder::ResetHevc() { Open(true); }
+
+bool VideoDecoder::HevcSurfaceAccelerated() const {
+  if (!hevc() || !hardware() || !impl_->decoder) return false;
+  // Some HEVC MFTs provide DXGI samples without exposing ICodecAPI.
+  // If the decoder reports an actual mode, reject software fallback.
+  ComPtr<ICodecAPI> api;
+  if (FAILED(impl_->decoder.As(&api))) return true;
+  VARIANT mode{};
+  const HRESULT hr = api->GetValue(&CODECAPI_AVDecVideoDXVAMode, &mode);
+  const bool reported = SUCCEEDED(hr) && (mode.vt == VT_UI4 || mode.vt == VT_I4);
+  const bool accelerated = !reported || mode.ulVal == eAVDecVideoDXVAMode_VLD;
+  ::VariantClear(&mode);
+  return accelerated;
+}
+
 bool VideoDecoder::TakeDecoded() { return std::exchange(impl_->decoded, false); }
 
 bool VideoDecoder::hevc() const { return impl_->hevc; }
@@ -469,6 +486,31 @@ bool VideoDecoder::CanDecodeHevc(VideoSurfaces* surfaces) {
   return supported;
 }
 
+// Filter unsupported and downsample-only modes on the actual rendering adapter.
+// A positive answer still requires a decoded surface and a presentation receipt.
+int VideoDecoder::HevcStreamRate(VideoSurfaces* surfaces, int width, int height, int limit) {
+  if (!surfaces || software() || !HardwareHevc(surfaces)) return 0;
+  constexpr GUID main{0x5b11d51b, 0x2f4c, 0x4452, {0xbc, 0xc3, 0x09, 0xf2, 0xa1, 0x16, 0x0c, 0xc0}};
+  ComPtr<ID3D11VideoDevice> video;
+  if (FAILED(surfaces->device()->QueryInterface(IID_PPV_ARGS(&video)))) return 0;
+  const D3D11_VIDEO_DECODER_DESC desc{main, static_cast<UINT>(width), static_cast<UINT>(height), DXGI_FORMAT_NV12};
+  UINT count = 0;
+  if (SUCCEEDED(video->GetVideoDecoderConfigCount(&desc, &count)) && !count) return 0;
+  ComPtr<ID3D11VideoDevice1> caps;
+  if (FAILED(video.As(&caps))) return limit;
+  for (int fps : {240, 165, 144, 120, 90, 60, 45, 30, 15}) {
+    if (fps > limit) continue;
+    DXGI_RATIONAL rate{static_cast<UINT>(fps), 1};
+    UINT flags = 0;
+    const UINT bitrate = static_cast<UINT>(0.045 * width * height * fps);
+    if (FAILED(caps->GetVideoDecoderCaps(&main, desc.SampleWidth, desc.SampleHeight, &rate, bitrate, nullptr, &flags)))
+      return fps;  // Older driver. The live trial is authoritative.
+    if (!(flags & (D3D11_VIDEO_DECODER_CAPS_NON_REAL_TIME | D3D11_VIDEO_DECODER_CAPS_DOWNSAMPLE_REQUIRED |
+                   D3D11_VIDEO_DECODER_CAPS_UNSUPPORTED))) return fps;
+  }
+  return 0;
+}
+
 bool VideoDecoder::HardwareHevc(VideoSurfaces* surfaces) {
   if (!CanDecodeHevc(surfaces)) return false;
   std::lock_guard<std::mutex> lock(g_decode_probe_mutex);
@@ -493,32 +535,63 @@ std::vector<std::string> VideoDecoder::ListDecoders(VideoSurfaces* surfaces) {
   return list;
 }
 
-bool VideoDecoder::CanDecodeHevcColor(VideoSurfaces* surfaces, uint8_t color) {
-  if (!surfaces) return false;
+ColorCapReport VideoDecoder::ProbeHevcColorDecode(VideoSurfaces* surfaces, uint8_t color, int software_override) {
+  const bool use_software = software_override < 0 ? software() : (software_override != 0);
+  if (use_software) {
+    return {false, "software_decode_enabled", "Software decoding preference is enabled"};
+  }
+  if (!surfaces) {
+    return {false, "d3d_unavailable", "No D3D11 video surfaces available"};
+  }
+  static std::mutex probe_report_mutex;
+  static std::map<uint8_t, ColorCapReport> probe_reports;
   {
-    std::lock_guard<std::mutex> lock(g_decode_probe_mutex);
-    if (auto it = g_decode_hevc_color.find(color); it != g_decode_hevc_color.end()) return it->second;
+    std::lock_guard<std::mutex> lock(probe_report_mutex);
+    if (auto it = probe_reports.find(color); it != probe_reports.end()) return it->second;
   }
   // DXVA_ModeHEVC_VLD_Main_444 and DXVA_ModeHEVC_VLD_Main10.
   constexpr GUID full_chroma{0x4008018f, 0xf537, 0x4b36, {0x98, 0xcf, 0x61, 0xaf, 0x8a, 0x2c, 0x1a, 0x33}};
   constexpr GUID main10{0x107af0e0, 0xef1a, 0x4d19, {0xab, 0xa8, 0x67, 0xa1, 0x63, 0x07, 0x3d, 0x13}};
+  ColorCapReport report;
   ComPtr<ID3D11VideoDevice> device;
   BOOL format = FALSE;
-  bool supported = false;
-  if (SUCCEEDED(surfaces->device()->QueryInterface(IID_PPV_ARGS(&device))) &&
-      SUCCEEDED(device->CheckVideoDecoderFormat(color == 1 ? &full_chroma : &main10,
-                                                color == 1 ? DXGI_FORMAT_AYUV : DXGI_FORMAT_P010, &format)) && format) {
+  if (FAILED(surfaces->device()->QueryInterface(IID_PPV_ARGS(&device)))) {
+    report.reason = "d3d_unavailable";
+    report.detail = "ID3D11VideoDevice unavailable";
+  } else if (FAILED(device->CheckVideoDecoderFormat(color == 1 ? &full_chroma : &main10,
+                                                    color == 1 ? DXGI_FORMAT_AYUV : DXGI_FORMAT_P010, &format)) || !format) {
+    report.reason = "dxva_unsupported";
+    report.detail = color == 1 ? "DXVA_ModeHEVC_VLD_Main_444 / AYUV not advertised"
+                               : "DXVA_ModeHEVC_VLD_Main10 / P010 not advertised";
+  } else {
+    bool opened = false;
     std::thread([&] {
       Impl probe;
       probe.hevc = true;
       probe.surfaces = surfaces;
       probe.color = color;
-      supported = probe.Init();
+      opened = probe.Init();
     }).join();
+    if (opened) {
+      report.supported = true;
+      report.reason = "ok";
+      report.detail = color == 1 ? "DXVA HEVC 4:4:4 (AYUV)" : "DXVA HEVC Main 10 (P010)";
+    } else {
+      report.reason = "probe_failed";
+      report.detail = color == 1 ? "MFT HEVC 4:4:4 decoder init failed" : "MFT HEVC Main 10 decoder init failed";
+    }
   }
-  std::lock_guard<std::mutex> lock(g_decode_probe_mutex);
-  g_decode_hevc_color[color] = supported;
-  return supported;
+  {
+    std::lock_guard<std::mutex> lock(g_decode_probe_mutex);
+    g_decode_hevc_color[color] = report.supported;
+  }
+  std::lock_guard<std::mutex> lock(probe_report_mutex);
+  probe_reports[color] = report;
+  return report;
+}
+
+bool VideoDecoder::CanDecodeHevcColor(VideoSurfaces* surfaces, uint8_t color) {
+  return ProbeHevcColorDecode(surfaces, color).supported;
 }
 
 void VideoDecoder::SetReceiveInterval(std::function<void(double)> callback) {

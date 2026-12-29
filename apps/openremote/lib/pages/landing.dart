@@ -28,7 +28,7 @@ class LandingPage extends StatelessWidget {
     final t = context.or.text;
     final canPair = pageTitle == null && AppScope.of(context).supportsLan;
     final content = ColoredBox(
-      color: m.isMobileLayout ? c.background : c.surface,
+      color: m.isMobileLayout ? c.background : context.or.pageBackground,
       child: Column(children: [
         if (!m.isMobileLayout)
           ORTopBar(title: Text(pageTitle ?? s.allDevices, style: t.headline), actions: const [ToolbarActions()]),

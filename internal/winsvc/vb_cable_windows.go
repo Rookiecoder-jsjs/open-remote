@@ -9,41 +9,131 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
-	"strconv"
-	"syscall"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-const vbCableURL = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip"
-const vbCableSHA256 = "bc44e8974191a5a2427d6c979e2dab08dbb09925f3f435dfa2f0ba3e45b6eb90"
-const vbCablePackageLimit = 2 << 20
+// The non-elevated process owns the download, user's proxy and file picker.
+// The elevated copy receives only a ZIP, checks the bytes again, and extracts
+// them under Program Files. No user-selected executable is ever launched.
+func cablePackage(ctx context.Context, local string) ([]byte, error) {
+	if local == "" {
+		return downloadVBCable(ctx)
+	}
+	if !filepath.IsAbs(local) || len(filepath.VolumeName(local)) != 2 || !strings.EqualFold(filepath.Ext(local), ".zip") {
+		return nil, componentFailure(micLocal, errors.New("select a local VB-CABLE ZIP"))
+	}
+	info, err := os.Lstat(local)
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, componentFailure(micLocal, errors.New("VB-CABLE ZIP unavailable"))
+	}
+	file, err := os.Open(local)
+	if err != nil {
+		return nil, componentFailure(micLocal, err)
+	}
+	defer file.Close()
+	data, err := verifiedCable(file)
+	if err != nil && componentCode(err) != micPackage {
+		return nil, componentFailure(micLocal, err)
+	}
+	return data, err
+}
 
-func installVBCable(ctx context.Context) error {
-	data, err := downloadVBCable(ctx)
+func installVBCable(ctx context.Context, local string, checkOnly bool) error {
+	if err := checkCableArchitecture(); err != nil {
+		return err
+	}
+	data, err := cablePackage(ctx, local)
 	if err != nil {
 		return err
 	}
-	if len(data) > vbCablePackageLimit || fmt.Sprintf("%x", sha256.Sum256(data)) != vbCableSHA256 {
-		return fmt.Errorf("VB-CABLE download did not match the verified package")
+	fmt.Printf("verified %d %d\n", len(data), len(data))
+	if checkOnly {
+		return nil
 	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp("", "OpenRemote-Cable-")
+	if err != nil {
+		return componentFailure(micUnpack, err)
+	}
+	defer os.RemoveAll(dir)
+	path := filepath.Join(dir, "VB-CABLE.zip")
+	if err = os.WriteFile(path, data, 0600); err != nil {
+		return componentFailure(micUnpack, err)
+	}
+	fmt.Println("install 0 0")
+	status, err := runElevated(exe, "service microphone-setup "+windows.EscapeArg(path), filepath.Dir(exe))
+	if err != nil {
+		return fmt.Errorf("launch VB-CABLE setup: %w", err)
+	}
+	if status != 0 {
+		if status == 11 || status == 12 || status == componentRestart || (status >= micPackage && status <= micLocal) {
+			return componentFailure(int(status), fmt.Errorf("VB-CABLE installer stage returned %d", status))
+		}
+		return componentFailure(micSetup, fmt.Errorf("VB-CABLE installation exited with code %d", status))
+	}
+	return nil
+}
+
+func checkCableArchitecture() error {
+	var process, native uint16
+	if windows.IsWow64Process2(windows.CurrentProcess(), &process, &native) == nil && native != 0x8664 && native != 0xaa64 && native != 0x014c {
+		return componentFailure(componentArch, errors.New("unsupported VB-CABLE architecture"))
+	}
+	return nil
+}
+
+func runCablePackage(ctx context.Context, path string) error {
+	if !windows.GetCurrentProcessToken().IsElevated() {
+		return windows.ERROR_ACCESS_DENIED
+	}
+	if path == "" {
+		return componentFailure(micLocal, errors.New("missing staged package"))
+	}
+	data, err := cablePackage(ctx, path)
+	if err != nil {
+		return err
+	}
+	if err := extractAndRunCable(ctx, data, openVBCableSetup); err != nil {
+		if componentCode(err) != 1 || errors.Is(err, windows.ERROR_CANCELLED) || errors.Is(err, os.ErrPermission) {
+			return err
+		}
+		return componentFailure(micUnpack, err)
+	}
+	return nil
+}
+
+func extractAndRunCable(ctx context.Context, data []byte, run func(string, string) error) error {
 	pack, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return err
 	}
-	dir, err := os.MkdirTemp("", "OpenRemote-VBCable-")
+	pf, err := ProgramFiles()
+	if err != nil {
+		return err
+	}
+	if err = Protected(pf); err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp(pf, "OpenRemote-VBCable-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(dir)
+	if err = Protected(dir); err != nil {
+		return err
+	}
 	for _, file := range pack.File {
 		if !filepath.IsLocal(file.Name) || filepath.Base(file.Name) != file.Name || !file.Mode().IsRegular() {
 			return fmt.Errorf("unexpected file in VB-CABLE package: %q", file.Name)
@@ -74,39 +164,10 @@ func installVBCable(ctx context.Context) error {
 	if runtime.GOARCH == "386" {
 		installer = "VBCABLE_Setup.exe"
 	}
-	return openVBCableSetup(dir, installer)
+	return run(dir, installer)
 }
 
-func downloadVBCable(ctx context.Context) ([]byte, error) {
-	systemDir, err := windows.GetSystemDirectory()
-	if err != nil {
-		return nil, err
-	}
-	// Use the system curl over HTTP/1.1 for the vendor's ZIP response.
-	cmd := exec.CommandContext(ctx, filepath.Join(systemDir, "curl.exe"), "--disable", "--http1.1",
-		"--fail", "--silent", "--location", "--proto", "=https", "--proto-redir", "=https",
-		"--max-time", "25", "--max-filesize", strconv.Itoa(vbCablePackageLimit), vbCableURL)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	output, err := cmd.StdoutPipe()
-	if err != nil {
-		return nil, err
-	}
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	data, readErr := io.ReadAll(io.LimitReader(output, vbCablePackageLimit+1))
-	if readErr != nil || len(data) > vbCablePackageLimit {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		return nil, fmt.Errorf("could not read bounded VB-CABLE download")
-	}
-	if err := cmd.Wait(); err != nil {
-		return nil, fmt.Errorf("download VB-CABLE: %w", err)
-	}
-	return data, nil
-}
-
-// Layout of SHELLEXECUTEINFOW. Only vendor setup programs are elevated.
+// Layout of SHELLEXECUTEINFOW for the elevated helper and verified vendor setup.
 type shellExecuteInfo struct {
 	size, mask                        uint32
 	window                            windows.Handle
@@ -126,7 +187,13 @@ func openVBCableSetup(dir, installer string) error {
 		return fmt.Errorf("VB-CABLE Setup: %w", err)
 	}
 	if exitCode != 0 {
-		return fmt.Errorf("VB-CABLE Setup exited with code %d", exitCode)
+		if exitCode == uint32(windows.ERROR_SUCCESS_REBOOT_REQUIRED) || exitCode == uint32(windows.ERROR_SUCCESS_REBOOT_INITIATED) {
+			return componentFailure(componentRestart, errors.New("restart Windows to finish VB-CABLE setup"))
+		}
+		if exitCode == uint32(windows.ERROR_CANCELLED) {
+			return windows.ERROR_CANCELLED
+		}
+		return componentFailure(micSetup, fmt.Errorf("VB-CABLE Setup exited with code %d", exitCode))
 	}
 	return nil
 }

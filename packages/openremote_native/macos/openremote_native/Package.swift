@@ -20,9 +20,11 @@ let package = Package(
         .package(name: "FlutterFramework", path: "../FlutterFramework")
     ],
     targets: [
+        .target(name: "PairingIPC"),
         .target(
             name: "openremote_native",
             dependencies: [
+                "PairingIPC",
                 .product(name: "FlutterFramework", package: "FlutterFramework")
             ],
             resources: [

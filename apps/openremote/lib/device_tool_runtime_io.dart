@@ -10,19 +10,30 @@ import 'dart:io';
 import 'package:openremote_client/openremote_client.dart';
 import 'package:openremote_native/openremote_native.dart';
 
+typedef DeviceToolHelper = ({String path, Map<String, String> environment});
+typedef DeviceToolRunner = Future<String> Function(
+  DeviceToolHelper,
+  Map<String, Object>,
+);
+
 class DeviceToolsRuntime {
-  DeviceToolsRuntime(this._client, this._approve, this._reportError);
+  DeviceToolsRuntime(
+    this._client,
+    this._approve,
+    this._reportError, [
+    this._run = _runHelper,
+  ]);
 
   final OpenRemoteClient _client;
   final Future<bool> Function(IncomingDeviceTool) _approve;
+  final DeviceToolRunner _run;
   final void Function(String) _reportError;
   final _approvedPorts = <String, (int port, int expires)>{};
   final _hostStreams = <_ToolStream>{};
   final _mappings = <DevicePortMapping>{};
-  ({String path, Map<String, String> environment})? _helper;
+  DeviceToolHelper? _helper;
   Completer<List<Map<String, Object>>?>? _profile;
   Timer? _profileTimeout;
-  bool _asking = false;
   int _epoch = 0;
 
   Future<List<Map<String, Object>>?> prepare() {
@@ -66,8 +77,8 @@ class DeviceToolsRuntime {
     }
   }
 
-  static Future<String> _run(
-    ({String path, Map<String, String> environment}) helper,
+  static Future<String> _runHelper(
+    DeviceToolHelper helper,
     Map<String, Object> input,
   ) async {
     final process = await Process.start(helper.path, const [
@@ -122,21 +133,20 @@ class DeviceToolsRuntime {
       return;
     }
 
-    var accepted = false;
+    // The account broker checks both device bindings. Its one-use reply
+    // still has to succeed before we run a command or register a port.
+    const operations = {'wake', 'restart', 'shutdown', 'map'};
+    if (!operations.contains(request.operation) ||
+        (request.expires ?? 0) <= now) {
+      return;
+    }
+    final epoch = _epoch;
     try {
       if (request.operation != 'wake') {
-        if (_asking) {
-          await _client.answerDeviceTool(request, 'deny');
-          return;
-        }
-        _asking = true;
-        try {
-          accepted = await _approve(request);
-        } finally {
-          _asking = false;
-        }
-        if (!_current(session)) return;
-        if (!accepted) {
+        final allowed = await _approve(request);
+        if (epoch != _epoch || !_current(session)) return;
+        if (!allowed ||
+            request.expires! <= DateTime.now().millisecondsSinceEpoch ~/ 1000) {
           await _client.answerDeviceTool(request, 'deny');
           return;
         }
@@ -145,7 +155,7 @@ class DeviceToolsRuntime {
     } on ORClientFailure {
       return; // The request expired, or the account or server changed.
     }
-    if (!_current(session)) return;
+    if (epoch != _epoch || !_current(session)) return;
 
     try {
       if (request.operation == 'map') {

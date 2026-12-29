@@ -237,7 +237,7 @@ String? _stack(String line) {
 typedef Bundle = ({Uint8List bytes, List<String> names});
 
 Bundle buildBundle(
-  String path,
+  String? path,
   Map<String, Object> metadata,
   String? snapshot,
 ) {
@@ -249,12 +249,15 @@ Bundle buildBundle(
   }
 
   final cutoff = DateTime.now().subtract(const Duration(days: 7));
+  final logDir = path == null || path.isEmpty ? null : Directory(path);
   final files =
-      logFiles(Directory(path))
-          .map((f) => (f, f.statSync()))
-          .where((e) => e.$2.modified.isAfter(cutoff))
-          .toList()
-        ..sort((a, b) => b.$2.modified.compareTo(a.$2.modified));
+      logDir != null && logDir.existsSync()
+          ? (logFiles(logDir)
+                .map((f) => (f, f.statSync()))
+                .where((e) => e.$2.modified.isAfter(cutoff))
+                .toList()
+              ..sort((a, b) => b.$2.modified.compareTo(a.$2.modified)))
+          : <(File, FileStat)>[];
   int remaining = 8 * mib, truncated = 0, discarded = 0;
   final drops = <String, int>{};
   for (final (file, stat) in files) {
@@ -307,28 +310,88 @@ Bundle buildBundle(
   if (snapshot != null) {
     // StreamStallMonitor already restricts fields. Drop arbitrary strings
     // (including hardware descriptions) again at the archive boundary.
+    final isoUtc = RegExp(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$');
+    const stallTokens = {
+      'slowVideo',
+      'decoderOutput',
+      'bandwidthDrop',
+      'connectionInterrupted',
+      'telemetryGap',
+      'direct',
+      'relay',
+      'openremote-stream-stall',
+      'macOS',
+      'windows',
+      'android',
+      'iOS',
+      'linux',
+      'session',
+      'main',
+      'viewerStarted',
+      'videoSize',
+      'hostRate',
+      'receive',
+      'localVideo',
+      'hostVideo',
+      'capture-state',
+      'quality-ready',
+      'video-applied',
+      'quality-applied',
+      'codec-applied',
+      'codec-options',
+      'color-track',
+      'route-commit-done',
+      'display-confirmed',
+      'video-error',
+      'settingsChanging',
+      'foreground',
+      'background',
+      'recovered',
+      'h264',
+      'h265',
+      'av1',
+      'h265-hdr',
+      'h265-444',
+      'rgb',
+      'nvenc-sdk',
+      'amf',
+      'ffmpeg-amf',
+      'ffmpeg-nvenc',
+      'ffmpeg-qsv',
+      'mft',
+      'software',
+      'videotoolbox',
+      'mediacodec',
+      'vaapi',
+      'normal',
+      'overuse',
+      'underuse',
+      'wifi',
+      'cellular',
+      'ethernet',
+      'unknown',
+      'udp',
+      'tcp',
+      'tls',
+      'host',
+      'srflx',
+      'prflx',
+      'sck',
+      'dxgi',
+      'wgc',
+      's',
+      'd',
+      'c',
+      'surface',
+      'callback',
+    };
     final value = jsonDecode(
       snapshot,
       reviver: (key, value) {
         if (value is! String ||
             _stage(value) ||
-            const {
-              'slowVideo',
-              'decoderOutput',
-              'bandwidthDrop',
-              'connectionInterrupted',
-              'telemetryGap',
-              'direct',
-              'relay',
-              'openremote-stream-stall',
-              'macOS',
-              'windows',
-              'android',
-              'iOS',
-              'linux',
-              'session',
-              'main',
-            }.contains(value)) {
+            stallTokens.contains(value) ||
+            (key == 'detectedUtc' && isoUtc.hasMatch(value))) {
           return value;
         }
         return null;

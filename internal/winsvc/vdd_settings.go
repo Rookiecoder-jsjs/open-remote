@@ -6,8 +6,11 @@
 package winsvc
 
 import (
+	"bytes"
+	"encoding/xml"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // MaxVDDSettingsEntries is the empirically measured MttVDD hard ceiling:
@@ -84,7 +87,31 @@ type vddModeGroup struct {
 	rates []int
 }
 
+func validVDDGPU(gpu string) bool {
+	if len(gpu) > 128 || !utf8.ValidString(gpu) {
+		return false
+	}
+	for _, r := range gpu {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeVDDGPU(gpu string) string {
+	trimmed := strings.TrimSpace(gpu)
+	if trimmed == "" || !validVDDGPU(trimmed) || strings.EqualFold(trimmed, "default") || strings.EqualFold(trimmed, "auto") {
+		return "default"
+	}
+	return trimmed
+}
+
 func vddSettingsXML(width, height, count int, extraModes [][2]int) string {
+	return vddSettingsXMLWithGPU(width, height, count, extraModes, "")
+}
+
+func vddSettingsXMLWithGPU(width, height, count int, extraModes [][2]int, gpu string) string {
 	if !validVDDSize(width, height) {
 		width, height = 1920, 1080
 	}
@@ -126,9 +153,12 @@ func vddSettingsXML(width, height, count int, extraModes [][2]int) string {
 		addMode(g.size, g.rates)
 	}
 
+	var gpuEsc bytes.Buffer
+	_ = xml.EscapeText(&gpuEsc, []byte(normalizeVDDGPU(gpu)))
+
 	var b strings.Builder
 	b.WriteString("<?xml version='1.0' encoding='utf-8'?>\n<!-- Written by OpenRemote before it enables its virtual display. -->\n")
-	fmt.Fprintf(&b, "<vdd_settings>\n    <monitors>\n        <count>%d</count>\n    </monitors>\n    <gpu>\n        <friendlyname>default</friendlyname>\n    </gpu>\n    <resolutions>\n", count)
+	fmt.Fprintf(&b, "<vdd_settings>\n    <monitors>\n        <count>%d</count>\n    </monitors>\n    <gpu>\n        <friendlyname>%s</friendlyname>\n    </gpu>\n    <resolutions>\n", count, gpuEsc.String())
 	for _, g := range groups {
 		for _, rate := range g.rates {
 			fmt.Fprintf(&b, "        <resolution>\n            <width>%d</width>\n            <height>%d</height>\n            <refresh_rate>%d</refresh_rate>\n        </resolution>\n", g.size[0], g.size[1], rate)

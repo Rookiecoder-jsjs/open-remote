@@ -80,11 +80,16 @@ final class MacAppPreferences {
         }
       } catch {
         // macOS can report a registration error while awaiting approval.
-        if enabled && service.status == .requiresApproval {
+        if enabled && service.status == .enabled {
+          // A concurrent registration has already reached the requested state.
+          break
+        } else if enabled && service.status == .requiresApproval {
           SMAppService.openSystemSettingsLoginItems()
         } else {
+          let native = error as NSError
           return result(FlutterError(
-            code: "login_item_failed", message: error.localizedDescription, details: nil))
+            code: "login_item_failed", message: error.localizedDescription,
+            details: ["domain": native.domain, "code": native.code]))
         }
       }
     case "openLoginItems":

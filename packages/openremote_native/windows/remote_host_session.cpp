@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -186,13 +187,13 @@ std::vector<virtual_display::Screen> SessionScreens(bool show_managed = true) {
 std::optional<virtual_display::Screen> FallbackScreen(const std::wstring& except, bool show_managed) {
   const auto screens = SessionScreens(show_managed);
   for (const auto& screen : screens) {
-    if (screen.device != except) return screen;
+    if (screen.device != except && (!screen.virtual_screen || screen.managed)) return screen;
   }
   return std::nullopt;
 }
 
 bool CloseManagedScreens() {
-  if (!virtual_display::Installed()) return true;
+  if (!virtual_display::Recorded()) return true;
   std::string error;
   // DWM may briefly veto removal of the last headless path. A service
   // reply alone does not mean that Windows has detached the monitor.
@@ -222,52 +223,74 @@ bool CloseManagedScreens() {
 // injected straight from that thread (not queued behind the UI).
 class InputLane {
  public:
+  ~InputLane() { StopKeepAlive(); }
+
   void Enable(bool on) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    enabled_ = on;
-    if (on && !input_ && !forward_) input_ = std::make_unique<RemoteInput>();
-    if (!on && input_) {
-      input_->Release();
-      input_.reset();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      enabled_ = on;
+      if (on && !input_ && !forward_) input_ = std::make_unique<RemoteInput>();
+      if (!on && input_) {
+        input_->Release();
+        input_.reset();
+      }
+      if (!on && window_input_) {
+        window_input_->Release();
+        window_input_.reset();
+      }
+      if (!on && forward_) forward_({{V("kind"), V("release")}});
     }
-    if (!on && window_input_) {
-      window_input_->Release();
-      window_input_.reset();
-    }
-    if (!on && forward_) forward_({{V("kind"), V("release")}});
+    if (!on) StopKeepAlive();
   }
   // The desktop helper replays the input instead (it reaches the lock
   // screen and UAC prompts).
   void SetForward(std::function<void(const EncodableMap&)> forward, bool supports_window = false) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (input_) {
-      input_->Release();
-      input_.reset();
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (input_) {
+        input_->Release();
+        input_.reset();
+      }
+      if (window_input_) {
+        window_input_->Release();
+        window_input_.reset();
+      }
+      forward_ = std::move(forward);
+      forward_supports_window_ = supports_window;
+      if (!forward_ && enabled_) input_ = std::make_unique<RemoteInput>();
     }
-    if (window_input_) {
-      window_input_->Release();
-      window_input_.reset();
-    }
-    forward_ = std::move(forward);
-    forward_supports_window_ = supports_window;
-    if (!forward_ && enabled_) input_ = std::make_unique<RemoteInput>();
+    keep_alive_cv_.notify_one();
   }
   void SetDisplay(const std::wstring& display, bool extension = false) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (display_ != display || extension_ != extension) {
+      if (input_) input_->Release();
+      if (window_input_) window_input_->Release();
+    }
     display_ = display;
     extension_ = extension;
   }
   void Handle(const EncodableMap& input) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!enabled_) return;
-    if (input_) {
-      input_->Handle(input, display_, extension_);
-    } else if (json::Num(input, "targetWindow") != 0 && !forward_supports_window_) {
-      if (!window_input_) window_input_ = std::make_unique<RemoteInput>();
-      window_input_->Handle(input, display_, extension_);
-    } else if (forward_) {
-      forward_(input);
+    bool need_keep_alive = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!enabled_) return;
+      if (input_) {
+        const bool had_pending = input_->HasPendingTouchChord();
+        input_->Handle(input, display_, extension_);
+        need_keep_alive = input_->HasActiveTouches();
+        if (!had_pending && input_->HasPendingTouchChord()) ++keep_alive_gen_;
+      } else if (json::Num(input, "targetWindow") != 0 && !forward_supports_window_) {
+        if (!window_input_) window_input_ = std::make_unique<RemoteInput>();
+        const bool had_pending = window_input_->HasPendingTouchChord();
+        window_input_->Handle(input, display_, extension_);
+        need_keep_alive = window_input_->HasActiveTouches();
+        if (!had_pending && window_input_->HasPendingTouchChord()) ++keep_alive_gen_;
+      } else if (forward_) {
+        forward_(input);
+      }
     }
+    if (need_keep_alive) EnsureKeepAlive();
   }
   void Release() {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -277,7 +300,66 @@ class InputLane {
   }
 
  private:
+  void EnsureKeepAlive() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!enabled_ || keep_alive_thread_.joinable()) {
+      keep_alive_cv_.notify_one();
+      return;
+    }
+    keep_alive_stop_ = false;
+    keep_alive_thread_ = std::thread([this] {
+      ::SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+      std::unique_lock<std::mutex> lock(mutex_);
+      while (!keep_alive_stop_) {
+        const uint64_t seen_gen = keep_alive_gen_;
+        int wait_ms = 0;
+        if (enabled_) {
+          const int m1 = input_ ? input_->NextTouchTimerMs() : 0;
+          const int m2 = window_input_ ? window_input_->NextTouchTimerMs() : 0;
+          if (m1 > 0 && m2 > 0) wait_ms = (std::min)(m1, m2);
+          else wait_ms = m1 > 0 ? m1 : m2;
+        }
+        if (wait_ms > 0) {
+          const bool woken = keep_alive_cv_.wait_for(
+              lock, std::chrono::milliseconds(wait_ms),
+              [this, seen_gen] { return keep_alive_stop_ || keep_alive_gen_ != seen_gen; });
+          if (keep_alive_stop_) break;
+          if (woken) {
+            if (enabled_) {
+              if (input_) input_->FlushTouchChordIfDue();
+              if (window_input_) window_input_->FlushTouchChordIfDue();
+            }
+            continue;
+          }
+          if (enabled_) {
+            if (input_ && input_->HasActiveTouches()) input_->KeepTouchAlive();
+            if (window_input_ && window_input_->HasActiveTouches()) window_input_->KeepTouchAlive();
+          }
+        } else {
+          keep_alive_cv_.wait(lock, [this] {
+            return keep_alive_stop_ ||
+                   (enabled_ && ((input_ && input_->HasActiveTouches()) ||
+                                 (window_input_ && window_input_->HasActiveTouches())));
+          });
+        }
+      }
+    });
+  }
+
+  void StopKeepAlive() {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      keep_alive_stop_ = true;
+    }
+    keep_alive_cv_.notify_all();
+    if (keep_alive_thread_.joinable()) keep_alive_thread_.join();
+  }
+
   std::mutex mutex_;
+  std::condition_variable keep_alive_cv_;
+  std::thread keep_alive_thread_;
+  uint64_t keep_alive_gen_ = 0;
+  bool keep_alive_stop_ = false;
   bool enabled_ = false;
   bool forward_supports_window_ = false;
   std::wstring display_;
@@ -315,6 +397,44 @@ std::vector<std::string> HostEncoders() {
   return ListEncoders(CanEncodeHevc() || (ServiceRunning() && ListsGpuEncoder(true)));
 }
 
+flutter::EncodableMap LocalHostColorDiagnostics(const std::wstring& display,
+                                                const std::vector<std::string>* encoders) {
+  const auto& env = HostEnvironmentMap();
+  std::string os_ver;
+  if (auto it = env.find(V("osVersion")); it != env.end()) {
+    if (const auto* s = std::get_if<std::string>(&it->second)) os_ver = *s;
+  }
+  const bool helper = ServiceRunning();
+  const auto adapter = FindDisplayAdapter(display, nullptr);
+  const auto display_hdr = QueryDisplayHdrStatus(display, nullptr, helper);
+  ColorDiagnosticsReport diag;
+  diag.role = "host";
+  diag.os = "windows";
+  diag.os_version = os_ver;
+  const auto gpu = QueryGpuAdapterInfoForAdapter(adapter.Get());
+  diag.chip = gpu.name;
+  diag.driver_version = gpu.driver_version;
+  diag.display_hdr_state = display_hdr.state;
+  diag.display_hdr_detail = display_hdr.detail;
+  FillHostCodecCapsFromEncoders(diag, (encoders && !encoders->empty()) ? *encoders : HostEncoders());
+  diag.hevc444 = ProbeHevcColorEncode(1, helper, adapter.Get());
+  if (!diag.hevc444.supported && CanAnyGpuEncodeHevcColor(1, helper)) {
+    diag.hevc444.detail += diag.hevc444.detail.empty()
+        ? "Display adapter lacks 4:4:4 (another GPU on this PC supports it)"
+        : " (another GPU on this PC supports 4:4:4)";
+  }
+  diag.hevc_hdr = ProbeHevcColorEncode(2, helper, adapter.Get());
+  if (diag.hevc_hdr.supported && !display_hdr.hdr_enabled) {
+    diag.hevc_hdr.supported = false;
+    diag.hevc_hdr.reason = display_hdr.state == "disabled" ? "display_hdr_off"
+                         : display_hdr.state == "virtual_unsupported" ? "virtual_display_no_hdr"
+                         : display_hdr.state == "headless" ? "headless_no_hdr_output"
+                         : "display_no_hdr10";
+    diag.hevc_hdr.detail = display_hdr.detail;
+  }
+  return ColorDiagnosticsToEncodable(diag);
+}
+
 bool HostSession::Start(const std::string& server, const std::string& token, const std::string& device,
                         const std::string& name, const EncodableMap* second_display) {
   if (second_display) second_display_ = *second_display;
@@ -332,17 +452,25 @@ bool HostSession::Start(const std::string& server, const std::string& token, con
   const bool helper = ServiceRunning();
   const bool h264 = CanEncodeH264() || (helper && ListsGpuEncoder(false));
   const bool hevc = CanEncodeHevc() || (helper && ListsGpuEncoder(true));
+  // Negotiate HEVC 4:4:4 / HDR10 WebRTC tracks if ANY hardware GPU on this PC
+  // supports encoding them (e.g. hybrid-GPU laptop switching between iGPU
+  // internal panel and dGPU external/virtual display, or turning Windows HDR
+  // on later). Live availability per active display is enforced via
+  // colorDiagnostics on quality-ready and every display switch.
+  const bool any_444 = CanAnyGpuEncodeHevcColor(1, helper);
+  const bool any_hdr = CanAnyGpuEncodeHevcColor(2, helper);
   if (!second_display) encoders_ = ListEncoders(hevc);
   const std::wstring capabilities = h264 ? L" -h264-hardware" : L"";
   if (!Spawn(L"agent -server \"" + Wide(server) + L"\" -account -prepare-video -multiscreen -window-remote" + capabilities +
              (second_display ? L"" : L" -resident") + L" -codecs " + CodecsArgument(hevc, CanEncodeAv1()) +
-             (CanEncodeHevcColor(1) ? L",h265-444" : L"") + (CanEncodeHevcColor(2) ? L",h265-hdr" : L""),
+             (any_444 ? L",h265-444" : L"") + (any_hdr ? L",h265-hdr" : L""),
              &process_)) {
     return false;
   }
   writer_ = std::make_shared<PipeWriter>(process_.input);
   // Credentials go only through the private pipe.
   EncodableMap registration{{V("token"), EncodableValue(token)},
+                      {V("takeoverApproval"), EncodableValue(second_display_.empty())},
                       {V("device"), EncodableValue(EncodableMap{{V("id"), EncodableValue(device)},
                                                                 {V("name"), EncodableValue(name)},
                                                                 {V("platform"), V("windows")},
@@ -505,6 +633,7 @@ void HostSession::Stop(bool exiting) {
 void HostSession::ReadLoop(std::weak_ptr<HostSession> weak, HANDLE output, std::shared_ptr<InputLane> lane,
                            std::shared_ptr<GamepadLane> gamepad,
                            std::shared_ptr<WindowCaptureManager> window_capture) {
+  ::SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
   std::string pending;
   char chunk[16384];
   auto microphone_tasks = std::make_shared<std::atomic<unsigned>>(0);
@@ -555,8 +684,12 @@ void HostSession::ReadLoop(std::weak_ptr<HostSession> weak, HANDLE output, std::
           } else {
             lane->Handle(*input);
           }
-          if (window_capture && target_window != 0 && json::Str(*input, "kind") == "click" && json::Bool(*input, "down")) {
-            window_capture->NotifyInteraction(target_window);
+          if (window_capture && target_window != 0) {
+            const auto input_kind = json::Str(*input, "kind");
+            if ((input_kind == "click" && json::Bool(*input, "down")) ||
+                (input_kind == "touch" && !json::Bool(*input, "tc"))) {
+              window_capture->NotifyInteraction(target_window);
+            }
           }
           continue;
         }
@@ -613,7 +746,8 @@ void HostSession::Receive(const EncodableMap& event) {
                         {V("mode"), EncodableValue(json::Str(event, "mode", "view"))},
                         {V("account"), EncodableValue(json::Bool(event, "account"))},
                         {V("assist"), EncodableValue(json::Bool(event, "assist"))},
-                        {V("verified"), EncodableValue(json::Bool(event, "verified"))}};
+                        {V("verified"), EncodableValue(json::Bool(event, "verified"))},
+                        {V("takeoverId"), EncodableValue(json::Str(event, "takeoverId"))}};
     const std::string requester_user = json::Str(event, "requesterUser");
     if (!requester_user.empty()) {
       notice[V("requesterUser")] = EncodableValue(requester_user);
@@ -715,6 +849,18 @@ void HostSession::Receive(const EncodableMap& event) {
         self->writer_->FrameJson(result);
       });
     });
+  } else if (kind == "stream-probe") {
+    if (desk_ && desk_->SupportsStreamModes()) {
+      if (desk_->Send(event)) return;
+    } else if (!desk_ && streamer_ && format_.hevc && !format_.color && !format_.av1) {
+      std::weak_ptr<PipeWriter> output = writer_;
+      stream_probe_.Start(event, streamer_->encoder_telemetry(), [output](const EncodableMap& reply) {
+        if (auto pipe = output.lock()) pipe->FrameJson(reply);
+      });
+      return;
+    }
+    writer_->FrameJson({{V("kind"), V("stream-probe-result")}, {V("id"), EncodableValue(json::Str(event, "id"))},
+                        {V("error"), V("unavailable")}});
   } else if (kind == "video-format-set") {
     ChangeFormat(event);
   } else if (kind == "video-codec-prepare") {
@@ -848,7 +994,7 @@ void HostSession::StartPreparedCapture() {
         initial = virtual_display::PreferredPhysicalScreen();
         if (!initial && virtual_display::Installed()) {
           const auto existing = virtual_display::Device();
-          if (!existing.empty()) initial = virtual_display::FindScreen(existing);
+          initial = virtual_display::FindManagedScreen(existing);
           if (!initial) {
             // Reserve connectors while the driver is off. Later additions must
             // not restart the only adapter keeping this desktop alive.
@@ -866,9 +1012,10 @@ void HostSession::StartPreparedCapture() {
             RemoteLog(("virtual display setup ms=" + std::to_string(::GetTickCount64() - started) +
                        " ready=" + std::to_string(initial.has_value())).c_str());
             if (session->closed_) return;
-            // Preserve the default desktop fallback if a screen appeared
-            // while the driver was starting.
-            if (!initial && !virtual_display::FindScreen(L"")) {
+            // A real monitor may have appeared during startup. Do not count
+            // another application's running virtual display as a successful start.
+            if (!initial) initial = virtual_display::PreferredPhysicalScreen();
+            if (!initial) {
               display_phase("virtual-display-failed");
               return;
             }
@@ -903,6 +1050,7 @@ void HostSession::StartPreparedCapture() {
   }
   if (const auto screen = virtual_display::FindScreen(format_.display)) virtual_on_ = screen->managed;
   mode_ = json::Str(event, "mode", "view");
+  format_.native_pixels = false;
   format_.limit_width = static_cast<int>(json::Num(event, "width", 1920));
   format_.limit_height = static_cast<int>(json::Num(event, "height", 1080));
   if (!second_display_.empty() && json::Num(second_display_, "height") > json::Num(second_display_, "width")) {
@@ -1013,7 +1161,7 @@ void HostSession::StartControls() {
                                                     [writer](EncodableMap message) {
                                                       if (auto w = writer.lock()) w->FrameJson(message);
                                                     });
-  if (virtual_display::Installed()) {
+  if (ServiceRunning() && virtual_display::Installed()) {
     std::weak_ptr<HostSession> weak = shared_from_this();
     controls_->SetVirtualDisplay(virtual_on_);
     controls_->SetVirtualDisplaySwitch([weak](bool on, std::function<void(bool)> done) {
@@ -1223,6 +1371,16 @@ EncodableMap HostSession::FormatState(const char* kind, int width, int height) c
   }
   if (std::strcmp(kind, "quality-ready") == 0) {
     state[V("hostEnv")] = EncodableValue(HostEnvironmentMap());
+    if (second_display_.empty() && (!desk_ || desk_->SupportsStreamModes())) {
+      state[V("streamCapsVersion")] = EncodableValue(1);
+      state[V("streamEncoderProbe")] = EncodableValue(true);
+    }
+    if (second_display_.empty() && RemoteInput::NativeTouchSupported() &&
+        (!desk_ || desk_->SupportsNativeTouch())) {
+      state[V("nativeTouch")] = EncodableValue(true);
+    }
+    state[V("colorDiagnostics")] = EncodableValue(
+        LocalHostColorDiagnostics(format_.display, encoders_.empty() ? nullptr : &encoders_));
   }
   return state;
 }
@@ -1237,7 +1395,7 @@ void HostSession::AnnounceDisplays() {
   const auto current = virtual_display::FindScreen(format_.display);
   if (!current) return;
   const auto screens = SessionScreens(show_managed_screens_);
-  const bool driver = virtual_display::Installed();
+  const bool driver = ServiceRunning() && virtual_display::Installed();
   const int dwm_refresh = DwmActualRefreshMilliHz();
   EncodableList displays;
   for (const auto& screen : screens) {
@@ -1247,7 +1405,8 @@ void HostSession::AnnounceDisplays() {
     EncodableMap info{{V("id"), EncodableValue(screen.id)},
                       {V("name"), EncodableValue(screen.managed ? std::string("OpenRemote Virtual Display") : Utf8(screen.device))},
                       {V("primary"), EncodableValue(screen.primary)},
-                      {V("canSetPrimary"), EncodableValue(mode_ == "control" && screens.size() > 1)},
+                      {V("canSetPrimary"), EncodableValue(mode_ == "control" && screens.size() > 1 &&
+                                                          (!screen.virtual_screen || managed))},
                       {V("virtual"), EncodableValue(screen.virtual_screen)},
                       {V("width"), EncodableValue(pixel_w)},
                       {V("height"), EncodableValue(pixel_h)},
@@ -1348,10 +1507,14 @@ void HostSession::ChangeDisplay(const std::string& operation, const EncodableMap
   if (!add && (target == screens.end() || (remove && !target->managed))) {
     return reject("The selected screen is unavailable");
   }
+  if (operation == "display-primary" && target->virtual_screen && !target->managed) {
+    return reject("This virtual display is not managed by OpenRemote");
+  }
   if (operation == "display-primary" && (current->id != target_id || target->primary || screens.size() < 2)) {
     return reject("Select a non-primary display first");
   }
-  if ((add || remove) && !virtual_display::Installed()) return reject("Install the virtual display driver first");
+  if ((add || remove) && !ServiceRunning()) return reject("Check the Windows system helper and reconnect");
+  if ((add || remove) && !virtual_display::Installed()) return reject("Recheck the virtual display driver on the Windows host");
   if (operation == "display-remove" && screens.size() < 2) return reject("At least one usable display must remain");
   if (refresh_millihz != 0 &&
       (operation != "display-config" || width < 320 || width > 16384 || height < 240 || height > 16384 ||
@@ -1394,7 +1557,7 @@ void HostSession::ChangeDisplay(const std::string& operation, const EncodableMap
           next = device;
         } else if (operation == "display-add") {
           auto output = virtual_display::AddScreenWithMode(width, height, scale, !virtual_display::AnyPhysicalScreen(),
-                                                           &affected, before_reload);
+                                                           &affected, before_reload, &error);
           if (output) {
             next = added = output->device;
           } else {
@@ -1410,7 +1573,7 @@ void HostSession::ChangeDisplay(const std::string& operation, const EncodableMap
           }
         } else if (operation == "display-remove") {
           const auto alternative = FallbackScreen(device, show_managed);
-          const auto removing = virtual_display::FindScreen(device);
+          const auto removing = virtual_display::FindManagedScreen(device);
           if (alternative && removing &&
               (!removing->primary || self->RestorePrimary(device)) &&
               virtual_display::CloseScreen(device)) {
@@ -1435,7 +1598,7 @@ void HostSession::ChangeDisplay(const std::string& operation, const EncodableMap
           const std::string previous = have_size ? display_modes::Current(device) : std::string{};
           const int previous_refresh = have_size ? display_modes::CurrentRefreshMilliHz(device) : 0;
           const auto subject = virtual_display::FindScreen(device);
-          if (!subject) {
+          if (!subject || (subject->virtual_screen && !subject->managed)) {
             error = "The selected display is no longer available";
           } else if (have_size) {
             if (!virtual_display::ConfigureScreen(*subject, width, height, refresh_millihz, scale, &affected,
@@ -1495,7 +1658,9 @@ void HostSession::ChangeDisplay(const std::string& operation, const EncodableMap
                   bool restored;
                   {
                     std::lock_guard<std::mutex> lock(virtual_topology);
-                    restored = display_modes::Apply(rollback_mode, affected.empty() ? current.device : affected, rollback_refresh);
+                    const auto& rollback_device = affected.empty() ? current.device : affected;
+                    restored = virtual_display::FindManagedScreen(rollback_device) &&
+                               display_modes::Apply(rollback_mode, rollback_device, rollback_refresh);
                   }
                   if (!restored) return self->Finish(reason);
                   ::Sleep(350);
@@ -1574,6 +1739,55 @@ void HostSession::CompleteDisplayChange(const std::string& id, const std::wstrin
   }
   for (auto& [k, v] : ModeState()) mode[k] = v;
   writer_->FrameJson(mode);
+  // Re-probe color capabilities against the newly active display's DXGI
+  // adapter (e.g. hybrid-GPU laptop switching between iGPU panel and dGPU
+  // external or virtual display) and push updated diagnostics to the agent.
+  {
+    std::weak_ptr<HostSession> weak = shared_from_this();
+    const std::wstring target_display = format_.display;
+    const bool helper = ServiceRunning();
+    std::string os_ver;
+    const auto& env = HostEnvironmentMap();
+    if (auto it = env.find(V("osVersion")); it != env.end()) {
+      if (const auto* s = std::get_if<std::string>(&it->second)) os_ver = *s;
+    }
+    const auto encoders_copy = encoders_;
+    std::thread([weak, target_display, helper, encoders_copy, os_ver = std::move(os_ver)] {
+      const auto adapter = FindDisplayAdapter(target_display, nullptr);
+      const auto display_hdr = QueryDisplayHdrStatus(target_display, nullptr, helper);
+      ColorDiagnosticsReport diag;
+      diag.role = "host";
+      diag.os = "windows";
+      diag.os_version = os_ver;
+      const auto gpu = QueryGpuAdapterInfoForAdapter(adapter.Get());
+      diag.chip = gpu.name;
+      diag.driver_version = gpu.driver_version;
+      diag.display_hdr_state = display_hdr.state;
+      diag.display_hdr_detail = display_hdr.detail;
+      FillHostCodecCapsFromEncoders(diag, encoders_copy.empty() ? HostEncoders() : encoders_copy);
+      diag.hevc444 = ProbeHevcColorEncode(1, helper, adapter.Get());
+      if (!diag.hevc444.supported && CanAnyGpuEncodeHevcColor(1, helper)) {
+        diag.hevc444.detail += diag.hevc444.detail.empty()
+            ? "Display adapter lacks 4:4:4 (another GPU on this PC supports it)"
+            : " (another GPU on this PC supports 4:4:4)";
+      }
+      diag.hevc_hdr = ProbeHevcColorEncode(2, helper, adapter.Get());
+      if (diag.hevc_hdr.supported && !display_hdr.hdr_enabled) {
+        diag.hevc_hdr.supported = false;
+        diag.hevc_hdr.reason = display_hdr.state == "disabled" ? "display_hdr_off"
+                             : display_hdr.state == "virtual_unsupported" ? "virtual_display_no_hdr"
+                             : display_hdr.state == "headless" ? "headless_no_hdr_output"
+                             : "display_no_hdr10";
+        diag.hevc_hdr.detail = display_hdr.detail;
+      }
+      OnMain([weak, target_display, diag = std::move(diag)] {
+        auto self = weak.lock();
+        if (!self || self->closed_ || !self->writer_ || self->format_.display != target_display) return;
+        self->writer_->FrameJson({{V("kind"), V("color-diagnostics")},
+                                  {V("colorDiagnostics"), EncodableValue(ColorDiagnosticsToEncodable(diag))}});
+      });
+    }).detach();
+  }
   if (!switch_keyframe && streamer_) streamer_->RequestKeyframe();
   if (done && controls_) done(virtual_on_);
 }
@@ -1601,6 +1815,7 @@ void HostSession::Finish(const std::string& error) {
       writer_->FrameJson({{V("kind"), V("end-session")}, {V("error"), EncodableValue(error)}});
     }
     closed_ = true;
+    stream_probe_.Cancel();
     if (desk_) desk_->ObserveEnd();
     StopMicrophone();
     if (gamepad_) gamepad_->Stop();

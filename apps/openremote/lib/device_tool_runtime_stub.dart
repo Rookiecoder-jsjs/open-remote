@@ -5,12 +5,19 @@
 
 import 'package:openremote_client/openremote_client.dart';
 
+typedef DeviceToolHelper = ({String path, Map<String, String> environment});
+typedef DeviceToolRunner = Future<String> Function(
+  DeviceToolHelper,
+  Map<String, Object>,
+);
+
 class DeviceToolsRuntime {
   DeviceToolsRuntime(
     OpenRemoteClient client,
     Future<bool> Function(IncomingDeviceTool) approve,
-    void Function(String) error,
-  );
+    void Function(String) error, [
+    DeviceToolRunner? run,
+  ]);
 
   Future<List<Map<String, Object>>?> prepare() async => null;
   Future<void> handle(IncomingDeviceTool request) async {}

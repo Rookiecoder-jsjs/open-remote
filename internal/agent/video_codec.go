@@ -99,6 +99,37 @@ func supportsVideoProfile(codec, fmtp string) bool {
 	return true
 }
 
+// syncColorCodecOptions keeps dynamically available HEVC color codecs
+// (h265-444, h265-hdr) aligned with the active display's live diagnostics
+// without dropping SDP-negotiated tracks needed after display switches.
+func (s *hostSession) syncColorCodecOptions() bool {
+	if s.videoTracks == nil || s.approved.Mode == "display" || s.videoState.ColorDiagnostics == nil {
+		return false
+	}
+	diag := s.videoState.ColorDiagnostics
+	changed := false
+	for _, item := range []struct {
+		codec string
+		cap   hostio.ColorCapability
+	}{
+		{hostio.CodecHEVC444, diag.HEVC444},
+		{hostio.CodecHEVCHDR, diag.HEVCHDR},
+	} {
+		want := s.negotiatedColorCodecs[item.codec] && item.cap.Supported
+		idx := slices.IndexFunc(s.codecOptions, func(opt hostio.VideoCodecOption) bool {
+			return opt.Codec == item.codec
+		})
+		if want && idx < 0 {
+			s.codecOptions = append(s.codecOptions, hostio.VideoCodecOption{Codec: item.codec, Hardware: true})
+			changed = true
+		} else if !want && idx >= 0 {
+			s.codecOptions = slices.Delete(s.codecOptions, idx, idx+1)
+			changed = true
+		}
+	}
+	return changed
+}
+
 func (s *hostSession) selectVideoCodec(answer *webrtc.SessionDescription) (string, error) {
 	candidates, err := videoCandidates(answer, s.config)
 	if err != nil {
@@ -127,6 +158,10 @@ func (s *hostSession) selectVideoCodec(answer *webrtc.SessionDescription) (strin
 	if s.videoTracks != nil && s.approved.Mode != "display" {
 		for _, codec := range []string{hostio.CodecHEVC444, hostio.CodecHEVCHDR} {
 			if s.codecTrackAccepted(answer, codec) {
+				if s.negotiatedColorCodecs == nil {
+					s.negotiatedColorCodecs = make(map[string]bool, 2)
+				}
+				s.negotiatedColorCodecs[codec] = true
 				s.codecOptions = append(s.codecOptions, hostio.VideoCodecOption{Codec: codec, Hardware: true})
 			}
 		}
@@ -339,7 +374,6 @@ func matchingVideoKeyframe(codec string, frame hostio.Frame) bool {
 // Consume the approved session's first independently decodable picture once.
 // For a slow connection, wait for a new keyframe instead of showing stale video.
 func (s *hostSession) takePreparedPicture(now time.Time) *hostio.Frame {
-	// strategy: H1
 	frame := s.preparedPicture
 	s.preparedPicture = nil
 	if frame == nil || !s.connected || s.videoStarted || s.videoCodec != hostio.CodecH265 ||
