@@ -117,6 +117,9 @@ class ORPlatformProfile {
   /// True when the host draws the window material behind Flutter.
   final bool nativeBackdrop;
 
+  /// True when Windows 11 Mica is drawn behind the window.
+  bool get micaBackdrop => nativeBackdrop && sidebar == ORMaterialEffect.mica;
+
   /// Space reserved at the top of the sidebar for window controls when the
   /// title bar is transparent (macOS traffic lights).
   final double titleBarInset;

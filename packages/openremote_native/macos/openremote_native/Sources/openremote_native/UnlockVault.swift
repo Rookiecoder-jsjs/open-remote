@@ -48,6 +48,19 @@ enum UnlockVault {
     return context.evaluatedPolicyDomainState
   }
 
+  static func pairingSeed(_ slot: String, managed: Bool) -> Data? {
+    guard UUID(uuidString: slot) != nil,
+      let value = perform("unlockVaultRead", slot: slot, verify: false, domain: Data(), secret: nil, pairing: managed) as? String,
+      value.utf8.count == 64, value.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })
+      else { return nil }
+    var bytes = Data()
+    for index in stride(from: 0, to: 64, by: 2) {
+      guard let byte = UInt8(value.dropFirst(index).prefix(2), radix: 16) else { return nil }
+      bytes.append(byte)
+    }
+    return bytes
+  }
+
   private struct Item: Codable {
     let secret: String
     let domain: Data

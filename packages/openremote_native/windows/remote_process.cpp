@@ -18,6 +18,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <sstream>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -256,42 +257,119 @@ bool ReadExactly(HANDLE pipe, uint8_t* data, size_t count) {
   return true;
 }
 
-void InstallVirtualMicrophone(std::function<void(const char*)> completion) {
-  static std::vector<std::function<void(const char*)>> pending;
-  pending.push_back(std::move(completion));
-  if (pending.size() != 1) return;
+namespace {
+struct CableWaiter {
+  std::function<void(const char*)> done;
+  std::function<void()> installing;
+};
+// Owned by the platform thread. Local and remote requests share one UAC prompt.
+std::vector<CableWaiter> cable_waiters;
+std::string cable_progress;
+
+void CableProgress(const std::string& progress) {
+  cable_progress = progress;
+  if (progress == "install") {
+    for (auto& waiter : cable_waiters) {
+      if (waiter.installing) {
+        auto callback = std::move(waiter.installing);
+        waiter.installing = {};
+        callback();
+      }
+    }
+  }
+}
+
+const char* CableError(DWORD code) {
+  switch (code) {  // See internal/winsvc/components.go.
+    case 11: return "mic-setup-cancelled";
+    case 12: return "mic-access-denied";
+    case 14: return "windows-virtual-device-restart-required";
+    case 15: return "mic-unsupported-arch";
+    case 30: return "mic-download-timeout";
+    case 31: return "mic-download-network";
+    case 32: return "mic-download-tls";
+    case 33: return "mic-download-http";
+    case 34: return "mic-package-invalid";
+    case 35: return "mic-extract-failed";
+    case 36: return "mic-setup-failed";
+    case 37: return "mic-local-file";
+    case 38: return "mic-download-proxy";
+    default: return "virtual-device-install-failed";
+  }
+}
+
+void ReadCableProgress(HANDLE pipe) {
+  char buf[512];
+  std::string pending;
+  DWORD n = 0;
+  while (::ReadFile(pipe, buf, sizeof(buf), &n, nullptr) && n) {
+    pending.append(buf, n);
+    size_t end = 0;
+    while ((end = pending.find('\n')) != std::string::npos) {
+      std::istringstream line(pending.substr(0, end));
+      pending.erase(0, end + 1);
+      std::string stage;
+      unsigned received, total;
+      if (!(line >> stage >> received >> total)) continue;
+      if (stage == "download") stage += " " + std::to_string(received) + " " + std::to_string(total);
+      else if (stage != "verified" && stage != "install") continue;
+      OnMain([stage] { CableProgress(stage); });
+    }
+    if (pending.size() > sizeof(buf)) pending.clear();
+  }
+  ::CloseHandle(pipe);
+}
+}  // namespace
+
+std::string MicrophoneInstallProgress() { return cable_progress; }
+
+void InstallVirtualMicrophone(std::function<void(const char*)> completion, std::wstring zip,
+                              std::function<void()> on_install, bool repair) {
+  if (!zip.empty() && (zip.find_first_of(L"\"\r\n") != zip.npos || zip.back() == L'\\')) {
+    return completion("mic-local-file");
+  }
+  if (cable_waiters.empty()) {
+    const char* issue = VirtualMicrophoneIssue();
+    if (!issue || (strcmp(issue, "windows-virtual-device-missing") != 0 &&
+                   !(repair && strcmp(issue, "mic-cable-partial") == 0))) return completion(issue);
+  } else if (!zip.empty()) {
+    return completion("mic-setup-busy");
+  }
+  if (!cable_waiters.empty() && on_install && (cable_progress == "install" || cable_progress == "detect")) {
+    on_install();
+    on_install = {};
+  }
+  cable_waiters.push_back({std::move(completion), std::move(on_install)});
+  if (cable_waiters.size() != 1) return;
   const auto finish = [](const char* error) {
-    std::vector<std::function<void(const char*)>> callbacks;
-    callbacks.swap(pending);
-    for (const auto& callback : callbacks) callback(error);
+    cable_progress.clear();
+    std::vector<CableWaiter> callbacks;
+    callbacks.swap(cable_waiters);
+    for (const auto& waiter : callbacks) waiter.done(error);
   };
-  if (HasVirtualMicrophone()) {
-    finish(nullptr);
-    return;
-  }
   Process child;
-  if (!Spawn(L"service microphone-install", &child)) {
-    finish("virtual-device-install-failed");
-    return;
-  }
+  std::wstring command = L"service microphone-install";
+  if (!zip.empty()) command += L" \"" + zip + L"\"";
+  CableProgress(zip.empty() ? "download 0 0" : "verify");
+  if (!Spawn(command, &child)) return finish("virtual-device-install-failed");
   ::CloseHandle(child.input);
-  ::CloseHandle(child.output);
-  std::thread([process = child.process, finish] {
-    const auto result = ::WaitForSingleObject(process, INFINITE);
-    DWORD exit = 1;
-    ::GetExitCodeProcess(process, &exit);
-    ::CloseHandle(process);
-    const char* error = "virtual-device-install-failed";
-    if (result == WAIT_OBJECT_0 && exit == 0) {
-      error = "windows-virtual-device-restart-required";
-      for (int attempt = 0; attempt < 8; ++attempt) {
-        if (HasVirtualMicrophone()) {
-          error = nullptr;
-          break;
-        }
+  std::thread([child, finish] {
+    ReadCableProgress(child.output);
+    DWORD code = 1;
+    if (::WaitForSingleObject(child.process, INFINITE) == WAIT_OBJECT_0) ::GetExitCodeProcess(child.process, &code);
+    ::CloseHandle(child.process);
+    const char* error = CableError(code);
+    if (code == 0) {
+      OnMain([] { CableProgress("detect"); });
+      for (int attempt = 0; attempt < 24; ++attempt) {
+        error = VirtualMicrophoneIssue();
+        if (!error || (strcmp(error, "windows-virtual-device-missing") != 0 &&
+                       strcmp(error, "mic-cable-partial") != 0)) break;
+        error = "windows-virtual-device-restart-required";
         ::Sleep(500);
       }
     }
+    if (error && strcmp(error, "windows-virtual-device-restart-required") == 0) MarkCableRestart();
     OnMain([finish, error] { finish(error); });
   }).detach();
 }

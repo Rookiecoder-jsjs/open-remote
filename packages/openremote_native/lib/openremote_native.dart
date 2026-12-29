@@ -20,6 +20,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 export 'src/keyboard_hook.dart';
+export 'src/pointer_lock.dart';
 export 'src/remote.dart';
 
 /// What the host drew behind the Flutter view.
@@ -169,12 +170,38 @@ abstract final class OpenRemoteNative {
     }
   }
 
+  /// Whether the host supports OS-native behind-overlay blur panels over a
+  /// hardware video view (macOS NSVisualEffectView, Android 12+ SurfaceFlinger).
+  static Future<bool> supportsNativeBlur() async {
+    if (kIsWeb) return false;
+    if (defaultTargetPlatform == TargetPlatform.macOS) return true;
+    if (defaultTargetPlatform != TargetPlatform.android) return false;
+    try {
+      return await _channel.invokeMethod<bool>('supportsNativeBlur') ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
   /// Updates the host's native blur backdrop panels (macOS `NSVisualEffectView`
-  /// positioned between a native video `AppKitView` and Flutter's overlay layer).
+  /// or Android 12+ SurfaceFlinger blur window positioned between the native
+  /// video surface and Flutter's overlay layer).
   /// Pass an empty list to clear all blur panels. No-op on other platforms.
   static Future<void> setBlurPanels(List<Map<String, double>> panels) async {
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.macOS) return;
-    await _call<void>('setBlurPanels', panels);
+    if (kIsWeb ||
+        (defaultTargetPlatform != TargetPlatform.macOS &&
+            defaultTargetPlatform != TargetPlatform.android)) {
+      return;
+    }
+    try {
+      await _channel.invokeMethod<void>('setBlurPanels', panels);
+    } on MissingPluginException {
+      // Older plugin or test harness without the handler.
+    } on PlatformException {
+      // Window may have detached mid-frame.
+    }
   }
 
   /// Applies a remote host's cursor PNG directly to the local OS hardware cursor
@@ -252,7 +279,11 @@ abstract final class OpenRemoteNative {
   /// at the current resolution (0: back to the system's choice). Returns the
   /// rate asked for (0 when none / not supported).
   static Future<double> preferRefreshRate(int hz) async {
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return 0;
+    if (kIsWeb ||
+        (defaultTargetPlatform != TargetPlatform.android &&
+            defaultTargetPlatform != TargetPlatform.iOS)) {
+      return 0;
+    }
     try {
       return await _channel.invokeMethod<double>('preferRefreshRate', {'hz': hz}) ?? 0;
     } on MissingPluginException {
@@ -262,16 +293,58 @@ abstract final class OpenRemoteNative {
     }
   }
 
-  /// Android: the highest refresh rate this display offers at its current
+  /// Mobile: the highest refresh rate this display offers at its current
   /// resolution (0 when unknown).
   static Future<double> maxRefreshRate() async {
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) return 0;
+    if (kIsWeb ||
+        (defaultTargetPlatform != TargetPlatform.android &&
+            defaultTargetPlatform != TargetPlatform.iOS)) {
+      return 0;
+    }
     try {
       return await _channel.invokeMethod<double>('maxRefreshRate') ?? 0;
     } on MissingPluginException {
       return 0;
     } on PlatformException {
       return 0;
+    }
+  }
+
+  /// iOS: latest single-side physical display cutout insets (Dynamic Island /
+  /// notch only; never symmetric opposite-side padding or bottom home bar).
+  static final ValueNotifier<EdgeInsets?> displayCutout = ValueNotifier(null);
+
+  static EdgeInsets? _parseEdgeInsets(Object? raw) {
+    if (raw is! Map) return null;
+    double read(String k) {
+      final v = (raw[k] as num?)?.toDouble() ?? 0;
+      return v.isFinite && v > 0 ? v : 0;
+    }
+    return EdgeInsets.fromLTRB(
+      read('left'),
+      read('top'),
+      read('right'),
+      read('bottom'),
+    );
+  }
+
+  /// iOS: queries the single-side physical cutout insets for the active window
+  /// scene and subscribes to orientation-flip updates on [displayCutout].
+  /// Returns null on non-iOS platforms or when unavailable.
+  static Future<EdgeInsets?> displayCutoutInsets() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.iOS) return null;
+    _listen();
+    try {
+      final raw = await _channel.invokeMapMethod<String, Object?>(
+        'displayCutoutInsets',
+      );
+      final parsed = _parseEdgeInsets(raw);
+      if (parsed != null) displayCutout.value = parsed;
+      return parsed;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
     }
   }
 
@@ -438,6 +511,9 @@ abstract final class OpenRemoteNative {
     return _call<String>('pickDirectory', {'title': ?title, 'initial': ?initial});
   }
 
+  static Future<String?> pickCablePackage() =>
+      _call<String>('pickCablePackage', {'title': 'VBCABLE_Driver_Pack46.zip'});
+
   /// Enables or disables external OS file drag-and-drop for this window.
   static Future<bool> enableExternalFileDrop(bool enabled) async {
     if (!_desktop) return false;
@@ -457,6 +533,9 @@ abstract final class OpenRemoteNative {
           maximized.value = call.arguments == true;
         case 'fullScreen':
           fullScreen.value = call.arguments == true;
+        case 'displayCutoutInsetsChanged':
+          final parsed = _parseEdgeInsets(call.arguments);
+          if (parsed != null) displayCutout.value = parsed;
         case 'editShortcut':
           runEditShortcut(call.arguments as String? ?? '');
         case 'windowClosing':
@@ -646,15 +725,42 @@ class ORNativeTabBar extends StatefulWidget {
 
 class _OUNativeTabBarState extends State<ORNativeTabBar> {
   MethodChannel? _view;
-  late final Map<String, Object?> _initial = {
+  Animation<double>? _secondaryAnimation;
+  bool _routeIsCurrent = true;
+  late List<String> _syncedLabels = [for (final i in widget.items) i.label];
+
+  Map<String, Object?> _currentParams() => {
     'items': [for (final i in widget.items) i.toMap()],
     'index': widget.index,
     'tint': widget.tint?.toARGB32(),
     'dark': widget.dark,
   };
-  late final List<String> _initialLabels = [for (final i in widget.items) i.label];
 
   bool get _native => widget.enabled && !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
+
+  bool get _coveredByModalOrTransition {
+    if (!_routeIsCurrent) return true;
+    final animation = _secondaryAnimation;
+    return animation != null && animation.status != AnimationStatus.dismissed;
+  }
+
+  void _onSecondaryStatus(AnimationStatus status) {
+    if (!mounted) return;
+    setState(() {});
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final route = ModalRoute.of(context);
+    _routeIsCurrent = route?.isCurrent ?? true;
+    final next = route?.secondaryAnimation;
+    if (next != _secondaryAnimation) {
+      _secondaryAnimation?.removeStatusListener(_onSecondaryStatus);
+      _secondaryAnimation = next;
+      _secondaryAnimation?.addStatusListener(_onSecondaryStatus);
+    }
+  }
 
   @override
   void didUpdateWidget(ORNativeTabBar old) {
@@ -668,7 +774,9 @@ class _OUNativeTabBarState extends State<ORNativeTabBar> {
     if (old.dark != widget.dark) {
       _view?.invokeMethod<void>('setDark', widget.dark);
     }
-    if (!listEquals(old.items.map((i) => i.label).toList(), widget.items.map((i) => i.label).toList())) {
+    final labels = [for (final i in widget.items) i.label];
+    if (!listEquals(old.items.map((i) => i.label).toList(), labels)) {
+      _syncedLabels = labels;
       _view?.invokeMethod<void>('setItems', [for (final i in widget.items) i.toMap()]);
     }
   }
@@ -680,22 +788,21 @@ class _OUNativeTabBarState extends State<ORNativeTabBar> {
       if (mounted && call.method == 'selected') widget.onChanged(call.arguments as int);
     });
     _view = ch;
-    if (!listEquals(_initialLabels, [for (final i in widget.items) i.label])) {
+    final labels = [for (final i in widget.items) i.label];
+    if (!listEquals(_syncedLabels, labels)) {
+      _syncedLabels = labels;
       ch.invokeMethod<void>('setItems', [for (final i in widget.items) i.toMap()]);
     }
-    if (_initial['index'] != widget.index) {
-      ch.invokeMethod<void>('setIndex', widget.index);
-    }
-    if (_initial['tint'] != widget.tint?.toARGB32() && widget.tint != null) {
+    ch.invokeMethod<void>('setIndex', widget.index);
+    if (widget.tint != null) {
       ch.invokeMethod<void>('setTint', widget.tint!.toARGB32());
     }
-    if (_initial['dark'] != widget.dark) {
-      ch.invokeMethod<void>('setDark', widget.dark);
-    }
+    ch.invokeMethod<void>('setDark', widget.dark);
   }
 
   @override
   void dispose() {
+    _secondaryAnimation?.removeStatusListener(_onSecondaryStatus);
     _view?.setMethodCallHandler(null);
     super.dispose();
   }
@@ -703,6 +810,12 @@ class _OUNativeTabBarState extends State<ORNativeTabBar> {
   @override
   Widget build(BuildContext context) {
     if (!_native) return widget.fallback(context);
+    if (_coveredByModalOrTransition) {
+      _view?.setMethodCallHandler(null);
+      _view = null;
+      return SizedBox(height: widget.height);
+    }
+    _syncedLabels = [for (final i in widget.items) i.label];
     return Center(
       heightFactor: 1,
       child: SizedBox(
@@ -710,7 +823,7 @@ class _OUNativeTabBarState extends State<ORNativeTabBar> {
         height: widget.height,
         child: UiKitView(
           viewType: 'openremote_native/tabbar',
-          creationParams: _initial,
+          creationParams: _currentParams(),
           creationParamsCodec: const StandardMessageCodec(),
           onPlatformViewCreated: _created,
         ),

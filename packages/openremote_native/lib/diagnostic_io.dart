@@ -137,11 +137,18 @@ class DiagnosticIO {
   String? directory;
   String _sid = "-";
 
-  Future<void> start(String? path, {required bool mobile}) async {
+  Future<void> start(
+    String? path, {
+    required bool mobile,
+    bool secondaryWindow = false,
+  }) async {
     if (path == null || path.isEmpty) return;
     directory = path;
     final replies = ReceivePort();
-    await Isolate.spawn(_writer, (path, mobile, replies.sendPort));
+    await Isolate.spawn(
+      _writer,
+      (path, mobile, secondaryWindow, replies.sendPort),
+    );
     replies.listen((reply) {
       if (reply is SendPort) _port = reply;
       _busy = false;
@@ -193,8 +200,20 @@ class DiagnosticIO {
   }
 }
 
-void _writer((String, bool, SendPort) init) {
-  final (path, mobile, replies) = init;
+// Every Windows engine writes and rotates its own logs. Only the main
+// engine scans their shared directory for retention and quota enforcement.
+void scheduleLogMaintenance(
+  void Function() clean, {
+  required bool windows,
+  required bool secondaryWindow,
+}) {
+  if (windows && secondaryWindow) return;
+  Timer(const Duration(seconds: 3), clean);
+  Timer.periodic(const Duration(minutes: 1), (_) => clean());
+}
+
+void _writer((String, bool, bool, SendPort) init) {
+  final (path, mobile, secondaryWindow, replies) = init;
   final dir = Directory(path)..createSync(recursive: true);
   final limit = (mobile ? 2 : 4) * mib;
   final quota = (mobile ? 12 : 32) * mib;
@@ -206,8 +225,11 @@ void _writer((String, bool, SendPort) init) {
     }
   }
 
-  Timer(const Duration(seconds: 3), clean);
-  Timer.periodic(const Duration(minutes: 1), (_) => clean());
+  scheduleLogMaintenance(
+    clean,
+    windows: Platform.isWindows,
+    secondaryWindow: secondaryWindow,
+  );
   final inbox = ReceivePort();
   replies.send(inbox.sendPort);
   var lost = 0;

@@ -23,24 +23,33 @@ class _VKGlass extends StatelessWidget {
   final EdgeInsetsGeometry? padding;
 
   @override
-  Widget build(BuildContext context) => ClipRRect(
-    borderRadius: radius,
-    child: BackdropFilter(
-      filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
-      child: Material(
-        type: MaterialType.transparency,
-        child: Container(
-          padding: padding,
-          decoration: BoxDecoration(
-            color: const Color(0xB81B1C20),
-            borderRadius: radius,
-            border: Border.all(color: _Glass.divider),
-          ),
-          child: child,
+  Widget build(BuildContext context) {
+    final nativeBlur = ORNativeBlurScope.isActive(context);
+    final body = Material(
+      type: MaterialType.transparency,
+      child: Container(
+        padding: padding,
+        decoration: BoxDecoration(
+          color: const Color(0xB81B1C20),
+          borderRadius: radius,
+          border: Border.all(color: _Glass.divider),
         ),
+        child: child,
       ),
-    ),
-  );
+    );
+    final clipped = ClipRRect(
+      borderRadius: radius,
+      child: nativeBlur
+          ? body
+          : BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+              child: body,
+            ),
+    );
+    return nativeBlur
+        ? ORNativeBlurRegion(borderRadius: radius, child: clipped)
+        : clipped;
+  }
 }
 
 /// Capsule strip of editor buttons.

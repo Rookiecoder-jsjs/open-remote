@@ -26,9 +26,11 @@ const _codecs = [
 Future<(Future<void> Function(Map<String, Object?>), List<Map<Object?, Object?>>)> _open(
   WidgetTester tester, {
   required bool phone,
+  TargetPlatform? platform,
   String? choice,
 }) async {
-  debugDefaultTargetPlatformOverride = phone ? TargetPlatform.android : TargetPlatform.windows;
+  debugDefaultTargetPlatformOverride =
+      platform ?? (phone ? TargetPlatform.android : TargetPlatform.windows);
   tester.view.physicalSize = phone ? const Size(390, 844) : const Size(1280, 800);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
@@ -137,12 +139,22 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text(_failed), findsOneWidget);
       expect(find.text('改用 H.264'), findsNothing);
-      expect(find.text(phone ? '请重新连接后再试' : '可在设置的「视频解码」中选择软解，再重新连接'), findsOneWidget);
+      expect(find.text('可在控制菜单的「本机解码」中切换软解'), findsOneWidget);
       await event({'kind': 'ended'});
       expect(find.text(_failed), findsNothing);
       await _close(tester);
     });
   }
+
+  testWidgets('iOS decode failure suggests reconnecting without software decode', (tester) async {
+    final (event, _) = await _open(tester, phone: true, platform: TargetPlatform.iOS);
+    await event({'kind': 'codec-options', 'codec': 'h264', 'codecPreference': 'auto', 'codecs': const [{'codec': 'h264', 'hardware': true}]});
+    await event({'kind': 'decode-failed'});
+    expect(find.text(_failed), findsOneWidget);
+    expect(find.text('请重新连接后再试'), findsOneWidget);
+    await event({'kind': 'ended'});
+    await _close(tester);
+  });
 
   for (final (reason, choice, preference, decoder) in [
     ('the user chose software decoding', 'h265:software', 'auto', 'H.265 · CPU'),

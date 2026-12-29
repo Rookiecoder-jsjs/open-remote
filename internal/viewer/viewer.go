@@ -33,11 +33,13 @@ import (
 )
 
 type Command struct {
-	Handoff          bool   `json:"handoff,omitempty"`
-	ResumeHandoff    bool   `json:"resumeHandoff,omitempty"`
-	NetworkHandle    uint64 `json:"networkHandle,omitempty"`
-	AWDLRisk         *bool  `json:"awdlRisk,omitempty"`
-	MultiScreenEpoch uint32 `json:"multiScreenEpoch,omitempty"`
+	NativePixels     bool                `json:"nativePixels,omitempty"`
+	StreamModes      []hostio.StreamMode `json:"streamModes,omitempty"`
+	Handoff          bool                `json:"handoff,omitempty"`
+	ResumeHandoff    bool                `json:"resumeHandoff,omitempty"`
+	NetworkHandle    uint64              `json:"networkHandle,omitempty"`
+	AWDLRisk         *bool               `json:"awdlRisk,omitempty"`
+	MultiScreenEpoch uint32              `json:"multiScreenEpoch,omitempty"`
 
 	MultiScreen      bool            `json:"multiscreen,omitempty"`
 	WindowRemote     bool            `json:"windowRemote,omitempty"`
@@ -65,6 +67,7 @@ type Command struct {
 	Path             string          `json:"path,omitempty"`
 	ID               string          `json:"id,omitempty"`
 	Bitrate          int             `json:"bitrate,omitempty"`
+	AutoBitrate      bool            `json:"autoBitrate,omitempty"`
 	FixedSize        bool            `json:"fixedSize,omitempty"`
 	LimitWidth       int             `json:"limitWidth,omitempty"`
 	LimitHeight      int             `json:"limitHeight,omitempty"`
@@ -94,9 +97,13 @@ type Command struct {
 }
 
 type Event struct {
-	AdaptationNotice bool  `json:"adaptationNotice,omitempty"`
-	AWDLRisk         *bool `json:"awdlRisk,omitempty"`
-	ScreenSlot       uint8 `json:"slot,omitempty"`
+	StreamBlocks      []hostio.StreamBlock `json:"streamBlocks,omitempty"`
+	StreamModes       []hostio.StreamMode  `json:"streamModes,omitempty"`
+	StreamCapsVersion int                  `json:"streamCapsVersion,omitempty"`
+	NativePixels      bool                 `json:"nativePixels,omitempty"`
+	AdaptationNotice  bool                 `json:"adaptationNotice,omitempty"`
+	AWDLRisk          *bool                `json:"awdlRisk,omitempty"`
+	ScreenSlot        uint8                `json:"slot,omitempty"`
 
 	MultiScreenStats *hostio.MultiScreenStats `json:"multiscreenStats,omitempty"`
 
@@ -130,7 +137,8 @@ type Event struct {
 	Loss                  *float64                `json:"loss,omitempty"`
 	LocalAddress          string                  `json:"localAddress,omitempty"`
 	RemoteAddress         string                  `json:"remoteAddress,omitempty"`
-	HostEnv               *hostio.HostEnvironment `json:"hostEnv,omitempty"`
+	HostEnv               *hostio.HostEnvironment  `json:"hostEnv,omitempty"`
+	ColorDiagnostics      *hostio.ColorDiagnostics `json:"colorDiagnostics,omitempty"`
 	Modes                 []hostio.DisplayMode    `json:"modes,omitempty"`
 	Encoder               string                  `json:"encoder,omitempty"`
 	Capture               string                  `json:"capture,omitempty"`
@@ -166,6 +174,7 @@ type Event struct {
 	MaxBitrate       int                      `json:"maxBitrate,omitempty"`
 	ExtendedSizes    bool                     `json:"extendedSizes,omitempty"`
 	VideoFormat      bool                     `json:"videoFormat,omitempty"`
+	NativeTouch      bool                     `json:"nativeTouch,omitempty"`
 	LimitWidth       int                      `json:"limitWidth,omitempty"`
 	LimitHeight      int                      `json:"limitHeight,omitempty"`
 	Width            int                      `json:"width,omitempty"`
@@ -330,6 +339,8 @@ type viewerSession struct {
 	isConnected      bool
 	startupStage     func(string)
 	awdlRisk         *bool
+	mediaPaused      bool
+	mediaPauseDirty  bool
 	observeStartup   bool
 	inputDiagnostics hostio.ViewerInputDiagnostics
 	startupConnected bool
@@ -624,7 +635,7 @@ func runWithCodecs(ctx context.Context, origin string, includeLoopback bool, cod
 	}
 	s.listen(ws)
 	s.stats = time.NewTicker(1500 * time.Millisecond)
-	s.deadline = time.NewTimer(24 * time.Second)
+	s.deadline = time.NewTimer(rtc.InitialPeerTimeout(s.accepted, 24*time.Second))
 	return s.run()
 }
 
@@ -794,6 +805,7 @@ func (s *viewerSession) handlePeerState(st viewerPeerState) (bool, error) {
 		s.previousFrames, s.previousBytes = s.meters.frames.Load(), s.meters.bytes.Load()
 		s.out.event(Event{Kind: "state", State: "connected"})
 		s.out.event(selectedRoute(s.pc))
+		s.syncMediaPause()
 		s.maybeEmitLaunchReady()
 		s.maybeEmitUnlockReady()
 		s.maybeEmitMicrophoneAvailable()
@@ -837,6 +849,10 @@ func (s *viewerSession) handleChannelOpen(opened peerChannel) {
 	if dc.Label() == "quality-v1" {
 		s.frameClock.begin(opened.peer, dc, time.Now())
 		s.sendAWDLRisk(dc)
+		if s.mediaPaused || s.mediaPauseDirty {
+			s.mediaPauseDirty = true
+			s.syncMediaPause()
+		}
 		if s.observeStreamHealth {
 			_ = dc.SendText(`{"kind":"` + hostio.ObserveStreamHealth + `"}`)
 		}

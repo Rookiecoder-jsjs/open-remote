@@ -36,15 +36,21 @@ func (s *hostSession) announce() {
 		capability := s.videoState
 		capability.Kind, capability.Version, capability.VideoFormat = "capabilities", 1, s.videoFormatReady
 		capability.ExtendedSizes = s.videoFormatReady
+		capability.NativeTouch = s.nativeTouch
 		capability.MaxBitrate = s.supportedBitrate()
 		capability.HostEnv = enrichHostEnv(s.videoState.HostEnv, s.activePeer.Load())
+		capability.ColorDiagnostics = hostio.SanitizeColorDiagnostics(s.videoState.ColorDiagnostics)
 		s.sendQuality(capability)
+		s.offerStreamModes()
 		if s.videoFormatReady && len(s.codecOptions) > 0 {
 			s.sendCodecState("codec-options", "", "")
 		}
 	}
 	if s.qualityOpen && s.awdlRisk != nil {
 		s.sendQuality(hostio.QualityMessage{Kind: hostio.AWDLRisk, AWDLRisk: s.awdlRisk})
+	}
+	if s.qualityOpen && s.systemAudioState != "" {
+		s.sendQuality(hostio.QualityMessage{Kind: s.systemAudioState})
 	}
 	if s.qualityOpen && s.sessionState != nil {
 		s.sendQuality(*s.sessionState)
@@ -78,6 +84,12 @@ func (s *hostSession) supportedBitrate() int {
 }
 
 func (s *hostSession) streamLimit() (int, int) {
+	if s.videoState.NativePixels {
+		if s.videoState.Width < s.videoState.Height {
+			return 2400, 3840
+		}
+		return 3840, 2400
+	}
 	if s.videoState.LimitWidth > 0 && s.videoState.LimitHeight > 0 {
 		return s.videoState.LimitWidth, s.videoState.LimitHeight
 	}
@@ -136,7 +148,7 @@ func (s *hostSession) clearRejection() {
 }
 
 func (s *hostSession) applyBitrate() {
-	if s.recovery.Timeout != nil || s.multiScreen.layout.Epoch != 0 || s.windowRemote.mainPaused || !s.estimateReceived || !s.connected || s.pending != nil || s.pendingVideo != nil || s.displayPending != nil {
+	if s.recovery.Timeout != nil || s.multiScreen.layout.Epoch != 0 || s.mainVideoPaused() || !s.estimateReceived || !s.connected || s.pending != nil || s.pendingVideo != nil || s.displayPending != nil {
 		return
 	}
 	ceiling, _ := s.pathBitrate(s.qualityCeiling)
@@ -188,7 +200,7 @@ func (s *hostSession) applyBitrate() {
 		}
 		target = max(hostio.MinVideoBitrate, min(target, budget))
 	}
-	// Keep adapted-down relay rungs (e.g. 720p15) from handing hardware
+	// Keep adapted-down relay rungs (e.g. 1080p15) from handing hardware
 	// encoders 4-6x demand, which bloats periodic IDRs and starves probe slack.
 	if s.pathName == "relay" && s.adaptation.index > 0 && s.adaptation.index < len(s.adaptation.levels) {
 		rungCap := max(hostio.MinVideoBitrate, s.adaptation.demand(s.adaptation.index, s.videoCodec)*2)
@@ -196,7 +208,6 @@ func (s *hostSession) applyBitrate() {
 	}
 	// Do not turn dispersion noise into a costly hardware retarget.
 	// The wire budget still changes immediately on every report.
-	// strategy: T9
 	falling := target < s.rateBaseline && (target*100 < s.rateBaseline*97 || loss >= 20 || s.rateBaseline > ceiling || queued*8000 > int64(target)*100)
 	change := falling || (target > s.rateBaseline*105/100 || target == ceiling && target > s.rateBaseline) && now.Sub(s.lastChange) >= 250*time.Millisecond
 	if s.qualityReady && !s.rateConfirmed {
@@ -244,6 +255,17 @@ func (s *hostSession) handleQualityCommand(data []byte) error {
 		s.diag.log.Capture(time.Now(), reply.Capture)
 	}
 	switch reply.Kind {
+	case hostio.SystemAudioUnavailable, hostio.SystemAudioRestored:
+		if !s.approved.Audio || s.approved.Mode == sigproto.ModeDisplay || s.systemAudioState == reply.Kind {
+			return nil
+		}
+		if reply.Kind == hostio.SystemAudioRestored && s.systemAudioState != hostio.SystemAudioUnavailable {
+			return nil
+		}
+		s.systemAudioState = reply.Kind
+		if s.qualityOpen {
+			s.sendQuality(hostio.QualityMessage{Kind: reply.Kind})
+		}
 	case hostio.SecondDisplayViewOnly:
 		if s.approved.Mode == sigproto.ModeDisplay && reply.ViewOnly != nil {
 			s.events.setSecondDisplayViewOnly(&s.inputState, *reply.ViewOnly)
@@ -319,6 +341,8 @@ func (s *hostSession) handleQualityCommand(data []byte) error {
 			GPUName:               gpuName,
 			GPUDriverVersion:      gpuDriver,
 		})
+	case "stream-probe-result":
+		s.acceptProbeResult(reply)
 	case "quality-ready":
 		if s.startup.CaptureReady == nil && !s.startupAt.IsZero() && s.connected {
 			elapsed := time.Since(s.startupAt).Milliseconds()
@@ -334,6 +358,10 @@ func (s *hostSession) handleQualityCommand(data []byte) error {
 		s.rateConfirmed = false
 		s.clearRejection()
 		s.videoFormatReady = reply.VideoFormat && hostio.ValidVideoState(reply)
+		s.nativeTouch = reply.NativeTouch
+		s.stream.worker = reply.StreamCapsVersion == hostio.StreamCapsVersion
+		s.stream.needsProbe = reply.StreamEncoderProbe
+		s.stream.probe = nil
 		s.liveCaptureFormats = s.videoFormatReady && reply.LiveCadence
 		if s.videoFormatReady {
 			s.videoState = reply
@@ -355,7 +383,19 @@ func (s *hostSession) handleQualityCommand(data []byte) error {
 				s.videoState.GPUDriverVersion = env.GPUDriverVersion
 			}
 		}
+		if diag := hostio.SanitizeColorDiagnostics(reply.ColorDiagnostics); diag != nil {
+			s.videoState.ColorDiagnostics = diag
+			s.syncColorCodecOptions()
+		}
 		s.announce()
+	case "color-diagnostics":
+		if diag := hostio.SanitizeColorDiagnostics(reply.ColorDiagnostics); diag != nil {
+			s.videoState.ColorDiagnostics = diag
+			s.syncColorCodecOptions()
+			if s.qualityOpen && s.qualityReady && s.videoFormatReady && len(s.codecOptions) > 0 {
+				s.sendCodecState("codec-options", "", "")
+			}
+		}
 	case "capture-state":
 		changed := false
 		if reply.Encoder != "" && reply.Encoder != s.videoState.Encoder {
@@ -397,6 +437,7 @@ func (s *hostSession) handleQualityCommand(data []byte) error {
 				GPUName:               s.videoState.GPUName,
 				GPUDriverVersion:      s.videoState.GPUDriverVersion,
 			})
+			s.offerStreamModes()
 		}
 	case hostio.AWDLRisk:
 		if reply.AWDLRisk != nil && s.approved.Mode != sigproto.ModeDisplay {
@@ -434,7 +475,7 @@ func (s *hostSession) handleQualityCommand(data []byte) error {
 		}
 		s.sendQuality(reply)
 	case "video-format-applied":
-		if s.pendingVideo == nil || reply.ID != s.pendingVideo.ID {
+		if s.pendingVideo == nil || reply.ID != s.pendingVideo.ID || s.waitingForStream() {
 			return nil
 		}
 		if s.videoTimer != nil {
@@ -442,7 +483,12 @@ func (s *hostSession) handleQualityCommand(data []byte) error {
 			s.videoTimer = nil
 		}
 		s.videoTimeout = nil
-		if reply.Fatal {
+		if reply.Error == "" {
+			reply.NativePixels = s.pendingVideo.NativePixels
+		} else {
+			reply.NativePixels = s.videoState.NativePixels
+		}
+		if reply.Fatal || (s.stream.trial != nil && s.stream.trial.restoring && reply.Error != "") {
 			s.sendVideoFatal(reply.ID, reply.Error)
 			return fmt.Errorf("视频格式切换失败，采集已停止")
 		}
@@ -450,83 +496,10 @@ func (s *hostSession) handleQualityCommand(data []byte) error {
 			s.sendVideoFatal(reply.ID, "采集器未确认有效视频格式")
 			return fmt.Errorf("采集器返回的视频格式无效")
 		}
-		encoder, capture, hostEnv := s.videoState.Encoder, s.videoState.Capture, s.videoState.HostEnv
-		previous := s.videoState
-		s.videoState = reply
-		// The policy belongs to the sender. Capture workers only acknowledge format.
-		s.videoState.FixedSize = previous.FixedSize
-		if reply.Error == "" && !s.pendingAutoVideo {
-			s.videoState.FixedSize = s.pendingVideo.FixedSize
+		if s.streamFormatReply(&reply) {
+			return nil
 		}
-		if reply.Error == "" {
-			s.clearRejection()
-		}
-		if reply.Encoder == "" {
-			s.videoState.Encoder = encoder
-		}
-		if reply.Capture == "" {
-			s.videoState.Capture = capture
-		}
-		if s.videoState.HostEnv == nil {
-			s.videoState.HostEnv = hostEnv
-		}
-		s.activeFPS = reply.FPS
-		s.videoState.Modes, s.videoState.Mode = previous.Modes, previous.Mode
-		result := reply
-		result.Kind = "video-applied"
-		if reply.Error != "" {
-			result.Kind = "video-error"
-		}
-		notify := false
-		if s.pendingAutoVideo {
-			now := time.Now()
-			notify = s.adaptation.applied(now, reply.Error == "")
-			if reply.Error == "" && s.pathName == "relay" {
-				if q := boundedSender(s.activePeer.Load()); q != nil {
-					q.mu.Lock()
-					q.padding.count, q.padding.saved = 0, 0
-					q.padding.last = now
-					q.relayProof, q.trialAck = time.Time{}, time.Time{}
-					q.mu.Unlock()
-				}
-			}
-		} else if reply.Error == "" {
-			// A fresh manual format has not sent a picture yet. Do not
-			// immediately fence input again using the prior format's
-			// samples. Allow the new track its own startup interval.
-			now := time.Now()
-			s.adaptation.reset(s.videoState, now)
-			s.adaptation.retry = now.Add(senderStartup)
-		}
-		if !s.pendingAutoVideo {
-			s.sendQuality(result)
-		} else {
-			if reply.Error == "" {
-				// A format update is not a new capabilities handshake.
-				state := s.videoState
-				state.Kind, state.ID = "video-adapted", ""
-				state.AdaptationNotice = notify
-				s.sendQuality(state)
-			}
-			if s.liveCaptureFormats && hostTrace.enabled() {
-				hostTrace.senderAction("format-result", "fps%d size%dx%d applied%t live%t", reply.FPS, reply.Width, reply.Height, reply.Error == "", reply.LiveCadence)
-			}
-		}
-		s.pendingAutoVideo = false
-		s.pendingVideo = nil
-		keepReferences := reply.LiveCadence
-		if s.liveCaptureFormats {
-			sameSize := reply.Width == previous.Width && reply.Height == previous.Height
-			keepReferences = sameSize && (reply.Error == "" && reply.LiveCadence || reply.Error != "" && reply.FormatUnchanged)
-		}
-		if !keepReferences {
-			s.invalidateCaptureVideo(!s.liveCaptureFormats || !reply.FreshFormatKeyframe)
-		}
-		if reply.Error == "" {
-			s.syncWindowFormat()
-			s.syncMultiScreenFormat()
-		}
-		s.inputState.generation.Add(1)
+		s.finishVideoFormat(reply, false)
 	case "quality-applied":
 		if s.pending == nil || reply.ID != s.pending.ID {
 			return nil
@@ -599,7 +572,7 @@ func (s *hostSession) handleMediaFrame(frame hostio.Frame) error {
 	}
 	var err error
 	if frame.Kind == hostio.Video || frame.Kind == hostio.VideoAV1 {
-		if s.windowRemote.mainPaused && s.codecChange == nil {
+		if s.mainVideoPaused() && s.codecChange == nil {
 			return nil
 		}
 		s.health.encoded++
@@ -624,7 +597,7 @@ func (s *hostSession) handleMediaFrame(frame hostio.Frame) error {
 		}
 		rebuilding := !s.liveCaptureFormats && s.codecChange == nil && s.pendingVideo != nil && (!s.pendingAutoVideo ||
 			s.pendingVideo.LimitWidth != s.videoState.LimitWidth || s.pendingVideo.LimitHeight != s.videoState.LimitHeight)
-		if rebuilding || s.modePending != "" || (s.displayPending != nil && !s.displayApplied) {
+		if (rebuilding && !s.waitingForStream()) || s.modePending != "" || (s.displayPending != nil && !s.displayApplied) {
 			return nil
 		}
 		if s.videoNeedsKeyframe || !s.videoStarted && (s.config.PrepareVideo || s.videoCodec == hostio.CodecAV1) {
@@ -651,8 +624,20 @@ func (s *hostSession) handleMediaFrame(frame hostio.Frame) error {
 				marked = true
 			}
 		}
+		trialKey := s.waitingForStream() && key
+		if trialKey {
+			t := s.stream.trial
+			frame.Data = hostio.MarkStreamFrame(frame.Data, t.id, t.applied.Width, t.applied.Height)
+			if frame.Data == nil {
+				s.rollbackStream("关键帧过大，已恢复之前的分辨率")
+				return nil
+			}
+		}
 		var admitted bool
 		admitted, err = s.writeVideoSample(frame, key)
+		if trialKey {
+			s.stream.trial.marked = s.stream.trial.marked || admitted
+		}
 		if admitted {
 			s.videoNeedsKeyframe = false
 			s.displayMarked = s.displayMarked || marked
@@ -682,6 +667,9 @@ func (s *hostSession) handleMediaFrame(frame hostio.Frame) error {
 		}
 		s.updateCaptureFlow()
 	} else if frame.Kind == hostio.Audio && s.audio != nil {
+		if s.mediaPaused {
+			return nil
+		}
 		err = s.audio.WriteSample(media.Sample{Data: frame.Data, Duration: 20 * time.Millisecond})
 	} else if frame.Kind == hostio.Clipboard && s.clipboard != nil && s.clipboard.ReadyState() == webrtc.DataChannelStateOpen {
 		if _, valid := hostio.ParseClipboard(frame.Data, true); valid {
@@ -767,7 +755,7 @@ func (s *hostSession) reportStreamHealth() {
 		Width: s.videoState.Width, Height: s.videoState.Height, Codec: s.videoCodec,
 		EncoderTargetBps: s.rateBaseline, TargetConfirmed: s.rateConfirmed, CeilingBps: ceiling,
 		LossPermille: peerLoss(s.activePeer.Load()), EstimateStale: s.estimateStale,
-		CapturePaused: s.captureFlow.paused,
+		CapturePaused: s.captureFlow.paused || s.mediaPaused,
 		ChangingVideo: s.displayPending != nil || s.pendingVideo != nil ||
 			s.codecChange != nil || s.pending != nil && !s.pendingAutomatic,
 	}
@@ -814,6 +802,10 @@ func (s *hostSession) reportStreamHealth() {
 }
 
 func (s *hostSession) handleVideoTimeout() error {
+	if s.waitingForStream() {
+		s.rollbackStream("新分辨率未能显示，已恢复之前的分辨率")
+		return nil
+	}
 	if change := s.codecChange; change != nil {
 		return s.failCodecChange("编码器切换超时")
 	}
@@ -829,9 +821,19 @@ func (s *hostSession) handleQualityRequest(incoming peerQuality) {
 		return
 	}
 	request := incoming.message
+	if request.Kind == "stream-answer" || request.Kind == "video-presented" {
+		s.handleStreamControl(request)
+		return
+	}
 	if request.Kind == hostio.AWDLRisk {
 		if request.AWDLRisk != nil && s.approved.Mode != sigproto.ModeDisplay {
 			s.events.send(Event{Kind: hostio.AWDLRisk, AWDLRisk: request.AWDLRisk})
+		}
+		return
+	}
+	if request.Kind == hostio.MediaPause {
+		if request.Paused != nil && s.approved.Mode != sigproto.ModeDisplay {
+			s.setMediaPaused(*request.Paused)
 		}
 		return
 	}
@@ -907,6 +909,13 @@ func (s *hostSession) handleQualityRequest(incoming peerQuality) {
 			s.sendQuality(hostio.QualityMessage{Kind: "video-error", ID: request.ID, Error: "视频设置不可用或另一项切换正在进行", ErrorCode: hostio.ErrQualityBusy})
 			return
 		}
+		if request.NativePixels {
+			if !s.canTrial(&request) {
+				s.sendQuality(hostio.QualityMessage{Kind: "video-error", ID: request.ID, Error: "当前屏幕或编码器不支持此串流规格"})
+				return
+			}
+			s.stream.trial = &streamTrial{id: request.ID, previous: s.videoState}
+		}
 		request.FPS = capSenderFPS(request.FPS, s.senderSourceFPS())
 		s.startVideoFormat(request, false)
 		return
@@ -922,6 +931,11 @@ func (s *hostSession) handleQualityRequest(incoming peerQuality) {
 		}
 		s.sendQuality(hostio.QualityMessage{Kind: "error", ID: request.ID, Error: reason, ErrorCode: code})
 		return
+	}
+	// Older viewers send only a number. In particular, 30 Mbps may be a
+	// deliberate user limit and must not implicitly enable automatic growth.
+	if request.AutoBitrate {
+		request.Bitrate = hostio.DefaultVideoBitrate
 	}
 	request.Bitrate = min(request.Bitrate, s.supportedBitrate())
 	ceiling, initial := s.pathBitrate(request.Bitrate)
@@ -968,6 +982,8 @@ func (s *hostSession) handleQualityRequest(incoming peerQuality) {
 }
 
 func (s *hostSession) confirmManualBitrate(request hostio.QualityMessage) {
+	s.customBitrate = !request.AutoBitrate
+	s.rateHeadroomSince = time.Time{}
 	s.qualityCeiling, s.rateBaseline, s.rateConfirmed = request.Bitrate, request.Target, true
 	s.clearRejection()
 	s.updatePath()
@@ -1007,7 +1023,10 @@ func (s *hostSession) invalidateCaptureVideo(requestKeyframe bool) {
 }
 
 func (s *hostSession) startVideoFormat(request hostio.QualityMessage, automatic bool) {
-	s.inputState.generation.Add(1)
+	// The rollback continues the original switch under the same input fence.
+	if s.pendingVideo == nil {
+		s.inputState.generation.Add(1)
+	}
 	s.pendingVideo, s.pendingAutoVideo = &request, automatic
 	s.videoTimer = time.NewTimer(30 * time.Second)
 	s.videoTimeout = s.videoTimer.C
@@ -1015,7 +1034,11 @@ func (s *hostSession) startVideoFormat(request hostio.QualityMessage, automatic 
 	if s.liveCaptureFormats && hostTrace.enabled() {
 		hostTrace.senderAction("format-request", "fps%d limit%dx%d auto%t", request.FPS, request.LimitWidth, request.LimitHeight, automatic)
 	}
-	s.events.send(Event{Kind: "video-format-set", ID: request.ID, LimitWidth: request.LimitWidth,
+	budget := 0
+	if request.NativePixels {
+		budget = s.streamKeyBudget()
+	}
+	s.events.send(Event{Kind: "video-format-set", NativePixels: request.NativePixels, KeyframeBytes: budget, ID: request.ID, LimitWidth: request.LimitWidth,
 		LimitHeight: request.LimitHeight, FPS: request.FPS, AutomaticFormat: automatic})
 }
 
@@ -1032,6 +1055,7 @@ func (s *hostSession) handleBitrateReport(bitrate int) {
 }
 
 func (s *hostSession) handleBitrateTick() {
+	s.expireStreamProbe(time.Now())
 	s.updatePath()
 	if s.pendingAutomatic && !s.automaticWarned && time.Since(s.automaticStarted) >= 8*time.Second {
 		// Retrying without a reply is unsafe: this protocol has no
@@ -1042,4 +1066,118 @@ func (s *hostSession) handleBitrateTick() {
 	}
 	s.updateSender(time.Now())
 	s.applyBitrate()
+}
+
+func (s *hostSession) finishVideoFormat(reply hostio.QualityMessage, presented bool) {
+	if s.videoTimer != nil {
+		s.videoTimer.Stop()
+		s.videoTimer = nil
+		s.videoTimeout = nil
+	}
+	encoder, capture, hostEnv := s.videoState.Encoder, s.videoState.Capture, s.videoState.HostEnv
+	previous := s.videoState
+	s.videoState = reply
+	// The policy belongs to the sender. Capture workers only acknowledge format.
+	s.videoState.FixedSize = previous.FixedSize
+	if reply.Error == "" && !s.pendingAutoVideo {
+		s.videoState.FixedSize = s.pendingVideo.FixedSize
+	}
+	if reply.Error == "" {
+		s.clearRejection()
+	}
+	if reply.Encoder == "" {
+		s.videoState.Encoder = encoder
+	}
+	if reply.Capture == "" {
+		s.videoState.Capture = capture
+	}
+	if s.videoState.HostEnv == nil {
+		s.videoState.HostEnv = hostEnv
+	}
+	s.activeFPS = reply.FPS
+	s.videoState.Modes, s.videoState.Mode = previous.Modes, previous.Mode
+	result := reply
+	result.Kind = "video-applied"
+	if reply.Error != "" {
+		result.Kind = "video-error"
+	}
+	notify := false
+	if s.pendingAutoVideo {
+		now := time.Now()
+		notify = s.adaptation.applied(now, reply.Error == "")
+		if reply.Error == "" && s.pathName == "relay" {
+			if q := boundedSender(s.activePeer.Load()); q != nil {
+				q.mu.Lock()
+				q.padding.count, q.padding.saved = 0, 0
+				q.padding.last = now
+				q.relayProof, q.trialAck = time.Time{}, time.Time{}
+				q.mu.Unlock()
+			}
+		}
+	} else if reply.Error == "" {
+		// A fresh manual format has not sent a picture yet. Do not
+		// immediately fence input again using the prior format's
+		// samples. Allow the new track its own startup interval.
+		now := time.Now()
+		s.adaptation.reset(s.videoState, now)
+		s.adaptation.retry = now.Add(senderStartup)
+	}
+	if !s.pendingAutoVideo {
+		s.sendQuality(result)
+	} else {
+		if reply.Error == "" {
+			// A format update is not a new capabilities handshake.
+			state := s.videoState
+			state.Kind, state.ID = "video-adapted", ""
+			state.AdaptationNotice = notify
+			s.sendQuality(state)
+		}
+		if s.liveCaptureFormats && hostTrace.enabled() {
+			hostTrace.senderAction("format-result", "fps%d size%dx%d applied%t live%t", reply.FPS, reply.Width, reply.Height, reply.Error == "", reply.LiveCadence)
+		}
+	}
+	s.pendingAutoVideo = false
+	s.pendingVideo = nil
+	keepReferences := reply.LiveCadence
+	if s.liveCaptureFormats {
+		sameSize := reply.Width == previous.Width && reply.Height == previous.Height
+		keepReferences = sameSize && (reply.Error == "" && reply.LiveCadence || reply.Error != "" && reply.FormatUnchanged)
+	}
+	if !keepReferences && !presented {
+		s.invalidateCaptureVideo(!s.liveCaptureFormats || !reply.FreshFormatKeyframe)
+	}
+	if reply.Error == "" {
+		s.syncWindowFormat()
+		s.syncMultiScreenFormat()
+	}
+	s.inputState.generation.Add(1)
+}
+
+func (s *hostSession) mainVideoPaused() bool {
+	return s.mediaPaused || s.windowRemote.mainPaused
+}
+
+func (s *hostSession) setMediaPaused(paused bool) {
+	if s.mediaPaused == paused {
+		return
+	}
+	wasPaused := s.mainVideoPaused() || s.captureFlow.paused
+	s.mediaPaused = paused
+	nowPaused := s.mainVideoPaused() || s.captureFlow.paused
+	if paused {
+		if pacer := boundedSender(s.activePeer.Load()); pacer != nil {
+			pacer.resetVideo(0)
+		}
+		if !wasPaused && nowPaused {
+			s.events.send(Event{Kind: "video-pause"})
+		}
+		return
+	}
+	if wasPaused && !nowPaused {
+		s.events.send(Event{Kind: "video-resume"})
+		s.events.send(Event{Kind: "keyframe"})
+		s.videoNeedsKeyframe = true
+		s.rateConfirmed = false
+	}
+	s.requestAllWindowKeyframes()
 }

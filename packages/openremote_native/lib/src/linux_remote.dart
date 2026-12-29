@@ -173,12 +173,17 @@ class LinuxMicrophoneSession {
         if (epoch == null || epoch != _epoch) return true;
         if (event['kind'] == 'microphone-setup') {
           if (_timeout != null) {
-            _waitFor(
-              epoch,
-              const Duration(seconds: 125),
-              'virtual-device-install-cancelled',
-            );
-            emit({'kind': 'microphone-setup'});
+            final stage = event['stage'];
+            final (seconds, reason) = switch (stage) {
+              'download' => (215, 'mic-download-timeout'),
+              'install' => (180, 'mic-setup-timeout'),
+              _ => (125, 'virtual-device-install-cancelled'),
+            };
+            _waitFor(epoch, Duration(seconds: seconds), reason);
+            emit({
+              'kind': 'microphone-setup',
+              if (stage == 'download' || stage == 'install') 'stage': stage,
+            });
           }
         } else if (event['kind'] == 'microphone-ready') {
           if (_timeout != null) {
@@ -748,6 +753,7 @@ class _LinuxChannel extends MethodChannel {
         s.audio = info['audio'] == true;
         s.command({
           'token': a['token'],
+          'takeoverApproval': true,
           'device': {
             'id': a['device'],
             'name': a['name'],

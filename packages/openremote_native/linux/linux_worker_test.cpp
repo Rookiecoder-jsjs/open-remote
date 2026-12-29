@@ -13,6 +13,7 @@
 
 #include <X11/keysym.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -99,6 +100,15 @@ void TestInputMapping() {
   CHECK(hx4 == 0 && vy4 == 0);
   auto [hx5, vy5] = wheel.Push(0, 10);
   CHECK(hx5 == 0 && vy5 == 1);
+
+  auto [cdx1, cdy1] = ClampRelativeDelta(2500.0, -1800.0);
+  CHECK(cdx1 == 1200 && cdy1 == -1200);
+  auto [cdx2, cdy2] = ClampRelativeDelta(NAN, INFINITY);
+  CHECK(cdx2 == 0 && cdy2 == 0);
+  int merged_x = 0, merged_y = 0;
+  CHECK(TryCoalesceRelativeDelta(300, -100, 400, 50, merged_x, merged_y));
+  CHECK(merged_x == 700 && merged_y == -50);
+  CHECK(!TryCoalesceRelativeDelta(1000, 0, 300, 0, merged_x, merged_y));
 }
 
 void TestCursorPng() {

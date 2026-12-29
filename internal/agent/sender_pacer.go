@@ -64,11 +64,14 @@ type senderStamp struct {
 }
 
 type senderStream struct {
-	video   bool
-	history *[senderHistorySlots]senderStamp
-	writer  interceptor.RTPWriter
-	next    uint16
-	started bool
+	video       bool
+	history     *[senderHistorySlots]senderStamp
+	writer      interceptor.RTPWriter
+	next        uint16
+	started     bool
+	lastMarker  uint32
+	markerType  uint8
+	markerValid bool
 }
 
 type senderPacket struct {
@@ -129,6 +132,8 @@ type senderPacer struct {
 	video, audio, repairs list.List
 	stage                 *senderAU
 	videoCost             int
+	videoLimit            videoLimit
+	burstLimited          bool
 	keyDone               time.Time // when the last key picture left the queue
 	needIDR               [hostio.MaxVideoSlots + 1]bool
 	lastTick              time.Time
@@ -145,7 +150,9 @@ type senderPacer struct {
 
 	keyCredit                       float64 // idle surplus usable only by one key picture
 	lastKeyRequest                  time.Time
+	deferredKeyUntil                time.Time
 	keyRequested                    bool
+	rejectedKeyCost                 int
 	relayRecovery                   bool
 	queueRise, relayProof, trialAck time.Time
 	repairShare                     float64
@@ -208,7 +215,6 @@ func (p *senderPacer) writeAt(now time.Time, header *rtp.Header, payload []byte,
 	var queue *list.List
 	switch {
 	case !original:
-		// strategy: T12
 		packet.deadline = p.repairDeadline(now, stream, seq)
 		switch {
 		case packet.deadline.IsZero():
@@ -331,7 +337,7 @@ func (p *senderPacer) repairQueueLimit() int {
 func (p *senderPacer) directService(now time.Time) bool {
 	idleClean := !p.lastClean.IsZero() && now.Sub(p.lastClean) <= 10*time.Second &&
 		(p.unackedSince.IsZero() || now.Sub(p.unackedSince) <= 300*time.Millisecond)
-	return p.direct && p.demandBps > 0 && p.quarter > 0 && !p.relayLimited.Load() &&
+	return p.direct && !p.burstLimited && p.demandBps > 0 && p.quarter > 0 && !p.relayLimited.Load() &&
 		(now.Before(p.cleanUntil) || idleClean)
 }
 
@@ -344,7 +350,18 @@ func (p *senderPacer) frameCapacity(au *senderAU) int {
 	if au.micro {
 		return max(p.videoCapacity(), p.recoveryCapacity(), senderRecoveryMaxBytes)
 	}
-	return p.videoCapacity()
+	capacity := p.videoCapacity()
+	// A large delta behind a small picture can still fit in the existing
+	// two-frame queue budget. finishVideo rechecks the aggregate bound.
+	if !au.idr && au.cost > capacity && p.canDrainLimit(au.at) {
+		return 2 * capacity
+	}
+	return capacity
+}
+
+func (p *senderPacer) canDrainLimit(now time.Time) bool {
+	b := &p.videoLimit
+	return b.direct && b.bps > 0 && p.rate >= b.bps/10*9 && p.directService(now)
 }
 
 func (p *senderPacer) videoCapacity() int {
@@ -391,6 +408,8 @@ func (p *senderPacer) beginVideo(now time.Time, slot uint8, idr bool) bool {
 	if slot == 0 && idr {
 		// An attempted IDR starts a new GOP even if admission fails.
 		p.keyRequested = false
+		p.rejectedKeyCost = 0
+		p.deferredKeyUntil = time.Time{}
 	}
 	if p.needIDR[slot] {
 		if !idr {
@@ -417,7 +436,6 @@ func (p *senderPacer) finishVideo(now time.Time, ok bool) bool {
 		return false
 	}
 	au.micro = au.micro && p.canMicroPace(now)
-	// strategy: T5
 	capacity := p.frameCapacity(au)
 	au.recovery = au.idr && au.cost > capacity && p.canRecover(au.slot)
 	if au.recovery {
@@ -439,6 +457,9 @@ func (p *senderPacer) finishVideo(now time.Time, ok bool) bool {
 			if !au.idr {
 				p.stats.InterCuts++
 			}
+		}
+		if au.idr && au.slot == 0 && au.cost > max(p.videoCapacity(), p.recoveryCapacity()) {
+			p.rejectedKeyCost = au.cost
 		}
 		if au.idr {
 			p.stats.KeyRejected++
@@ -487,6 +508,9 @@ func (p *senderPacer) resetVideo(slot uint8) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.dropVideo(slot, true)
+	if slot == 0 {
+		p.rejectedKeyCost = 0
+	}
 	p.needIDR[slot] = true
 }
 
@@ -551,6 +575,17 @@ func (p *senderPacer) expireVideo(now time.Time) {
 		if age < deadline {
 			return
 		}
+		// T5: the local limit can take longer than 180 ms to release
+		// a single admitted delta. Finishing it costs less than cutting
+		// the GOP and repeatedly forcing new key pictures. Allow at most
+		// one extra deadline, only while servicing the cap at >= 80%.
+		if !au.idr && age < 2*senderVideoDeadline && p.canDrainLimit(now) {
+			b := &p.videoLimit
+			b.short.advance(now)
+			if b.short.used >= b.bps/100 {
+				return
+			}
+		}
 		if au.idr {
 			p.stats.KeyExpired++
 		} else {
@@ -571,7 +606,17 @@ func (p *senderPacer) state(now time.Time) (age time.Duration, needIDR bool, sta
 	}
 	stats.Bytes = p.queued.Load()
 	stats.Recovering = p.recovering()
-	return age, p.needIDR[0], stats
+	// Reuse the sender and capture-flow checks. A deferred PLI must
+	// not break the local GOP or block delta frames while repairs run.
+	needIDR = p.needIDR[0]
+	if !p.deferredKeyUntil.IsZero() {
+		if !p.direct || !now.Before(p.deferredKeyUntil) {
+			p.deferredKeyUntil = time.Time{}
+		} else if p.repairs.Len() == 0 {
+			needIDR = true
+		}
+	}
+	return age, needIDR, stats
 }
 
 func (p *senderPacer) SetTargetBitrate(rate int) {
@@ -598,6 +643,100 @@ func (p *senderPacer) setService(rate int, spare, probe, direct bool, demand, fp
 	p.accrue(p.lastTick)
 }
 
+// Keep 50 complete 2 ms bins plus the current partial bin. Expiring a
+// whole bin at a time slightly overcounts the previous 100 ms, never
+// undercounts it. No per-packet timestamps, timers or allocations.
+type departureWindow struct {
+	start       time.Time
+	index, used int
+	bins        [51]uint32
+}
+
+func (w *departureWindow) advance(now time.Time) {
+	const width = 2 * time.Millisecond
+	if delta := now.Sub(w.start); delta >= width {
+		if delta >= width*time.Duration(len(w.bins)) {
+			*w = departureWindow{start: now}
+		} else {
+			steps := int(delta / width)
+			w.start = w.start.Add(time.Duration(steps) * width)
+			for range steps {
+				w.index = (w.index + 1) % len(w.bins)
+				w.used -= int(w.bins[w.index])
+				w.bins[w.index] = 0
+			}
+		}
+	}
+}
+
+func (w *departureWindow) take(now time.Time, cost, limit int) bool {
+	w.advance(now)
+	if w.used+cost > limit {
+		return false
+	}
+	w.bins[w.index] += uint32(cost)
+	w.used += cost
+	return true
+}
+
+// videoLimit is a second, session-wide budget at the point of departure.
+// Pacing credit can be borrowed for fast frames, saved for keyframes or
+// prepaid for probes. None of those credits can be spent twice here.
+// All access is under senderPacer.mu.
+type videoLimit struct {
+	lastEmpty                        time.Time
+	direct                           bool
+	short                            departureWindow
+	bps                              int
+	burst, bytesPerSecond, available float64
+	last                             time.Time
+}
+
+func (p *senderPacer) setVideoLimit(now time.Time, bps int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	b := &p.videoLimit
+	if b.bps == bps && (bps == 0 || b.direct == p.direct) {
+		return
+	}
+	if bps <= 0 {
+		*b = videoLimit{}
+		return
+	}
+	// On direct links let large pictures spend 65 ms of saved credit,
+	// subject to a separate 100 ms window. Relays keep a smaller burst.
+	// A full bucket plus one second of refill still fits the ceiling.
+	fraction := 0.020
+	if p.direct {
+		fraction = 0.065
+	}
+	burst := max(1600, float64(bps)/8*fraction)
+	available := burst
+	if b.bps > 0 {
+		// Changing limits must not mint more burst credit.
+		available = min(burst, b.available)
+	}
+	b.bps, b.direct, b.last = bps, p.direct, now
+	b.burst, b.bytesPerSecond, b.available = burst, float64(bps)/8-burst, available
+}
+
+func (b *videoLimit) take(now time.Time, cost float64) bool {
+	if b.bps == 0 {
+		return true
+	}
+	if now.After(b.last) {
+		b.available = min(b.burst, b.available+now.Sub(b.last).Seconds()*b.bytesPerSecond)
+		b.last = now
+	}
+	// Retain debt for an unusually large packet instead of blocking the FIFO.
+	// At most 128 ms worth of bytes in any 100 ms, including repairs.
+	if b.available < min(b.burst, cost) || b.direct && !b.short.take(now, int(cost), b.bps/125*2) {
+		return false
+	}
+	b.available -= cost
+	return true
+}
+
 func (p *senderPacer) accrue(now time.Time) {
 	if now.Before(p.lastTick) {
 		now = p.lastTick
@@ -607,7 +746,7 @@ func (p *senderPacer) accrue(now time.Time) {
 	bytesPerSecond := float64(p.rate) / 8
 	maxCredit := max(1400, bytesPerSecond*0.005)
 	available := p.credit + elapsed*bytesPerSecond
-	if p.spare {
+	if p.spare && !p.burstLimited {
 		p.keyCredit = min(float64(senderRecoveryMaxBytes), p.keyCredit+max(0, available-maxCredit))
 	}
 	p.credit = min(maxCredit, available)
@@ -638,7 +777,6 @@ func (au *senderAU) packetDelay(now time.Time, p *senderPacer) time.Duration {
 		au.firstOut = now
 		speed := max(4*int64(p.demandBps), 2*int64(p.ackBps))
 		span := time.Duration(int64(au.cost) * 8 * int64(time.Second) / speed)
-		// strategy: T1
 		if p.direct && p.wifi.Load() && !au.idr && !au.recovery && p.demandBps > 0 {
 			// Leave room for the final socket write and timer jitter. Recovery
 			// pictures retain their old deadline and large-frame burst cap.
@@ -656,7 +794,6 @@ func (au *senderAU) packetDelay(now time.Time, p *senderPacer) time.Duration {
 			// The serial socket writes already pace ordinary LAN pictures.
 			// Keep a size-dependent floor on the target rate, but do not
 			// speed up recovery pictures or large bursts.
-			// strategy: T3
 			if p.fastWindows && !au.idr && !au.recovery {
 				span = min(span, time.Duration(int64(au.cost)*8*int64(time.Second)/senderMicroMinBurstBps))
 			}
@@ -695,7 +832,7 @@ func (p *senderPacer) takeAt(now time.Time, retry *time.Duration) (senderPacket,
 			packet := head.Value.(senderPacket)
 			cost := float64(packet.cost())
 			if !packet.rtx || p.repairCredit >= cost {
-				if p.credit < cost {
+				if p.credit < cost || packet.rtx && !p.videoLimit.take(now, cost) {
 					return senderPacket{}, false
 				}
 				p.credit -= cost
@@ -728,14 +865,13 @@ func (p *senderPacer) takeAt(now time.Time, retry *time.Duration) (senderPacket,
 			au.keyFund = min(p.keyCredit, max(0, float64(au.cost)-p.credit))
 			p.keyCredit = 0
 		}
-		if !p.spare {
+		if !p.spare || p.burstLimited {
 			au.keyFund = 0
 		}
 		// A short capture burst must not pin every following picture to
 		// token pacing until the queue empties. Recheck service at the
 		// head, keeping the admission limits and FIFO order unchanged.
 		// Once started, a frame can lose permission but never regain it.
-		// strategy: T4
 		au.micro = (!au.started || au.micro) && p.directService(now)
 		if au.micro {
 			if delay := au.packetDelay(now, p); delay > 0 {
@@ -744,9 +880,14 @@ func (p *senderPacer) takeAt(now time.Time, retry *time.Duration) (senderPacket,
 				}
 				return senderPacket{}, false
 			}
-			au.sentCost += cost
 		}
 		if au.micro || p.credit+au.keyFund >= charge {
+			if !p.videoLimit.take(now, charge) {
+				return senderPacket{}, false
+			}
+			if au.micro {
+				au.sentCost += cost
+			}
 			funded := min(au.keyFund, charge)
 			au.keyFund -= funded
 			p.credit -= charge - funded
@@ -776,6 +917,9 @@ func (p *senderPacer) takeAt(now time.Time, retry *time.Duration) (senderPacket,
 					p.keyDone = now
 				}
 				p.video.Remove(head)
+				if p.video.Len() == 0 && p.videoLimit.bps > 0 {
+					p.videoLimit.lastEmpty = now
+				}
 			}
 			return packet, true
 		}
@@ -806,6 +950,12 @@ func (p *senderPacer) sent(packet senderPacket, at time.Time, err error) {
 			p.stats.RTXSent++
 		}
 		return
+	}
+	if stream := packet.stream; stream.video {
+		stream.markerValid = err == nil && packet.header.Marker
+		if stream.markerValid {
+			stream.lastMarker, stream.markerType = packet.header.Timestamp, packet.header.PayloadType
+		}
 	}
 	if err != nil {
 		if packet.stream.video {

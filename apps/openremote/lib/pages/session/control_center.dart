@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:openremote_ui/openremote_ui.dart';
 
 import '../../strings.dart';
+import 'color_diagnostics.dart';
 import 'remote_models.dart';
 import 'session_security.dart';
 
@@ -40,6 +41,8 @@ List<ORMenuEntry> controlCenterEntries(
   VoidCallback? onFiles,
   bool localCursor = true,
   ValueChanged<bool>? onCursor,
+  bool nativeTouch = false,
+  ValueChanged<bool>? onNativeTouch,
   bool actualSize = false,
   ValueChanged<bool>? onActualSize,
   bool fullScreen = false,
@@ -76,6 +79,7 @@ List<ORMenuEntry> controlCenterEntries(
   String? singleWindowBadge,
   String viewModeShortcut = '⌥⇧V',
   String fullScreenShortcut = 'fn F',
+  String? pointerLockShortcut,
 }) => [
       ORMenuItem(label: s.sessionDisplays, icon: Icons.desktop_windows_outlined, children: displayEntries ?? [
         ORMenuItem(label: s.currentDisplay, shortcut: s.display1),
@@ -96,13 +100,13 @@ List<ORMenuEntry> controlCenterEntries(
           for (final limit in streamResolutionChoices(const Size(2560, 1440), true))
             ORMenuItem(label: resolutionLabel(limit)),
         ]),
-        ORMenuItem(label: s.bitrate, shortcut: s.automaticBitrate(defaultSessionBitrate), children: [
-          ORMenuItem(label: s.automaticBitrate(defaultSessionBitrate), checked: true),
-          for (final rate in quickBitratesMbps) ORMenuItem(label: s.bitrateLimit(rate)),
+        ORMenuItem(label: s.bitrate, shortcut: s.auto, children: [
+          ORMenuItem(label: s.auto, checked: true),
+          ORMenuItem(label: s.custom),
         ]),
         const ORMenuDivider(),
         ORMenuItem(label: s.videoCodec, shortcut: 'H.265'),
-        ORMenuItem(label: s.colorMode, shortcut: s.normalColor),
+        ORMenuItem(label: '${s.trueColor} 4:4:4', enabled: false),
         const ORMenuItem(label: 'HDR', enabled: false),
       ]),
       ORMenuItem(label: s.window, icon: Icons.crop_square_rounded, children: [
@@ -189,6 +193,7 @@ List<ORMenuEntry> controlCenterEntries(
           ORMenuItem(
             label: s.remoteMouse,
             detail: s.remoteMouseHint,
+            shortcut: pointerLockShortcut,
             checked: !localCursor,
             enabled: !viewOnly,
             onTap: onCursor == null ? null : () => onCursor(false),
@@ -201,6 +206,15 @@ List<ORMenuEntry> controlCenterEntries(
             onTap: onCursor == null ? null : () => onCursor(true),
           ),
         ]),
+        if (onNativeTouch != null)
+          ORMenuItem(
+            label: s.nativeMultiTouch,
+            icon: Icons.touch_app_outlined,
+            detail: s.desktopNativeMultiTouchHint,
+            checked: nativeTouch,
+            enabled: !viewOnly,
+            onTap: () => onNativeTouch(!nativeTouch),
+          ),
         const ORMenuDivider(),
         ORMenuHeader(s.microphone),
         ORMenuItem(
@@ -239,9 +253,13 @@ class RemoteQualityMenu {
     this.savedResolution,
     required this.onCodec,
     required this.onBitrate,
+    this.onCustomBitrate,
     this.displayChanging = false,
     this.smooth,
     this.onSmooth,
+    this.softwareDecode,
+    this.onSoftwareDecode,
+    this.onOpenCapabilities,
   });
 
   final RemoteStats stats;
@@ -249,25 +267,22 @@ class RemoteQualityMenu {
   final Size? screenPixels, savedResolution;
   final ValueChanged<String> onCodec;
   final ValueChanged<int?> onBitrate;
+  final VoidCallback? onCustomBitrate;
   final bool displayChanging;
   final bool? smooth;
   final ValueChanged<bool>? onSmooth;
+  final bool? softwareDecode;
+  final ValueChanged<bool>? onSoftwareDecode;
+  final VoidCallback? onOpenCapabilities;
 
   List<ORMenuEntry> entries(S s) {
     final busy = displayChanging || stats.pending || stats.codecPending;
     final ready = stats.formatReady && !busy;
-    final choices = streamResolutionChoices(screenPixels, stats.extendedSizes);
+    final choices = streamResolutionChoices(screenPixels, stats.extendedSizes, modes: stats.streamModes);
     final limit = effectiveStreamResolution(savedResolution, choices);
-    final autoBitrate = s.automaticBitrate(automaticBitrateLimit(stats.maxBitrate));
     final bitrate = stats.bitrate;
     final hdr = stats.colorMode == 'hdr';
     final sdr = stats.sdrColor;
-    final rates = mobileBitratesMbps.where((rate) => rate * 1000000 <= stats.maxBitrate);
-    ORMenuItem rate(String label, int? value) => ORMenuItem(
-      label: label,
-      checked: bitrate == value,
-      onTap: () => onBitrate(value),
-    );
     return [
       ORMenuItem(
         label: s.streamResolution,
@@ -279,23 +294,28 @@ class RemoteQualityMenu {
             checked: limit == null,
             onTap: () => onResolution(null),
           ),
-          for (final choice in choices)
-            ORMenuItem(label: resolutionLabel(choice),
-              checked: choice == limit, onTap: () => onResolution(choice)),
+          for (final choice in streamMenuChoices(screenPixels, stats))
+            ORMenuItem(
+              label: resolutionLabel(choice),
+              enabled: streamSelectable(choice, stats),
+              checked: choice == limit,
+              badge: experimentalStreamSize(choice) ? s.experimentalStreamTag : null,
+              detail: streamDisabledReason(choice, stats, s),
+              onTap: () => onResolution(choice),
+            ),
         ],
       ),
       ORMenuItem(
         label: s.bitrate,
-        shortcut: bitrate == null ? autoBitrate : s.bitrateLimit(bitrate ~/ 1000000),
+        shortcut: bitrate == null ? s.auto : s.bitrateLimit(bitrateMbps(bitrate)),
         enabled: !busy,
         children: [
-          rate(autoBitrate, null),
-          for (final mbps in quickBitratesMbps.where(rates.contains))
-            rate(s.bitrateLimit(mbps), mbps * 1000000),
-          if (rates.any((mbps) => !quickBitratesMbps.contains(mbps)))
-            ORMenuItem(label: s.customBitrateLimit, children: [
-              for (final mbps in rates) rate('$mbps Mbps', mbps * 1000000),
-            ]),
+          ORMenuItem(label: s.auto, checked: bitrate == null, onTap: () => onBitrate(null)),
+          ORMenuItem(
+            label: s.custom,
+            checked: bitrate != null,
+            onTap: onCustomBitrate,
+          ),
         ],
       ),
       const ORMenuDivider(),
@@ -306,47 +326,105 @@ class RemoteQualityMenu {
         enabled: !hdr && !busy && stats.codecOptions.isNotEmpty,
         children: [
           for (final codec in stats.codecMenuChoices)
-            ORMenuItem(
-              label: videoEncoderLabel(codec, s),
-              checked: !stats.usesColorStream && stats.codecPreference == codec,
-              enabled: stats.canSelectCodec(codec),
-              detail: stats.codecUnsupported(codec) ? s.unsupportedOnRemote : null,
-              // One tag at most: decoding on the CPU matters more to the user.
-              badge: stats.softwareCodecs.contains(splitVideoChoice(codec).$1)
-                  ? s.softwareDecodeTag
-                  : stats.codecEncoders.isEmpty && stats.codecOptions[codec] == true
-                  ? s.hardwareEncoderTag
-                  : null,
-              onTap: () => onCodec(codec),
-            ),
+            () {
+              final selectable = stats.canSelectCodec(codec);
+              final unsupported = stats.codecUnsupported(codec);
+              final base = splitVideoChoice(codec).$1;
+              return ORMenuItem(
+                label: videoEncoderLabel(codec, s),
+                checked: !stats.usesColorStream && stats.codecPreference == codec,
+                enabled: selectable,
+                detail: unsupported
+                    ? shortMenuUnavailableReason(
+                        capability: VideoCapability.fromCodec(base),
+                        hdrActive: hdr,
+                        viewer: stats.viewerColorDiagnostics,
+                        host: stats.hostColorDiagnostics,
+                        zh: s.isZh,
+                        fallback: s.unsupportedOnRemote,
+                      )
+                    : null,
+                // One tag at most: decoding on the CPU matters more to the user.
+                badge: unsupported
+                    ? null
+                    : stats.softwareCodecs.contains(base)
+                    ? s.softwareDecodeTag
+                    : stats.codecEncoders.isEmpty && stats.codecOptions[codec] == true
+                    ? s.hardwareEncoderTag
+                    : null,
+                onTap: selectable ? () => onCodec(codec) : null,
+              );
+            }(),
         ],
       ),
-      if (stats.codecOptions.isNotEmpty) ...[
+      if (softwareDecode case final bool sw when onSoftwareDecode != null)
         ORMenuItem(
-          label: s.colorMode,
-          shortcut: sdr == 'h265-444' ? s.trueColor : s.normalColor,
-          enabled: !hdr && !busy,
+          label: s.localDecoding,
+          shortcut: sw ? s.softwareDecodeTag : s.hardwareDecoding,
+          enabled: !busy,
           children: [
             ORMenuItem(
-              label: s.normalColor,
-              checked: sdr == 'normal',
-              enabled: stats.usesColorStream && stats.canSelectCodec('normal'),
-              onTap: () => onCodec('normal'),
+              label: s.hardwareDecodeRecommended,
+              checked: !sw,
+              onTap: () => onSoftwareDecode!(false),
             ),
             ORMenuItem(
-              label: '${s.trueColor} 4:4:4',
-              checked: sdr == 'h265-444',
-              enabled: stats.canSelectCodec('h265-444'),
-              onTap: () => onCodec('h265-444'),
+              label: s.softwareDecodeCpu,
+              detail: s.softwareDecodeHint,
+              checked: sw,
+              onTap: () => onSoftwareDecode!(true),
             ),
           ],
         ),
-        ORMenuItem(
-          label: 'HDR',
-          checked: hdr,
-          enabled: !busy && stats.canSelectCodec(hdr ? sdr : 'h265-hdr'),
-          onTap: () => onCodec(hdr ? sdr : 'h265-hdr'),
-        ),
+      if (stats.codecOptions.isNotEmpty) ...[
+        () {
+          final tcActive = !hdr && sdr == 'h265-444';
+          final tcAvailable =
+              !hdr &&
+              (tcActive
+                  ? stats.canSelectCodec('normal')
+                  : stats.canSelectCodec('h265-444'));
+          return ORMenuItem(
+            label: '${s.trueColor} 4:4:4',
+            checked: tcActive,
+            detail: tcAvailable
+                ? null
+                : colorUnavailableDetail(
+                    feature: ColorFeature.hevc444,
+                    hdrActive: hdr,
+                    viewer: stats.viewerColorDiagnostics,
+                    host: stats.hostColorDiagnostics,
+                    zh: s.isZh,
+                    fallback: s.trueColorUnavailable,
+                  ),
+            enabled: !busy && tcAvailable,
+            onTap: tcAvailable
+                ? () => onCodec(tcActive ? 'normal' : 'h265-444')
+                : null,
+          );
+        }(),
+        () {
+          final hdrAvailable =
+              hdr
+                  ? stats.canSelectCodec(sdr)
+                  : stats.canSelectCodec('h265-hdr');
+          return ORMenuItem(
+            label: 'HDR',
+            checked: hdr,
+            detail: hdrAvailable
+                ? null
+                : colorUnavailableDetail(
+                    feature: ColorFeature.hevcHdr,
+                    hdrActive: false,
+                    viewer: stats.viewerColorDiagnostics,
+                    host: stats.hostColorDiagnostics,
+                    zh: s.isZh,
+                    fallback: s.hdrUnavailable,
+                  ),
+            enabled: !busy && hdrAvailable,
+            onTap: hdrAvailable ? () => onCodec(hdr ? sdr : 'h265-hdr') : null,
+          );
+        }(),
       ],
       if (smooth case final bool on)
         ORMenuItem(
@@ -355,6 +433,13 @@ class RemoteQualityMenu {
           checked: on,
           onTap: () => onSmooth?.call(!on),
         ),
+      if (onOpenCapabilities != null) ...[
+        const ORMenuDivider(),
+        ORMenuItem(
+          label: s.codecAndDisplayCapabilities,
+          onTap: onOpenCapabilities,
+        ),
+      ],
     ];
   }
 }

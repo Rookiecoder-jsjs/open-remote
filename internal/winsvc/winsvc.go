@@ -31,6 +31,7 @@ type Request struct {
 	Height  int      `json:"height,omitempty"`
 	Count   int      `json:"count,omitempty"`
 	Modes   [][2]int `json:"modes,omitempty"`
+	GPU     string   `json:"gpu,omitempty"`
 	SAS     bool     `json:"sas,omitempty"`
 	Helper  uint32   `json:"helper,omitempty"`
 }
@@ -106,7 +107,7 @@ func (msg envelope) encodeReply(reply Reply) []byte {
 // ValidRequest: exactly one of a helper, a virtual display change or SAS.
 func ValidRequest(r Request) bool {
 	if r.SAS {
-		return r.Helper != 0 && r.Desk == "" && r.Display == "" && r.Width == 0 && r.Height == 0 && r.Count == 0 && len(r.Modes) == 0
+		return r.Helper != 0 && r.Desk == "" && r.Display == "" && r.Width == 0 && r.Height == 0 && r.Count == 0 && len(r.Modes) == 0 && r.GPU == ""
 	}
 	if r.Helper != 0 {
 		return false
@@ -116,9 +117,9 @@ func ValidRequest(r Request) bool {
 			return false
 		}
 		if r.Display == "off" {
-			return r.Count == 0 && r.Width == 0 && r.Height == 0 && len(r.Modes) == 0
+			return r.Count == 0 && r.Width == 0 && r.Height == 0 && len(r.Modes) == 0 && r.GPU == ""
 		}
-		if r.Display != "on" || r.Count < 0 || r.Count > 4 || len(r.Modes) > 8 {
+		if r.Display != "on" || r.Count < 0 || r.Count > 4 || len(r.Modes) > 8 || !validVDDGPU(r.GPU) {
 			return false
 		}
 		if r.Width != 0 || r.Height != 0 {
@@ -133,7 +134,7 @@ func ValidRequest(r Request) bool {
 		}
 		return true
 	}
-	return r.Count == 0 && len(r.Modes) == 0 && r.Width == 0 && r.Height == 0 && (r.Desk == "control" || r.Desk == "view")
+	return r.Count == 0 && len(r.Modes) == 0 && r.Width == 0 && r.Height == 0 && r.GPU == "" && (r.Desk == "control" || r.Desk == "view")
 }
 
 // ErrUnsupported: not Windows.

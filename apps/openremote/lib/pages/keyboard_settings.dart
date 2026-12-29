@@ -98,6 +98,7 @@ class _KeyboardSectionState extends State<KeyboardSection> {
           LocalShortcut.toolbar: s.toolbarShortcut,
           LocalShortcut.annotate: s.annotateShortcut,
           LocalShortcut.fullScreen: s.fullScreenShortcut,
+          LocalShortcut.togglePointerLock: s.togglePointerLockShortcut,
         };
         final showWindows = widget.mobile || _thisOs != 'windows';
         final showMac = widget.mobile || _thisOs != 'macos';

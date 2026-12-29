@@ -229,9 +229,10 @@ class WorkerSession {
       cursor_.Stop();
     } else if (kind == "input") {
       if (const auto* in = json::Map(ev, "input")) {
-        if (json::Str(*in, "kind") == "cursor") {
+        const std::string in_kind = json::Str(*in, "kind");
+        if (in_kind == "cursor") {
           remote_cursor_.store(json::Flag(*in, "down"), std::memory_order_release);
-        } else {
+        } else if (mode_ == "control" || in_kind == "release") {
           input_.Handle(*in);
         }
       }

@@ -5,9 +5,11 @@
 
 import 'package:flutter/foundation.dart'
     show debugDefaultTargetPlatformOverride;
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:openremote_app/pages/phone_session.dart';
+import 'package:openremote_native/openremote_native.dart';
 import 'package:openremote_ui/openremote_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -145,6 +147,18 @@ void main() {
         avoidObstructions: false,
       ),
       EdgeInsets.zero,
+    );
+    // iOS single-side physicalCutout avoids ONLY the Dynamic Island side even
+    // when viewPadding reports symmetric left/right safe areas.
+    expect(
+      sessionObstructionInsets(
+        padding: const EdgeInsets.fromLTRB(62, 0, 62, 21),
+        viewPadding: const EdgeInsets.fromLTRB(62, 0, 62, 21),
+        landscape: true,
+        avoidObstructions: true,
+        physicalCutout: const EdgeInsets.only(left: 62),
+      ),
+      const EdgeInsets.fromLTRB(62, 0, 0, 0),
     );
   });
 
@@ -453,4 +467,208 @@ void main() {
     await tester.pumpAndSettle();
     expect(list, findsNothing);
   });
+
+  testWidgets(
+    'iOS single-side Dynamic Island avoids only island edge, flushes dock and vk-pill to bezels, and expands fullscreen on pinch zoom',
+    (tester) async {
+      const nativeChannel = MethodChannel('openremote_native');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      var currentCutout = <String, double>{
+        'left': 62,
+        'top': 0,
+        'right': 0,
+        'bottom': 0,
+      };
+      messenger.setMockMethodCallHandler(nativeChannel, (call) async {
+        if (call.method == 'displayCutoutInsets') return currentCutout;
+        return null;
+      });
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(nativeChannel, null);
+        OpenRemoteNative.displayCutout.value = null;
+      });
+
+      const iphone16Pro = Size(874, 402);
+      await pumpSession(
+        tester,
+        size: iphone16Pro,
+        viewPadding: const FakeViewPadding(left: 62, right: 62, bottom: 21),
+        landscape: true,
+        platform: TargetPlatform.iOS,
+      );
+
+      // 1.0x: only LEFT Dynamic Island avoided; right edge goes all the way to 874;
+      // right dock flushes directly to right bezel (0 pt); left vk-pill flushes
+      // to left bezel (0 pt) and stays vertically clear of the middle Dynamic Island.
+      var viewport = tester.getRect(
+        find.byKey(const ValueKey('phone-session-viewport')),
+      );
+      var dock = tester.getRect(find.byType(ORSessionDock));
+      final vkPill = tester.getRect(find.byKey(const ValueKey('vk-pill')));
+      final basePicture = tester.getRect(find.byType(ORWallpaper));
+      expect(viewport.left, 62);
+      expect(viewport.right, iphone16Pro.width);
+      expect(dock.right, closeTo(iphone16Pro.width, 0.5));
+      expect(vkPill.left, closeTo(0, 0.5));
+      expect(vkPill.bottom, lessThanOrEqualTo(iphone16Pro.height / 2 - 64));
+      expect(basePicture.left, greaterThanOrEqualTo(62 - 0.5));
+      expect(basePicture.right, lessThanOrEqualTo(iphone16Pro.width + 0.5));
+
+      // Pinch-zoom in (>1.5x): picture expands seamlessly across the entire
+      // physical stage (0..874) with NO viewport hard-clip at left=62!
+      final stageCenter = iphone16Pro.center(Offset.zero);
+      final g1 = await tester.startGesture(stageCenter - const Offset(40, 0));
+      final g2 = await tester.startGesture(stageCenter + const Offset(40, 0));
+      await tester.pump();
+      await g1.moveBy(const Offset(-100, 0));
+      await g2.moveBy(const Offset(100, 0));
+      await tester.pump();
+      await g1.up();
+      await g2.up();
+      await tester.pumpAndSettle();
+
+      final zoomedPicture = tester.getRect(find.byType(ORWallpaper));
+      expect(zoomedPicture.width, greaterThan(iphone16Pro.width));
+      expect(zoomedPicture.left, lessThanOrEqualTo(0.5));
+      expect(zoomedPicture.right, greaterThanOrEqualTo(iphone16Pro.width - 0.5));
+
+      // 180° flip pushed from iOS native channel: Dynamic Island moves to RIGHT!
+      currentCutout = {'left': 0, 'top': 0, 'right': 62, 'bottom': 0};
+      await messenger.handlePlatformMessage(
+        nativeChannel.name,
+        const StandardMethodCodec().encodeMethodCall(
+          MethodCall('displayCutoutInsetsChanged', currentCutout),
+        ),
+        (_) {},
+      );
+      await tester.pump();
+      viewport = tester.getRect(
+        find.byKey(const ValueKey('phone-session-viewport')),
+      );
+      dock = tester.getRect(find.byType(ORSessionDock));
+      expect(viewport.left, 0);
+      expect(viewport.right, iphone16Pro.width - 62);
+      expect(dock.right, closeTo(iphone16Pro.width - 62, 0.5));
+
+      // Hide toolbar, open VK editor: top bar clears curved left corner (>= 28 pt)
+      // and expands right up to the right Dynamic Island (not wasting hidden dock width).
+      await tester.tap(
+        find.descendant(
+          of: find.byType(ORSessionDock),
+          matching: find.byIcon(AppIcons.doubleArrowRight),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.longPress(find.byKey(const ValueKey('vk-pill')));
+      await tester.pumpAndSettle();
+      final cancelBtn = tester.getRect(find.byKey(const ValueKey('vk-cancel')));
+      final saveBtn = tester.getRect(find.byKey(const ValueKey('vk-save')));
+      expect(cancelBtn.left, greaterThanOrEqualTo(28));
+      expect(iphone16Pro.width - saveBtn.right, lessThan(80));
+    },
+  );
+
+  testWidgets(
+    'mobile stats HUD hugs screen edge on non-cutout side, flushes to left cutout, and tucks under portrait status bar',
+    (tester) async {
+      Future<void> enableStats() async {
+        if (find.byType(ORStatsOverlay).evaluate().isNotEmpty) return;
+        await tester.tap(
+          find.descendant(
+            of: find.byType(ORSessionDock),
+            matching: find.byIcon(AppIcons.tune),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final controls = find.byKey(const ValueKey('session-panel-controls'));
+        final more = find.descendant(of: controls, matching: find.text('More'));
+        if (more.hitTestable().evaluate().isEmpty) {
+          await tester.scrollUntilVisible(
+            more.hitTestable(),
+            140,
+            scrollable: find
+                .descendant(of: controls, matching: find.byType(Scrollable))
+                .first,
+          );
+          await tester.pumpAndSettle();
+        }
+        await tester.tap(more);
+        await tester.pumpAndSettle();
+        final morePanel = find.byKey(const ValueKey('session-panel-more'));
+        final advanced = find.descendant(
+          of: morePanel,
+          matching: find.text('Advanced options'),
+        );
+        if (advanced.hitTestable().evaluate().isEmpty) {
+          await tester.scrollUntilVisible(
+            advanced.hitTestable(),
+            140,
+            scrollable: find
+                .descendant(of: morePanel, matching: find.byType(Scrollable))
+                .first,
+          );
+          await tester.pumpAndSettle();
+        }
+        await tester.tap(advanced);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byIcon(Icons.monitor_heart_outlined));
+        await tester.pumpAndSettle();
+        // Close panel
+        await tester.tap(
+          find.descendant(
+            of: find.byType(ORSessionDock),
+            matching: find.byIcon(AppIcons.tune),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      // 1. Landscape with left cutout (Android/iPhone): flush to left cutout, 4 pt from top.
+      await pumpSession(
+        tester,
+        size: landscapePhone,
+        viewPadding: const FakeViewPadding(left: 44),
+        landscape: true,
+      );
+      await enableStats();
+      var hud = tester.getRect(find.byType(ORStatsOverlay));
+      expect(hud.left, closeTo(44, 0.5));
+      expect(hud.top, closeTo(ORSpace.xs, 0.5));
+
+      // 2. Flip 180° (cutout on right, no left cutout on curved phone): 12 pt left, 4 pt top.
+      const rightCutout = FakeViewPadding(right: 44);
+      tester.view.viewPadding = rightCutout;
+      tester.view.padding = rightCutout;
+      await tester.pump();
+      hud = tester.getRect(find.byType(ORStatsOverlay));
+      expect(hud.left, closeTo(12, 0.5));
+      expect(hud.top, closeTo(ORSpace.xs, 0.5));
+
+      // 3. Flat tablet / no cutout: 4 pt left, 4 pt top.
+      await pumpSession(
+        tester,
+        size: landscapeIPad,
+        viewPadding: const FakeViewPadding(bottom: 20),
+        landscape: true,
+        platform: TargetPlatform.iOS,
+      );
+      await enableStats();
+      hud = tester.getRect(find.byType(ORStatsOverlay));
+      expect(hud.left, closeTo(ORSpace.xs, 0.5));
+      expect(hud.top, closeTo(ORSpace.xs, 0.5));
+
+      // 4. Portrait phone: 4 pt left, status bar + 4 pt top.
+      await pumpSession(
+        tester,
+        size: portraitPhone,
+        viewPadding: const FakeViewPadding(top: 59, bottom: 34),
+        landscape: false,
+        platform: TargetPlatform.iOS,
+      );
+      await enableStats();
+      hud = tester.getRect(find.byType(ORStatsOverlay));
+      expect(hud.left, closeTo(ORSpace.xs, 0.5));
+      expect(hud.top, closeTo(59 + ORSpace.xs, 0.5));
+    },
+  );
 }

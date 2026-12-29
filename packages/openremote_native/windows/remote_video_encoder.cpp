@@ -11,6 +11,7 @@
 #include "remote_ffmpeg.h"
 #include "remote_nvenc.h"
 
+#include "remote_json.h"
 #include <dxgi.h>
 #include <mferror.h>
 #include <share.h>
@@ -29,6 +30,7 @@
 #include <optional>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 
 namespace openremote_native {
@@ -542,9 +544,7 @@ void VideoEncoder::CloseDirect() {
 
 bool VideoEncoder::OpenFromChain(size_t start_index, int bitrate, ID3D11Device* device) {
   for (size_t i = start_index; i < backend_chain_.size(); ++i) {
-    // strategy: W4
     const EncoderBackend candidate = backend_chain_[i];
-    // strategy: W5
     std::string fail_reason;
     if (OpenBackend(candidate, bitrate, device, &fail_reason)) {
       chain_index_ = i;
@@ -606,16 +606,18 @@ bool VideoEncoder::OpenDirectBackend(EncoderBackend backend, int bitrate, ID3D11
     std::string reason;
   };
   auto result = std::make_shared<OpenResult>();
-  const char* codec = hevc_ ? "H.265 Main" : "H.264 High";
+  const char* codec = color_ == 1 ? "H.265 4:4:4" : color_ == 2 ? "H.265 Main 10"
+                    : hevc_ ? "H.265 Main" : "H.264 High";
   const int w = width_;
   const int h = height_;
   const int fps = fps_;
   const bool hevc = hevc_;
+  const uint8_t color = color_;
   FILE* log = encoder_log_;
 
-  const auto st = worker->Run([backend, held_device, w, h, fps, bitrate, hevc, log, codec, result]() -> bool {
+  const auto st = worker->Run([backend, held_device, w, h, fps, bitrate, hevc, color, log, codec, result]() -> bool {
     if (backend == EncoderBackend::NvencSdk) {
-      auto enc = NvencEncoder::Open(held_device.Get(), w, h, fps, bitrate, hevc, log);
+      auto enc = NvencEncoder::Open(held_device.Get(), w, h, fps, bitrate, hevc, log, color);
       if (!enc) {
         result->reason = "open_failed";
         return false;
@@ -625,7 +627,7 @@ bool VideoEncoder::OpenDirectBackend(EncoderBackend backend, int bitrate, ID3D11
       return true;
     }
     if (backend == EncoderBackend::Amf) {
-      auto enc = AmdAmfEncoder::Open(held_device.Get(), w, h, fps, bitrate, hevc, log);
+      auto enc = AmdAmfEncoder::Open(held_device.Get(), w, h, fps, bitrate, hevc, log, color);
       if (!enc) {
         result->reason = "open_failed";
         return false;
@@ -728,7 +730,6 @@ void VideoEncoder::WaitForGpuInput(std::chrono::microseconds timeout) {
 // AcquireNextFrame(wait_ms) on the shared D3D11 device (which can hold the
 // D3D11 multithread lock for the whole timeout and stall MFT output by 10-40 ms).
 void VideoEncoder::WaitForAsyncOutput(std::chrono::microseconds timeout) {
-  // strategy: W8
   if (direct_ || !async_ || timeout <= std::chrono::microseconds::zero()) return;
   std::unique_lock<std::mutex> lock(mutex_);
   if (failed_ || in_flight_ <= 0 || !async_wait_guard_.ShouldWait()) return;
@@ -1133,14 +1134,15 @@ bool VideoEncoder::Setup(int bitrate, bool amd) {
       const int64_t pixels = int64_t(width_) * height_;
       auto level = pixels > 1920 * 1088 ? eAVEncH265VLevel5_1 : eAVEncH265VLevel4_1;
       int fallback_max_bitrate = kDefaultVideoBitrate;
-      if (pixels >= 3840LL * 2160 && fps_ >= 120) {
+      // W4. Both luma per picture and luma per second bound the tier.
+      if (pixels > 8912896 || (pixels >= 3840LL * 2160 && fps_ >= 120)) {
         // HEVC Annex A luma samples/s and Main-tier bitrates. Level 5.1
         // covers UHD60; UHD120 needs 5.2, and larger/faster modes need 6.x.
         const int64_t samples_per_second = pixels * fps_;
-        if (samples_per_second <= 1069547520LL) {
-          level = eAVEncH265VLevel5_2;
+        if (samples_per_second <= 1069547520LL && bitrate <= 60000000) {
+          level = pixels > 8912896 ? eAVEncH265VLevel6 : eAVEncH265VLevel5_2;
           fallback_max_bitrate = 60000000;
-        } else if (samples_per_second <= 2139095040LL) {
+        } else if (samples_per_second <= 2139095040LL && bitrate <= 120000000) {
           level = eAVEncH265VLevel6_1;
           fallback_max_bitrate = 120000000;
         } else {
@@ -1520,15 +1522,136 @@ bool ProbeHevcEncoder() {
 
 }  // namespace media_internal
 
-GpuAdapterInfo QueryGpuAdapterInfo(ID3D11Device* device) {
-  GpuAdapterInfo info;
-  ComPtr<IDXGIAdapter> adapter;
-  if (device) {
-    ComPtr<IDXGIDevice> dxgi;
-    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi)))) {
-      dxgi->GetAdapter(&adapter);
+namespace {
+
+uint64_t AdapterKey(LUID id) {
+  return (static_cast<uint64_t>(static_cast<uint32_t>(id.HighPart)) << 32) | id.LowPart;
+}
+
+ComPtr<ID3D11Device> ProbeDevice(uint64_t luid) {
+  ComPtr<IDXGIFactory1> factory;
+  if (!luid || FAILED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) return {};
+  for (UINT index = 0;; ++index) {
+    ComPtr<IDXGIAdapter1> adapter;
+    if (FAILED(factory->EnumAdapters1(index, &adapter))) return {};
+    DXGI_ADAPTER_DESC1 desc{};
+    if (FAILED(adapter->GetDesc1(&desc)) || AdapterKey(desc.AdapterLuid) != luid) continue;
+    ComPtr<ID3D11Device> device;
+    constexpr UINT flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    if (FAILED(::D3D11CreateDevice(adapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr, flags, nullptr, 0,
+                                   D3D11_SDK_VERSION, &device, nullptr, nullptr))) return {};
+    return device;
+  }
+}
+
+using ProbeClock = std::chrono::steady_clock;
+
+struct ProbeBudget {
+  std::shared_ptr<std::atomic<bool>> cancelled;
+  ProbeClock::time_point deadline;
+  bool expired() const { return cancelled->load() || ProbeClock::now() >= deadline; }
+};
+
+// W4. Exercise the same hardware chain on its own device. Some drivers accept
+// configuration but fail on the first input. Never forward the synthetic frame.
+bool ProbePicture(ID3D11Device* device, media_internal::EncoderBackend preferred, int width, int height,
+                  int fps, int bitrate, const ProbeBudget& budget) {
+  auto key = std::make_shared<std::atomic<bool>>(false);
+  media_internal::VideoEncoder encoder(width, height, fps, bitrate, true,
+      [key](const uint8_t* data, size_t size) {
+        if (media_internal::HasRandomAccessPicture(data, size, true)) key->store(true);
+        return true;
+      }, device, true, false, 0, nullptr, preferred);
+  if (!encoder.ok() || !encoder.hardware() || budget.expired()) return false;
+  const std::vector<uint8_t> nv12(static_cast<size_t>(width) * height * 3 / 2, 128);
+  ComPtr<ID3D11Texture2D> texture;
+  if (encoder.gpu_input()) {
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+    desc.Format = DXGI_FORMAT_NV12;
+    desc.BindFlags = D3D11_BIND_VIDEO_ENCODER;
+    D3D11_SUBRESOURCE_DATA pixels{nv12.data(), static_cast<UINT>(width), 0};
+    if (FAILED(device->CreateTexture2D(&desc, &pixels, &texture))) return false;
+  }
+  encoder.RequestKeyframe();
+  for (int i = 0; i < 12 && !key->load() && !budget.expired(); ++i) {
+    if (!(texture ? encoder.EncodeTexture(texture.Get()) : encoder.Encode(nv12))) break;
+    if (!key->load()) std::this_thread::sleep_for(std::chrono::milliseconds(16));
+  }
+  if (!key->load() && !budget.expired()) encoder.WaitForAsyncOutput(std::chrono::milliseconds(150));
+  return key->load() && encoder.hardware();
+}
+
+using flutter::EncodableList;
+using flutter::EncodableMap;
+using flutter::EncodableValue;
+
+bool ProbeSizes(const EncodableMap& request, uint64_t luid, const ProbeBudget& budget, EncodableList* supported) {
+  const auto* field = json::Field(request, "streamModes");
+  const auto* modes = field ? std::get_if<EncodableList>(field) : nullptr;
+  if (!modes || modes->empty() || modes->size() > 3) return false;
+  const int bitrate = std::clamp(static_cast<int>(json::Num(request, "bitrate")), kMinVideoBitrate, kDefaultVideoBitrate);
+  const auto preferred = media_internal::EncoderBackendFromName(json::Str(request, "backend"));
+  if (preferred == media_internal::EncoderBackend::Software) return false;
+  // Serialize probes, including overlapping display changes. Never lock live capture.
+  static std::timed_mutex only_probe;
+  std::unique_lock<std::timed_mutex> guard(only_probe, std::defer_lock);
+  while (!guard.try_lock_for(std::chrono::milliseconds(50))) {
+    if (budget.expired()) return false;
+  }
+  if (budget.expired()) return false;
+  media_internal::Foundation foundation;
+  if (!foundation.ok()) return false;
+  auto device = ProbeDevice(luid);
+  if (!device) return false;
+  for (const auto& entry : *modes) {
+    const auto* mode = std::get_if<EncodableMap>(&entry);
+    if (!mode) return false;
+    const int w = static_cast<int>(json::Num(*mode, "width"));
+    const int h = static_cast<int>(json::Num(*mode, "height"));
+    const int cap = static_cast<int>(json::Num(*mode, "fps"));
+    if (std::max(w, h) <= 3840 || std::max(w, h) > 7680 || std::min(w, h) < 360 ||
+        std::min(w, h) > 4320 || (w & 1) || (h & 1) || cap < 15 || cap > 240) return false;
+    for (const int fps : {240, 165, 144, 120, 90, 60, 45, 30, 15}) {
+      if (fps > cap) continue;
+      if (budget.expired()) return false;
+      if (ProbePicture(device.Get(), preferred, w, h, fps, bitrate, budget)) {
+        supported->emplace_back(EncodableMap{{EncodableValue("width"), EncodableValue(w)},
+                                              {EncodableValue("height"), EncodableValue(h)},
+                                              {EncodableValue("fps"), EncodableValue(fps)}});
+        break;
+      }
     }
   }
+  return !budget.expired();
+}
+
+}  // namespace
+
+void StreamEncoderProbe::Start(const flutter::EncodableMap& request, const EncoderTelemetry& active, Reply reply) {
+  Cancel();
+  cancel_ = std::make_shared<std::atomic<bool>>(false);
+  ProbeBudget budget{cancel_, ProbeClock::now() + std::chrono::seconds(10)};
+  std::thread([request, budget, luid = active.adapter_luid, reply = std::move(reply)] {
+    const auto id = json::Str(request, "id");
+    if (id.empty() || id.size() > 48 || budget.expired()) return;
+    EncodableMap response{{EncodableValue("kind"), EncodableValue("stream-probe-result")},
+                           {EncodableValue("id"), EncodableValue(id)}};
+    EncodableList modes;
+    if (ProbeSizes(request, luid, budget, &modes)) {
+      response[EncodableValue("streamModes")] = EncodableValue(std::move(modes));
+    } else {
+      response[EncodableValue("error")] = EncodableValue("unverified");
+    }
+    if (!budget.cancelled->load()) reply(response);
+  }).detach();
+}
+
+GpuAdapterInfo QueryGpuAdapterInfoForAdapter(IDXGIAdapter* raw_adapter) {
+  GpuAdapterInfo info;
+  ComPtr<IDXGIAdapter> adapter(raw_adapter);
   if (!adapter) {
     ComPtr<IDXGIFactory1> factory;
     if (SUCCEEDED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
@@ -1552,6 +1675,7 @@ GpuAdapterInfo QueryGpuAdapterInfo(ID3D11Device* device) {
   if (SUCCEEDED(adapter->GetDesc(&desc))) {
     info.name = media_internal::WideToUtf8Local(desc.Description);
     info.vendor_id = desc.VendorId;
+    info.adapter_luid = AdapterKey(desc.AdapterLuid);
   }
   LARGE_INTEGER umd_version{};
   if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umd_version))) {
@@ -1559,6 +1683,23 @@ GpuAdapterInfo QueryGpuAdapterInfo(ID3D11Device* device) {
   }
   return info;
 }
+
+GpuAdapterInfo QueryGpuAdapterInfo(ID3D11Device* device) {
+  ComPtr<IDXGIAdapter> adapter;
+  if (device) {
+    ComPtr<IDXGIDevice> dxgi;
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi)))) {
+      dxgi->GetAdapter(&adapter);
+    }
+  }
+  return QueryGpuAdapterInfoForAdapter(adapter.Get());
+}
+
+namespace virtual_display {
+std::string ResolveConfiguredVirtualDisplayGpu() {
+  return ResolveVirtualDisplayGpu(PreferredGpu(), EnumerateHardwareGpus());
+}
+}  // namespace virtual_display
 
 bool CanEncodeH264() {
   // Only success is kept: a failed probe (see CanEncodeHevc) is tried again.
@@ -1681,28 +1822,82 @@ std::vector<std::string> ListEncoders(bool hevc) {
   return list;
 }
 
-bool CanEncodeHevcColor(uint8_t color) {
+ColorCapReport ProbeHevcColorEncode(uint8_t color, bool service_helper, IDXGIAdapter* adapter) {
+  LUID luid{};
+  if (adapter) {
+    DXGI_ADAPTER_DESC adesc{};
+    if (SUCCEEDED(adapter->GetDesc(&adesc))) luid = adesc.AdapterLuid;
+  }
+  using CacheKey = std::tuple<uint8_t, LONG, DWORD>;
+  const CacheKey key{color, luid.HighPart, luid.LowPart};
   static std::mutex cache_mutex;
-  static std::map<uint8_t, bool> cache;
+  static std::map<CacheKey, ColorCapReport> cache;
   {
     std::lock_guard<std::mutex> lock(cache_mutex);
-    if (auto it = cache.find(color); it != cache.end()) return it->second;
+    if (auto it = cache.find(key); it != cache.end() && it->second.supported) return it->second;
   }
-  bool supported = false;
-  std::thread([&] {
+  ComPtr<IDXGIAdapter> held_adapter(adapter);
+  ColorCapReport report;
+  std::thread([&, held_adapter] {
     media_internal::Foundation foundation;
-    if (!foundation.ok()) return;
+    if (!foundation.ok()) {
+      report.reason = "probe_failed";
+      report.detail = "Media Foundation init failed";
+      return;
+    }
     ComPtr<ID3D11Device> device;
-    if (FAILED(::D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
-                                  D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                                  nullptr, 0, D3D11_SDK_VERSION, &device, nullptr, nullptr))) return;
+    const HRESULT hr = ::D3D11CreateDevice(
+        held_adapter.Get(), held_adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE, nullptr,
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT, nullptr, 0, D3D11_SDK_VERSION,
+        &device, nullptr, nullptr);
+    if (FAILED(hr)) {
+      report.reason = "d3d_unavailable";
+      report.detail = service_helper ? "No D3D11 hardware video device in current session" : "D3D11CreateDevice failed";
+      return;
+    }
+    const auto gpu = QueryGpuAdapterInfo(device.Get());
     media_internal::VideoEncoder encoder(640, 480, 30, 2'000'000, true,
         [](const uint8_t*, size_t) { return true; }, device.Get(), true, false, color);
-    supported = encoder.ok() && encoder.hardware() && encoder.gpu_input();
+    if (encoder.ok() && encoder.hardware() && encoder.gpu_input()) {
+      report.supported = true;
+      report.reason = "ok";
+      report.detail = encoder.name();
+      return;
+    }
+    report.reason = "hw_encode_unsupported";
+    if (color == 1 && media_internal::GpuVendorFromId(gpu.vendor_id) == media_internal::GpuVendor::Amd) {
+      report.detail = gpu.name + " (AMD VCN/AMF does not support HEVC 4:4:4)";
+    } else if (service_helper && ListsMftEncoder(MFVideoFormat_HEVC)) {
+      report.reason = "headless_no_hdr_output";
+      report.detail = gpu.name + " (probe in service/headless session failed)";
+    } else {
+      report.detail = encoder.error().empty() ? gpu.name : (gpu.name + ": " + encoder.error());
+    }
   }).join();
   std::lock_guard<std::mutex> lock(cache_mutex);
-  cache[color] = supported;
-  return supported;
+  cache[key] = report;
+  return report;
+}
+
+bool CanAnyGpuEncodeHevcColor(uint8_t color, bool service_helper) {
+  ComPtr<IDXGIFactory1> factory;
+  bool tried_any = false;
+  if (SUCCEEDED(::CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+    for (UINT i = 0;; ++i) {
+      ComPtr<IDXGIAdapter1> adapter;
+      if (FAILED(factory->EnumAdapters1(i, &adapter))) break;
+      DXGI_ADAPTER_DESC1 desc{};
+      if (FAILED(adapter->GetDesc1(&desc)) || (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0) continue;
+      tried_any = true;
+      if (ProbeHevcColorEncode(color, service_helper, adapter.Get()).supported) return true;
+    }
+  }
+  if (!tried_any) return ProbeHevcColorEncode(color, service_helper, nullptr).supported;
+  return false;
+}
+
+bool CanEncodeHevcColor(uint8_t color) {
+  return CanAnyGpuEncodeHevcColor(color, false);
 }
 
 bool CanEncodeAv1() {

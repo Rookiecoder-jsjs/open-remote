@@ -516,6 +516,9 @@ func (s *hostSession) syncMultiScreenCodec() {
 }
 
 func (s *hostSession) sendMultiScreenFrame(frame hostio.Frame) {
+	if s.mediaPaused {
+		return
+	}
 	m := &s.multiScreen
 	slot, epoch, video, ok := hostio.ParseMultiScreen(frame.Data)
 	if !ok || !m.started || epoch != m.layout.Epoch || int(slot) >= len(m.layout.Tiles) || m.rates[slot] == 0 {

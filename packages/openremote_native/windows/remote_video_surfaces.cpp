@@ -41,6 +41,9 @@ struct VideoSurfaces::Impl {
   ComPtr<ID3D11VideoDevice> video;
   ComPtr<ID3D11VideoContext> video_context;
   ComPtr<ID3D11Query> done;
+  ComPtr<ID3D11DeviceContext3> flush_context;
+  bool awaiting_completion = false;
+  std::unique_ptr<void, decltype(&::CloseHandle)> complete{nullptr, &::CloseHandle};
   bool multithread_protected = false;
   // The processor for the current input/output sizes.
   ComPtr<ID3D11VideoProcessorEnumerator> enumerator;
@@ -194,7 +197,7 @@ struct VideoSurfaces::Impl {
   }
 
   bool Present(ID3D11Texture2D* texture, UINT slice, int left, int top, int w, int h, bool bt709, bool full,
-               bool hdr, std::optional<FrameLatencyAnchor> timing, uint32_t serial) {
+               bool hdr, std::optional<FrameLatencyAnchor> timing, uint32_t serial, bool backup) {
     if (w <= 0 || h <= 0 || w > 8192 || h > 8192) return false;
     D3D11_TEXTURE2D_DESC desc{};
     texture->GetDesc(&desc);
@@ -223,7 +226,7 @@ struct VideoSurfaces::Impl {
     stream.Enable = TRUE;
     stream.pInputSurface = view;
     if (FAILED(video_context->VideoProcessorBlt(processor.Get(), slots[slot].view.Get(), 0, 1, &stream))) return false;
-    return Finish(slot, w, h, timing, serial);
+    return Finish(slot, w, h, timing, serial, backup);
   }
 
   int WritableSlot() {
@@ -233,11 +236,22 @@ struct VideoSurfaces::Impl {
     return slot;
   }
 
-  bool Finish(int slot, int w, int h, std::optional<FrameLatencyAnchor> timing, uint32_t serial) {
+  bool Finish(int slot, int w, int h, std::optional<FrameLatencyAnchor> timing, uint32_t serial, bool backup) {
     // Flutter samples the texture on another device. Finish the writes before publishing the handle.
     context->End(done.Get());
-    context->Flush();
     const auto give_up = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    // Reuse a timed-out event only after the older GPU signal has
+    // arrived. A single slow frame must not force polling forever.
+    if (backup && complete && (!awaiting_completion || ::WaitForSingleObject(complete.get(), 0) == WAIT_OBJECT_0)) {
+      // The window is already visible. Park its worker instead of
+      // repeatedly querying the driver while writing the Flutter copy.
+      flush_context->Flush1(D3D11_CONTEXT_TYPE_ALL, complete.get());
+      const DWORD result = ::WaitForSingleObject(complete.get(), 8);
+      awaiting_completion = result != WAIT_OBJECT_0;
+      if (awaiting_completion) context->Flush();
+    } else {
+      context->Flush();
+    }
     HRESULT status;
     while ((status = context->GetData(done.Get(), nullptr, 0, 0)) == S_FALSE &&
            std::chrono::steady_clock::now() < give_up) {
@@ -251,7 +265,6 @@ struct VideoSurfaces::Impl {
     latest_w = w;
     latest_h = h;
     sizes[slot] = {w, h};
-    // strategy: W10
     if (fifo) {
       pending.push_back(slot);
       if (pending.size() > 2) pending.pop_front();
@@ -367,6 +380,9 @@ std::unique_ptr<VideoSurfaces> VideoSurfaces::Create(IDXGIAdapter* adapter) {
       FAILED(d.device->CreateQuery(&query, &d.done))) {
     return nullptr;
   }
+  if (SUCCEEDED(d.context.As(&d.flush_context))) {
+    d.complete.reset(::CreateEventW(nullptr, FALSE, FALSE, nullptr));
+  }
   return surfaces;
 }
 
@@ -374,9 +390,9 @@ ID3D11Device* VideoSurfaces::device() const { return impl_->device.Get(); }
 
 bool VideoSurfaces::supports_concurrent_presentation() const { return impl_->multithread_protected; }
 
-bool VideoSurfaces::Present(const DecodedPicture& p) {
+bool VideoSurfaces::Present(const DecodedPicture& p, bool backup) {
   return impl_->Present(p.texture.Get(), p.slice, p.left, p.top, p.width, p.height, p.bt709, p.full_range, p.hdr,
-                        p.timing, p.serial);
+                        p.timing, p.serial, backup);
 }
 
 ID3D11Texture2D* VideoSurfaces::Upload(const uint8_t* nv12, int stride, int rows, int right, int bottom) {

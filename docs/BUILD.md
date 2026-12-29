@@ -74,7 +74,7 @@ Then run `flutter devices` and use `flutter run -d <device-id>` from `apps/openr
 
 ## Web and tests
 
-See [web deployment](../README.md#optional-web-client). To run a local web client after shared setup, build with `./scripts/build-web.sh` and run the following command from the root. Open <http://127.0.0.1:8080/>.
+See [web deployment](SELF_HOSTING.md#optional-web-client). To run a local web client after shared setup, build with `./scripts/build-web.sh` and run the following command from the root. Open <http://127.0.0.1:8080/>.
 
 ```sh
 go run ./cmd/open-remote signal -account-dir .build/accounts -flutter-web-dir "$PWD/.build/web"

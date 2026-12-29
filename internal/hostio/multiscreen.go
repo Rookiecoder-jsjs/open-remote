@@ -76,7 +76,7 @@ func (m MultiScreenLayout) AcceptsInput(in Input) bool {
 	}
 	for _, tile := range m.Tiles {
 		if tile.ID == in.TargetDisplay {
-			return in.Kind == "move" || in.Kind == "click" || in.Kind == "wheel"
+			return in.Kind == "move" || in.Kind == "click" || in.Kind == "wheel" || in.Kind == "touch"
 		}
 	}
 	return false

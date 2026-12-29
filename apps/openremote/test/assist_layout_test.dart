@@ -61,12 +61,24 @@ void main() {
       fixedPassword: fixedPassword,
     );
     await tester.pumpAndSettle();
+    expect(find.textContaining(locale.languageCode == 'zh'
+        ? '可直接控制本机和读写文件'
+        : 'without further approval'), findsOneWidget);
     return state.assistSettings!;
   }
 
   for (final locale in const [Locale('zh'), Locale('en')]) {
     final zh = locale.languageCode == 'zh';
     final tag = zh ? 'zh' : 'en';
+
+    testWidgets('Assist explains local confirmation when enabled ($tag)', (tester) async {
+      await pumpAssist(tester, size: const Size(1024, 720), locale: locale);
+      final state = AppScope.of(tester.element(find.byType(AssistPage)));
+      await state.setRequireApproval(true);
+      await tester.pumpAndSettle();
+      expect(find.textContaining(zh ? '仍需你在本机接受' : 'needs your approval'), findsOneWidget);
+      expect(find.textContaining(zh ? '可直接控制本机' : 'without further approval'), findsNothing);
+    });
 
     testWidgets(
       'Assist wide breakpoint ($tag): two-column row, aligned ID/code, inline actions & tooltips',

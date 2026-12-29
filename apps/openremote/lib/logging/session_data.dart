@@ -67,6 +67,18 @@ const sessionEnums = <String, Set<String>>{
     'peer_switch',
     'network_change',
     'rebuild',
+    'deadline',
+    'no_renderer',
+    'drawable_miss',
+    'command_error',
+    'watchdog',
+    'surface_error',
+    'render_error',
+    'device_lost',
+    'window_unavailable',
+    'applied',
+    'adapted',
+    'hz_jump',
     'unknown',
   },
   'side': {'local', 'peer'},
@@ -98,6 +110,9 @@ const sessionEnums = <String, Set<String>>{
     'denied',
     'background',
     'foreground',
+    'ready',
+    'detached',
+    'fallback',
   },
   'source': {'sck', 'wgc', 'dxgi', 'gdi'},
 };
@@ -105,6 +120,13 @@ const sessionNumbers = {
   'durationMs',
   'fps100',
   'output100',
+  'render100',
+  'renderMaxGapMs',
+  'displayHz',
+  'liveHz',
+  'requestedHz',
+  'targetFps',
+  'native',
   'out50m100',
   'out100m100',
   'send50m100',
@@ -133,6 +155,10 @@ const sessionNumbers = {
 };
 const diagnosticEvents = {
   'session_summary',
+  'render_rate',
+  'native_display',
+  'video_change',
+  'refresh_rate',
   'route_change',
   'versions',
   'permissions',
@@ -226,17 +252,60 @@ class ViewerSummary {
   ViewerSummary(this.emit, this.start);
   final Emit emit;
   final Duration start;
-  final _fps = _Mean(), _output = _Mean(), _kbps = _Mean(), _loss = _Mean();
+  final _fps = _Mean(),
+      _output = _Mean(),
+      _render = _Mean(),
+      _displayHz = _Mean(),
+      _liveHz = _Mean(),
+      _kbps = _Mean(),
+      _loss = _Mean();
   final _rtt = <int, int>{};
   final _media = <String, Object>{};
   int? _over50, _over100;
+  Duration? _lastRenderLogAt;
+  double? _windowMaxRenderGapMs;
+  final _windowOutput = _Mean(),
+      _windowRender = _Mean(),
+      _windowHz = _Mean(),
+      _windowLiveHz = _Mean();
   bool ended = false;
   String? _why;
   Object? _route, _displays, _version;
   int? _virtual, _screens;
+  bool? _nativeActive;
+  String? _lastNativeState;
+  String? _lastNativeWhy;
+  double? _lastLoggedDisplayHz;
+  double? _lastLoggedLiveHz;
+  (int?, int?, int?)? _lastVideoFormat;
 
   void rebuilding() {
     _why = "rebuild";
+  }
+
+  void _recordNativeDisplay(String state, Duration now, {Object? why}) {
+    _nativeActive = state == 'ready';
+    final whyStr = why == null
+        ? null
+        : (why is String && sessionEnums['why']!.contains(why)
+              ? why
+              : 'unknown');
+    if (_lastNativeState == state &&
+        (state != 'fallback' ||
+            _lastNativeWhy == whyStr ||
+            _lastNativeWhy != null)) {
+      return;
+    }
+    _lastNativeState = state;
+    _lastNativeWhy = whyStr;
+    emit(
+      'native_display',
+      safeFields({
+        'state': state,
+        'atMs': (now - start).inMilliseconds,
+        'why': ?whyStr,
+      }),
+    );
   }
 
   void observe(Map<String, Object?> e, Duration now) {
@@ -292,8 +361,102 @@ class ViewerSummary {
           _why = 'network_change';
           emit('network_change', {'state': 'changed'});
         }
+      case 'native-display-ready':
+        _recordNativeDisplay('ready', now);
+      case 'native-display-detached':
+        _recordNativeDisplay('detached', now);
+      case 'native-display-unavailable':
+        _recordNativeDisplay('fallback', now, why: e['why']);
+      case 'refresh-rate-request':
+        final req = (e['requestedHz'] as num?)?.round();
+        final applied = (e['displayHz'] as num?)?.round();
+        if (req != null && req >= 0) {
+          emit(
+            'refresh_rate',
+            safeFields({
+              'atMs': (now - start).inMilliseconds,
+              'requestedHz': req,
+              if (applied != null && applied > 0) 'displayHz': applied,
+            }),
+          );
+        }
       case 'linux-render-rate' || 'local-frame-stats':
-        _output.add(e['outputFps'] ?? e['textureFps']);
+        final outFps = e['outputFps'] ?? e['textureFps'];
+        final renFps = e['renderFps'];
+        final hz = e['displayHz'];
+        final liveHz = e['liveDisplayHz'];
+        final hzNum = hz is num && hz.isFinite && hz > 0 ? hz.toDouble() : null;
+        final liveHzNum = liveHz is num && liveHz.isFinite && liveHz > 0
+            ? liveHz.toDouble()
+            : null;
+        final hzJump =
+            (hzNum != null &&
+                _lastLoggedDisplayHz != null &&
+                (hzNum - _lastLoggedDisplayHz!).abs() >= 10) ||
+            (liveHzNum != null &&
+                _lastLoggedLiveHz != null &&
+                (liveHzNum - _lastLoggedLiveHz!).abs() >= 10);
+        if (e['nativeActive'] case final bool active) {
+          _nativeActive = active;
+        }
+        _output.add(outFps);
+        _render.add(renFps);
+        _displayHz.add(hz);
+        _liveHz.add(liveHz);
+        _windowOutput.add(outFps);
+        _windowRender.add(renFps);
+        _windowHz.add(hz);
+        _windowLiveHz.add(liveHz);
+        if (e['renderMaxGapMs'] case final num gap
+            when gap.isFinite && gap >= 0) {
+          final g = gap.toDouble();
+          _windowMaxRenderGapMs = _windowMaxRenderGapMs == null
+              ? g
+              : (g > _windowMaxRenderGapMs! ? g : _windowMaxRenderGapMs);
+        }
+        if (renFps != null ||
+            hzJump ||
+            (outFps != null && e['nativeActive'] is bool)) {
+          final last = _lastRenderLogAt;
+          if (hzJump ||
+              last == null ||
+              now - last >= const Duration(seconds: 10)) {
+            _lastRenderLogAt = now;
+            final loggedHz = hzJump && hzNum != null
+                ? hzNum.round()
+                : (_windowHz.n > 0 ? _windowHz.scaled(1) : null);
+            final loggedLiveHz = hzJump && liveHzNum != null
+                ? liveHzNum.round()
+                : (_windowLiveHz.n > 0 ? _windowLiveHz.scaled(1) : null);
+            if (loggedHz != null) _lastLoggedDisplayHz = loggedHz.toDouble();
+            if (loggedLiveHz != null) {
+              _lastLoggedLiveHz = loggedLiveHz.toDouble();
+            }
+            emit(
+              'render_rate',
+              safeFields({
+                'atMs': (now - start).inMilliseconds,
+                if (hzJump) 'why': 'hz_jump',
+                if (_windowOutput.n > 0) 'output100': _windowOutput.scaled(100),
+                if (_windowRender.n > 0) 'render100': _windowRender.scaled(100),
+                if (_windowMaxRenderGapMs != null)
+                  'renderMaxGapMs': _windowMaxRenderGapMs!.round(),
+                'displayHz': ?loggedHz,
+                'liveHz': ?loggedLiveHz,
+                if (_nativeActive != null) 'native': _nativeActive! ? 1 : 0,
+              }),
+            );
+            _windowOutput.sum = 0;
+            _windowOutput.n = 0;
+            _windowRender.sum = 0;
+            _windowRender.n = 0;
+            _windowHz.sum = 0;
+            _windowHz.n = 0;
+            _windowLiveHz.sum = 0;
+            _windowLiveHz.n = 0;
+            _windowMaxRenderGapMs = null;
+          }
+        }
         if (e['outputGapsOver50Ms'] case final int n when n >= 0) {
           _over50 = (_over50 ?? 0) + n;
         }
@@ -352,6 +515,7 @@ class ViewerSummary {
           'quality-ready' ||
           'quality-applied' ||
           'video-applied' ||
+          'video-adapted' ||
           'codec-applied' ||
           'capture-state' ||
           'frame-stats' ||
@@ -362,6 +526,38 @@ class ViewerSummary {
         }
         if (m['height'] case final int h when h > 0 && h <= 65535) {
           _media['h'] = h;
+        }
+        if (e['kind'] == 'quality-ready' ||
+            e['kind'] == 'video-applied' ||
+            e['kind'] == 'video-adapted') {
+          final w = e['width'] is num && (e['width'] as num) > 0
+              ? (e['width'] as num).round()
+              : null;
+          final h = e['height'] is num && (e['height'] as num) > 0
+              ? (e['height'] as num).round()
+              : null;
+          final targetFps = e['fps'] is num && (e['fps'] as num) > 0
+              ? (e['fps'] as num).round()
+              : null;
+          final nextFormat = (w, h, targetFps);
+          if ((w != null || h != null || targetFps != null) &&
+              (e['kind'] == 'video-adapted' || nextFormat != _lastVideoFormat)) {
+            _lastVideoFormat = nextFormat;
+            emit(
+              'video_change',
+              safeFields({
+                'atMs': (now - start).inMilliseconds,
+                'why': switch (e['kind']) {
+                  'video-adapted' => 'adapted',
+                  'quality-ready' => 'initial',
+                  _ => 'applied',
+                },
+                'w': ?w,
+                'h': ?h,
+                'targetFps': ?targetFps,
+              }),
+            );
+          }
         }
         if (codecs.contains(m['codec'])) _media['codec'] = m['codec'] as String;
         final encoder = implementation(m['encoderBackend'] ?? m['encoder']);
@@ -412,6 +608,10 @@ class ViewerSummary {
         ..._media,
         if (_fps.n > 0) 'fps100': _fps.scaled(100),
         if (_output.n > 0) 'output100': _output.scaled(100),
+        if (_render.n > 0) 'render100': _render.scaled(100),
+        if (_displayHz.n > 0) 'displayHz': _displayHz.scaled(1),
+        if (_liveHz.n > 0) 'liveHz': _liveHz.scaled(1),
+        if (_nativeActive != null) 'native': _nativeActive! ? 1 : 0,
         if (_over50 != null) 'out50m100': (_over50! * 6000000 / ms).round(),
         if (_over100 != null) 'out100m100': (_over100! * 6000000 / ms).round(),
         if (_kbps.n > 0) 'kbps': _kbps.scaled(1),

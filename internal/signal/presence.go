@@ -33,6 +33,7 @@ const (
 // just evicted an active controller via POST /api/account/devices/{id}/takeover,
 // preventing a displaced controller's automatic rejoin from stealing the slot back.
 type takeoverLease struct {
+	viewer *peer // an approved request reserves the slot for one live join
 	user   string
 	key    string
 	device string
@@ -79,17 +80,22 @@ var (
 )
 
 type liveDevice struct {
-	owner          identity
-	device         Device
-	requests       chan joinRequest
-	busy           bool
-	lanBusy        bool // Set only on the authenticated desktop presence, never on the host worker.
-	resident       bool
-	resetting      bool
-	takenOver      bool
-	pairedDesktop  bool
-	returnUntil    time.Time // only on the persistent directory connection
-	controllerOnly bool
+	owner            identity
+	device           Device
+	requests         chan joinRequest
+	busy             bool
+	lanBusy          bool // Set only on the authenticated desktop presence, never on the host worker.
+	resident         bool
+	resetting        bool
+	takenOver        bool
+	pairedDesktop    bool
+	takeoverApproval bool
+	takeoverMessages chan Message
+	pendingTakeover  *pendingTakeover
+	pairDone         <-chan struct{}
+	done             <-chan struct{}
+	returnUntil      time.Time // only on the persistent directory connection
+	controllerOnly   bool
 	// The requesting device while busy (account sessions).
 	replacement  *accountPair
 	controllerID string
@@ -306,7 +312,12 @@ func (b *broker) accountPresenceWithSuffix(w http.ResponseWriter, r *http.Reques
 	}
 	resident := registration.Resident && suffix == hostKeySuffix && device.Accepts
 	entry := &liveDevice{owner: owner, device: device, requests: make(chan joinRequest, 1), resident: resident, controllerOnly: controllerOnly, stopPresence: stopPresence, changed: make(chan struct{}, 1), notifications: make(chan struct{}, 1), listApps: make(chan string, 4), tools: make(chan toolEvent, 8)}
+	entry.done = p.done
+	entry.takeoverApproval = registration.TakeoverApproval
 	if controllerOnly {
+		if entry.takeoverApproval && owner.Device == device.ID {
+			entry.takeoverMessages = make(chan Message, 4)
+		}
 		entry.device.Accepts = false
 		if device.CanUpdate {
 			entry.updates = make(chan deviceUpdate, 1)
@@ -406,7 +417,15 @@ func (b *broker) accountPresenceWithSuffix(w http.ResponseWriter, r *http.Reques
 	defer ticker.Stop()
 	for {
 		select {
+		case message := <-entry.takeoverMessages:
+			if p.send(ctx, message) != nil {
+				return
+			}
 		case message := <-p.in:
+			if entry.takeoverMessages != nil && message.Kind == "takeover-answer" {
+				b.answerTakeover(baseKey, entry, message)
+				continue
+			}
 			if canReportLAN && message.Kind == "lan-busy" {
 				b.mu.Lock()
 				if b.devices[baseKey] == entry && entry.lanBusy != message.LANBusy {
@@ -453,6 +472,7 @@ func (b *broker) accountPresenceWithSuffix(w http.ResponseWriter, r *http.Reques
 				continue
 			}
 			entry.cancelPair = cancelPair
+			entry.pairDone = pairCtx.Done()
 			b.mu.Unlock()
 			if resident {
 				// Admit one waiting viewer during cleanup, never reuse consent.
@@ -460,6 +480,7 @@ func (b *broker) accountPresenceWithSuffix(w http.ResponseWriter, r *http.Reques
 					b.mu.Lock()
 					defer b.mu.Unlock()
 					entry.busy, entry.controllerID, entry.controller, entry.replacement, entry.cancelPair = false, "", nil, nil, nil
+					entry.pendingTakeover = nil
 					entry.resetting = true
 					b.devicesChangedLocked(owner.User)
 				}
@@ -627,6 +648,9 @@ func (b *broker) selectDevice(id identity, target string, request joinRequest) e
 		if b.lanBusyLocked(baseKey) || b.takeoverBlockedLocked(baseKey, id) {
 			return errAccountHostBusy
 		}
+		if l, ok := b.activeTakeoverLocked(baseKey); ok && l.viewer != nil && l.viewer != request.viewer {
+			return errAccountHostBusy
+		}
 		if b.devices[baseKey+displayKeySuffix] != nil {
 			return errAccountHostBusy
 		}
@@ -744,7 +768,7 @@ func (b *broker) awaitHostRegistration(ctx context.Context, id identity, target 
 			return errAccountHostBusy
 		}
 		host := b.devices[id.User+"/"+target+hostKeySuffix]
-		ready := host != nil && !host.busy && b.config.Accounts.alive(id)
+		ready := host != nil && !host.busy && (req.takeoverID == "" || !host.resetting) && b.config.Accounts.alive(id)
 		lost := !req.restart && (presence == nil || b.devices[key] != presence ||
 			!b.config.Accounts.alive(presence.owner) || (host != nil && host.owner.key != presence.owner.key))
 		b.mu.Unlock()

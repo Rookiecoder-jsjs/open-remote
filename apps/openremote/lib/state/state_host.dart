@@ -5,19 +5,26 @@
 
 part of '../state.dart';
 
-/// The broker verifies both account bindings. The local bridge verifies the
-/// pairing. For assistance, 'verified' only describes the supplied code.
+/// The broker verifies account bindings or an assistance credential. Only
+/// the local bridge can attest a LAN pairing. Assistance excludes terminals.
 enum HostService {
   desktop,
   files,
   terminal;
 
-  bool canAccept(Map<String, Object?> event, {required bool local}) {
-    final matchesHost = local ? event['account'] != true : event['account'] == true;
-    if (event['kind'] != 'request' ||
-        event['verified'] != true ||
-        event['assist'] == true ||
-        !matchesHost) {
+  bool canAccept(
+    Map<String, Object?> event, {
+    required bool local,
+    bool requireApproval = false,
+  }) {
+    if (event['kind'] != 'request' || event['verified'] != true) return false;
+    // The LAN bridge applies the switch before displacing a desktop session.
+    // With auto disabled only a handoff already approved here is verified.
+    if (requireApproval && (!local || this != desktop)) return false;
+    final account = event['account'] == true;
+    if (event['assist'] == true) {
+      if (local || account || this == terminal) return false;
+    } else if (local == account) {
       return false;
     }
     return switch (this) {
@@ -30,6 +37,107 @@ enum HostService {
 
 /// The host still answers each request, including when no dialog is needed.
 extension AppStateHost on AppState {
+  /// Keep the old host running while the directory socket obtains consent.
+  Future<String> requestAccountTakeover(String id, String mode, String name, String platform) async {
+    final previous = _incoming;
+    if (_disposed || _quitting || !_hostWanted || previous == null || previous.local ||
+        pendingRequest != null || (mode != 'control' && mode != 'view')) {
+      return 'deny';
+    }
+    _takeoverGrant = null;
+    if (!_requireApproval) return mode;
+    final request = IncomingRequest(
+      name: name, platform: platform, control: mode == 'control', replacing: true, verified: true,
+    );
+    final decision = Completer<String>();
+    _set(() => _accountTakeover = (id: id, request: request, decision: decision));
+    final answer = await decision.future.timeout(const Duration(seconds: 45), onTimeout: () => 'deny');
+    if (!identical(_accountTakeover?.request, request)) return 'deny';
+    _set(() => _accountTakeover = null);
+    if (!identical(_incoming, previous) || (answer != 'view' && answer != mode)) return 'deny';
+    // The agent reports session-ended before it receives the new request.
+    // Only that exact verified join can consume this one-shot approval.
+    _takeoverGrant = (id: id, mode: answer, until: DateTime.now().add(const Duration(seconds: 12)));
+    return answer;
+  }
+
+  void cancelAccountTakeover(String id) {
+    if (_takeoverGrant?.id == id) _takeoverGrant = null;
+    final pending = _accountTakeover;
+    if (pending == null || pending.id != id) return;
+    _set(() => _accountTakeover = null);
+    if (!pending.decision.isCompleted) pending.decision.complete('deny');
+  }
+
+  bool _consumeTakeover(Map<String, Object?> event) {
+    final grant = _takeoverGrant;
+    _takeoverGrant = null;
+    return grant != null && event['account'] == true && event['assist'] != true &&
+        grant.id == event['takeoverId'] && grant.mode == event['mode'] &&
+        DateTime.now().isBefore(grant.until);
+  }
+
+  Future<bool> approveDeviceTool(IncomingDeviceTool request) {
+    final tool = switch (request.operation) {
+      'shutdown' => HostTool.shutdown,
+      'restart' => HostTool.restart,
+      'map' => HostTool.map,
+      _ => null,
+    };
+    if (tool == null || request.expires == null) return Future.value(false);
+    return _confirmHostTool(
+      tool,
+      request.from ?? '',
+      DateTime.fromMillisecondsSinceEpoch(request.expires! * 1000),
+      port: request.port,
+    );
+  }
+
+  Future<bool> _confirmHostTool(
+    HostTool tool,
+    String name,
+    DateTime deadline, {
+    LanPeer? peer,
+    int? port,
+  }) async {
+    if (_disposed || _quitting || !deadline.isAfter(DateTime.now())) {
+      return false;
+    }
+    if (!_requireApproval) return true;
+    if (_toolRequest != null) return false;
+    final request = IncomingRequest(
+      name: name,
+      platform: peer?.platform ?? '',
+      local: peer != null,
+      control: false,
+      tool: tool,
+      port: port,
+    );
+    final decision = Completer<bool>();
+    _set(() => _toolRequest = (
+      request: request,
+      lanId: peer?.id,
+      decision: decision,
+    ));
+    final timer = Timer(deadline.difference(DateTime.now()), () {
+      _answerHostTool(request, false);
+    });
+    try {
+      final allowed = await decision.future;
+      return allowed && !_disposed && !_quitting && deadline.isAfter(DateTime.now());
+    } finally {
+      timer.cancel();
+    }
+  }
+
+  void _answerHostTool(IncomingRequest? request, bool allow) {
+    final pending = _toolRequest;
+    if (pending == null || !identical(pending.request, request)) return;
+    _toolRequest = null;
+    pending.decision.complete(allow);
+    _notify();
+  }
+
   Future<void> answerFilesRequest(bool granted) async {
     if (_filesRequest == null && _lanFilesRequest != null) {
       _set(() => _lanFilesRequest = null);
@@ -164,8 +272,7 @@ extension AppStateHost on AppState {
           _filesFailures = 0;
         case 'request':
           final assist = event['assist'] == true;
-          final verified = event['verified'] == true;
-          if (HostService.files.canAccept(event, local: false)) {
+          if (HostService.files.canAccept(event, local: false, requireApproval: _requireApproval)) {
             host.send({'kind': 'approval', 'mode': 'files'});
             return;
           }
@@ -176,7 +283,7 @@ extension AppStateHost on AppState {
             control: false,
             files: true,
             assist: assist,
-            verified: verified,
+            verified: event['verified'] == true,
             requesterUser: event['requesterUser'] as String? ?? '',
           ));
         case 'connected':
@@ -258,7 +365,6 @@ extension AppStateHost on AppState {
         _hostRequestId = e['requestId'] as String?;
         final name = e['name'] as String?;
         final assist = e['assist'] == true;
-        final verified = e['verified'] == true;
         final requesterUser = e['requesterUser'] as String? ?? '';
         _requestFrom = IncomingRequest(
           name: name == null || name.isEmpty ? '' : name,
@@ -266,10 +372,11 @@ extension AppStateHost on AppState {
           control: e['mode'] == 'control',
           local: local,
           assist: assist,
-          verified: verified,
+          verified: e['verified'] == true,
           requesterUser: requesterUser,
         );
-        if (HostService.desktop.canAccept(e, local: local)) {
+        final approved = !local && _consumeTakeover(e);
+        if (HostService.desktop.canAccept(e, local: local, requireApproval: _requireApproval && !approved)) {
           unawaited(_answerHost(host, _requestFrom!.control ? 'control' : 'view'));
           return;
         }
@@ -308,6 +415,7 @@ extension AppStateHost on AppState {
       case 'session-ended':
       case 'ended':
         _receivingHost = null;
+        if (_accountTakeover case final pending?) cancelAccountTakeover(pending.id);
         _answerHandoff('deny');
         lan.reportUsage('');
         client.setLanBusy(false);
@@ -336,6 +444,15 @@ extension AppStateHost on AppState {
 
   /// Bind a reply to the exact request shown, including after a timeout.
   Future<void> answerRequest(String mode, {IncomingRequest? request}) async {
+    final takeover = _accountTakeover;
+    if (takeover != null && identical(request, takeover.request)) {
+      if (!takeover.decision.isCompleted) takeover.decision.complete(mode);
+      return;
+    }
+    if (request?.tool != null) {
+      _answerHostTool(request, mode == 'allow');
+      return;
+    }
     if (request != null && identical(request, _handoff?.request)) {
       _answerHandoff(mode);
       return;
@@ -364,6 +481,7 @@ extension AppStateHost on AppState {
   }
 
   void _stopHost() {
+    if (incomingTool?.local == false) _answerHostTool(incomingTool, false);
     final keep = _lanHost != null && _receivingHost == _lanHost;
     if (!keep) {
       lan.reportUsage('');
@@ -374,6 +492,8 @@ extension AppStateHost on AppState {
     }
     secondDisplay.endSessions();
     _hostWanted = false;
+    _takeoverGrant = null;
+    if (_accountTakeover case final pending?) cancelAccountTakeover(pending.id);
     _stopTerminal();
     _filesEpoch++;
     _filesRetry?.cancel();

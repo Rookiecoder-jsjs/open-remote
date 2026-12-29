@@ -26,12 +26,20 @@
 #include "remote_display.h"
 #include "remote_sas.h"
 #include "remote_session.h"
+#include "remote_touch.h"
 
 namespace openremote_native {
 
 class RemoteInput {
  public:
   ~RemoteInput() { Release(); }
+
+  static bool NativeTouchSupported() { return Win32TouchInjector::Supported(); }
+  bool HasActiveTouches() const { return touch_.HasActive() || touch_.HasPendingChord(); }
+  bool HasPendingTouchChord() const { return touch_.HasPendingChord(); }
+  int NextTouchTimerMs() const { return touch_.NextTimerMs(); }
+  void FlushTouchChordIfDue() { touch_.FlushPendingIfDue(); }
+  void KeepTouchAlive() { touch_.Tick(); }
 
   void Handle(const flutter::EncodableMap& in, const std::wstring& display = {}, bool extension = false) {
     const std::string kind = json::Str(in, "kind");
@@ -48,6 +56,11 @@ class RemoteInput {
       // SAS is bound to a live control helper and sent by DeskLink only.
       return;
     }
+    if (kind == "touch") {
+      HandleTouch(in, display, extension);
+      return;
+    }
+    touch_.FlushPendingIfDue();
     const uint64_t target_window = static_cast<uint64_t>(json::Num(in, "targetWindow"));
     const bool down = json::Bool(in, "down");
     if (kind == "key") {
@@ -61,13 +74,15 @@ class RemoteInput {
       return;
     }
     if (kind == "move-relative") {
+      if (extension) return;
       const auto dx = static_cast<LONG>((std::clamp)(json::Num(in, "dx"), -1200.0, 1200.0));
       const auto dy = static_cast<LONG>((std::clamp)(json::Num(in, "dy"), -1200.0, 1200.0));
       if (dx || dy) Mouse(MOUSEEVENTF_MOVE, dx, dy);
       return;
     }
     if (kind != "move" && kind != "wheel" && kind != "click") return;
-    if (target_window != 0) {
+    const bool at_pointer = kind != "move" && json::Bool(in, "atPointer");
+    if (target_window != 0 && !at_pointer) {
       HWND hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(target_window));
       RECT bounds{};
       bool have_rect = false;
@@ -95,12 +110,12 @@ class RemoteInput {
         FocusTargetWindow(hwnd, &pt, false);
       }
       if (!MoveScreenPoint(pt.x, pt.y)) return;
-    } else if (kind == "move" || !json::Bool(in, "atPointer")) {
+    } else if (!at_pointer) {
       std::wstring target = display;
       const auto id = json::Str(in, "targetDisplay");
       if (!id.empty()) {
         if (extension) return;
-        const auto screens = virtual_display::Screens();
+        const auto screens = virtual_display::Screens(/*identify_managed=*/false);
         const auto screen = std::find_if(screens.begin(), screens.end(), [&](const auto& value) { return value.id == id; });
         if (screen == screens.end()) return;
         target = screen->device;
@@ -118,6 +133,7 @@ class RemoteInput {
   }
 
   void Release() {
+    touch_.CancelAll();
     // Ordinary keys first, then modifiers.
     const auto keys = keys_;
     for (const WORD code : keys) {
@@ -403,6 +419,94 @@ class RemoteInput {
     }
   }
 
+  static bool ReadWindowRect(const flutter::EncodableMap& in, RECT* out) {
+    const auto* rect_val = json::Field(in, "windowRect");
+    const auto* list = rect_val ? std::get_if<flutter::EncodableList>(rect_val) : nullptr;
+    if (!list || list->size() != 4) return false;
+    auto read_coord = [](const flutter::EncodableValue& v) -> LONG {
+      if (const auto* i = std::get_if<int32_t>(&v)) return static_cast<LONG>(*i);
+      if (const auto* l = std::get_if<int64_t>(&v)) return static_cast<LONG>(*l);
+      if (const auto* d = std::get_if<double>(&v)) return static_cast<LONG>(*d);
+      return 0;
+    };
+    *out = {read_coord((*list)[0]), read_coord((*list)[1]), read_coord((*list)[2]), read_coord((*list)[3])};
+    return out->right > out->left && out->bottom > out->top;
+  }
+
+  void HandleTouch(const flutter::EncodableMap& in, const std::wstring& display, bool extension) {
+    if (json::Bool(in, "tc")) {
+      touch_.CancelAll();
+      return;
+    }
+    const auto* raw_touch = json::Field(in, "t");
+    const auto* list = raw_touch ? std::get_if<flutter::EncodableList>(raw_touch) : nullptr;
+    if (!list || list->size() < 4 || (list->size() % 4) != 0 || list->size() > kMaxTouchContacts * 4) return;
+
+    const uint64_t target_window = static_cast<uint64_t>(json::Num(in, "targetWindow"));
+    HWND hwnd = nullptr;
+    RECT bounds{};
+    if (target_window != 0) {
+      hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(target_window));
+      const bool have_rect = ReadWindowRect(in, &bounds);
+      if (!::IsWindow(hwnd) || (!have_rect && !WindowVisibleBounds(hwnd, &bounds))) return;
+    } else {
+      std::wstring target = display;
+      const auto id = json::Str(in, "targetDisplay");
+      if (!id.empty()) {
+        if (extension) return;
+        const auto screens = virtual_display::Screens(/*identify_managed=*/false);
+        const auto screen = std::find_if(screens.begin(), screens.end(), [&](const auto& value) { return value.id == id; });
+        if (screen == screens.end()) return;
+        target = screen->device;
+      }
+      if (!virtual_display::Bounds(target, &bounds) || (extension && bounds.left == 0 && bounds.top == 0)) return;
+    }
+    if (bounds.right - bounds.left < 2 || bounds.bottom - bounds.top < 2) return;
+
+    auto read_int = [](const flutter::EncodableValue& v, int32_t* out) -> bool {
+      if (const auto* i = std::get_if<int32_t>(&v)) {
+        *out = *i;
+        return true;
+      }
+      if (const auto* l = std::get_if<int64_t>(&v)) {
+        *out = static_cast<int32_t>(*l);
+        return true;
+      }
+      if (const auto* d = std::get_if<double>(&v)) {
+        *out = static_cast<int32_t>(*d);
+        return true;
+      }
+      return false;
+    };
+
+    const TouchRect target_bounds{bounds.left, bounds.top, bounds.right, bounds.bottom};
+    std::vector<TouchContactInput> contacts;
+    contacts.reserve(list->size() / 4);
+    bool focus_window = false;
+    POINT focus_point{};
+    for (size_t i = 0; i < list->size(); i += 4) {
+      int32_t id = 0, phase = 0, x16 = 0, y16 = 0;
+      if (!read_int((*list)[i], &id) || !read_int((*list)[i + 1], &phase) ||
+          !read_int((*list)[i + 2], &x16) || !read_int((*list)[i + 3], &y16)) {
+        return;
+      }
+      if (id < 0 || id > static_cast<int32_t>(kMaxTouchId) ||
+          phase < kTouchPhaseDown || phase > kTouchPhaseCancel ||
+          x16 < 0 || x16 > kMaxTouchCoord || y16 < 0 || y16 > kMaxTouchCoord) {
+        return;
+      }
+      const auto [px, py] = MapNormalizedTouchPoint(x16, y16, target_bounds);
+      if (hwnd && !focus_window && phase == kTouchPhaseDown) {
+        focus_window = true;
+        focus_point = POINT{px, py};
+      }
+      contacts.push_back(TouchContactInput{static_cast<uint32_t>(id), phase, px, py, target_bounds});
+    }
+    if (hwnd && focus_window) FocusTargetWindow(hwnd, &focus_point, false);
+    touch_.ApplyFrame(contacts, false);
+  }
+
+  Win32TouchInjector touch_;
   std::set<WORD> keys_;
   std::set<int> buttons_;
 };

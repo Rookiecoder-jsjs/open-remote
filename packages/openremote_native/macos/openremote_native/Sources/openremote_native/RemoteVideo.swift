@@ -64,7 +64,6 @@ final class VideoEncoder {
   private static func limitBurst(_ session: VTCompressionSession, bitrate: Int) {
     let bytes = max(1, bitrate / 64)
     let limit: [NSNumber] = [NSNumber(value: bytes), NSNumber(value: 0.1)]
-    // strategy: H7
     let status = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_DataRateLimits,
                                       value: limit as CFArray)
     if status != noErr {
@@ -75,6 +74,14 @@ final class VideoEncoder {
   private var session: VTCompressionSession?
   private let output: (Data) -> Bool
   private let lock = NSLock()
+  // H7. On an oversized trial IDR, try a coarser sync once. Restore
+  // rate control for deltas, including a refresh of a completely still screen.
+  var firstPictureBudget = 0
+  var refreshStill: (() -> Void)?
+  private var retriedSync = false
+  private var recoveryBudget = 0
+  private var applyMinimumQP = false
+  private var resetMinimumQP = false
   private var needsKeyframe = true
   private var awaitingSync = true
   private var nextPTS: Int64 = 0
@@ -117,7 +124,7 @@ final class VideoEncoder {
         (false, kVTProfileLevel_H264_High_AutoLevel, "H.264 High · VideoToolbox"),
         (false, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel, "H.264 · VideoToolbox"),
       ]
-    if normalAt4K60 || (highRateUHD && !hdr) { attempts.reverse() }
+    if normalAt4K60 || (highRateUHD && !hdr) || (requireHardware && hevc && !hdr && max(width, height) > 3840) { attempts.reverse() }
     // On the CPU, High holds back about 13 frames (220 ms at 60 fps), and
     // Constrained Baseline is refused.
     if software && !hevc { attempts = [(false, kVTProfileLevel_H264_Baseline_AutoLevel, "H.264 · VideoToolbox")] }
@@ -145,7 +152,6 @@ final class VideoEncoder {
       kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder as String: !software
     ]
     if requireHardware { specification[kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder as String] = true }
-    // strategy: H6
     if lowLatency {
       guard #available(macOS 11.3, *) else { return nil }
       specification[kVTVideoEncoderSpecification_EnableLowLatencyRateControl as String] = true
@@ -205,7 +211,22 @@ final class VideoEncoder {
     let force = needsKeyframe
     needsKeyframe = false
     let awaitingInitialSync = awaitingSync
+    let raiseQP = applyMinimumQP, restoreQP = resetMinimumQP
+    applyMinimumQP = false
+    resetMinimumQP = false
+    // H7. A retry after T5 rejection is independent of the initial native
+    // format trial. Restore on the next submission even if this frame drops.
+    let recovery = force && !awaitingSync && recoveryBudget > 0
+    let budget = recovery ? recoveryBudget : firstPictureBudget
+    recoveryBudget = 0
+    if recovery { resetMinimumQP = true }
     lock.unlock()
+    if #available(macOS 13, *), raiseQP || restoreQP || recovery {
+      let density = Double(budget) / Double(width * height)
+      let qp = recovery && density < 0.015 ? 48 : (density < 0.055 ? 46 : 42)
+      _ = VTSessionSetProperty(session, key: kVTCompressionPropertyKey_MinAllowedFrameQP,
+                               value: NSNumber(value: (recovery || raiseQP) ? qp : 0))
+    }
     let options = force ? [kVTEncodeFrameOptionKey_ForceKeyFrame as String: true] as CFDictionary : nil
     let retryForcedFrame = force && awaitingInitialSync
     // Keep the timeline monotonic when a live update changes frame duration.
@@ -281,8 +302,9 @@ final class VideoEncoder {
     lock.unlock()
   }
 
-  func requestKeyframe() {
+  func requestKeyframe(recoveryBytes: Int = 0) {
     lock.lock()
+    if !awaitingSync && (1...3_900_000).contains(recoveryBytes) { recoveryBudget = recoveryBytes }
     needsKeyframe = true
     lock.unlock()
   }
@@ -313,6 +335,14 @@ final class VideoEncoder {
     let sync = attachments?.first?[kCMSampleAttachmentKey_NotSync as String] as? Bool != true
     if retryForcedFrame && !sync { needsKeyframe = true }
     if awaitingSync && !sync { return }
+    if sync, awaitingSync, firstPictureBudget > 0, !retriedSync,
+       CMSampleBufferGetTotalSampleSize(sample) > firstPictureBudget {
+      retriedSync = true
+      applyMinimumQP = true
+      needsKeyframe = true
+      refreshStill?()
+      return
+    }
     guard let data = Self.annexB(sample, hevc: hevc, includeParameterSets: sync) else {
       awaitingSync = true
       needsKeyframe = true
@@ -324,6 +354,11 @@ final class VideoEncoder {
       needsKeyframe = true
       return
     }
+    if awaitingSync && retriedSync {
+      resetMinimumQP = true
+      refreshStill?()
+    }
+    firstPictureBudget = 0
     awaitingSync = false
     if sync, let probe = confirmation, CMSampleBufferGetPresentationTimeStamp(sample) >= probe.from {
       confirmation = nil

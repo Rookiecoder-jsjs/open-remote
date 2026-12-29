@@ -266,6 +266,7 @@ type Message struct {
 	GatherMs          *int64             `json:"gatherMs,omitempty"`
 	RelayMs           *int64             `json:"relayMs,omitempty"`
 	Resident          bool               `json:"resident,omitempty"`
+	TakeoverApproval  bool               `json:"takeoverApproval,omitempty"`
 	ReplacePresence   bool               `json:"replacePresence,omitempty"`
 	LANBusySupported  bool               `json:"lanBusySupported,omitempty"`
 	LANBusy           bool               `json:"lanBusy,omitempty"`

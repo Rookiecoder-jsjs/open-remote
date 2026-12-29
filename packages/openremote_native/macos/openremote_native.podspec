@@ -19,7 +19,7 @@ Native window materials (Liquid Glass, vibrancy, Mica) and the iOS 26 tab bar fo
   s.author           = 'pepedd864'
 
   s.source           = { :path => '.' }
-  s.source_files = 'openremote_native/Sources/openremote_native/**/*'
+  s.source_files = 'openremote_native/Sources/openremote_native/**/*', 'openremote_native/Sources/PairingIPC/**/*.{h,m}'
 
   # If your plugin requires a privacy manifest, for example if it collects user
   # data, update the PrivacyInfo.xcprivacy file to describe your plugin's

@@ -13,7 +13,8 @@ import 'http_client_io.dart';
 /// `/api/account/presence` that registers the device and stays open (the
 /// server pings it). Reconnects with backoff until [close].
 class PresenceConnection {
-  PresenceConnection._(this._origin, this._token, this._device, this._isPrivateHost, this._proxy, this._onState, this._onDevicesChanged, this._onListApps, this._onDeviceTool, this._onDisplayInvite, this._displayReady, this._refreshDevice, this._onDeviceUpdate, this._onNotificationsChanged, {bool replacing = false}) : _registered = replacing {
+  PresenceConnection._(this._origin, this._token, this._device, this._isPrivateHost, this._proxy, this._onState, this._onDevicesChanged, this._onListApps, this._onDeviceTool, this._onDisplayInvite, this._displayReady, this._refreshDevice, this._onDeviceUpdate, this._onNotificationsChanged,
+      this._onTakeover, this._onTakeoverEnded, {bool replacing = false}) : _registered = replacing {
     unawaited(_run());
   }
 
@@ -28,6 +29,9 @@ class PresenceConnection {
   final void Function(Object? tool)? _onDeviceTool;
   final void Function(Object? update)? _onDeviceUpdate;
   final void Function()? _onNotificationsChanged;
+  final Future<String> Function(String, String, String, String)? _onTakeover;
+  final void Function(String)? _onTakeoverEnded;
+  String? _takeover;
   final Future<Map<String, Object>> Function()? _refreshDevice;
   final void Function(Object? invite)? _onDisplayInvite;
   bool _displayReady;
@@ -42,6 +46,7 @@ class PresenceConnection {
     return PresenceConnection._(_origin, _token, _device, _isPrivateHost, _proxy,
         _onState, _onDevicesChanged, _onListApps, _onDeviceTool, _onDisplayInvite,
         _displayReady, _refreshDevice, _onDeviceUpdate, _onNotificationsChanged,
+        _onTakeover, _onTakeoverEnded,
         replacing: true).._lanBusy = _lanBusy;
   }
 
@@ -65,6 +70,7 @@ class PresenceConnection {
         _socket = socket;
         socket.pingInterval = const Duration(seconds: 5);
         socket.add(jsonEncode({'kind': 'register', 'device': device,
+          if (_onTakeover != null) 'takeoverApproval': true,
           if (_registered) 'replacePresence': true,
         }));
         _registered = true;
@@ -86,6 +92,15 @@ class PresenceConnection {
               if (ready && !_closed && id is String) _onListApps?.call(id);
             case 'device-tool':
               if (ready && !_closed) _onDeviceTool?.call(m['tool']);
+            case 'takeover-request':
+              final id = m['requestId'], mode = m['mode'];
+              if (ready && _onTakeover != null && _takeover == null &&
+                  id is String && RegExp(r'^[0-9a-f]{32}$').hasMatch(id) &&
+                  mode is String && (mode == 'view' || mode == 'control')) {
+                unawaited(_askTakeover(socket, id, mode, m['requester']));
+              }
+            case 'takeover-ended':
+              if (_takeover == m['requestId']) _cancelTakeover();
             case 'device-update':
               if (ready && !_closed) _onDeviceUpdate?.call(m['update']);
             case 'display-invite':
@@ -100,6 +115,7 @@ class PresenceConnection {
         // Server down, signed out elsewhere, or the device still registered
         // from a previous connection: try again later.
       }
+      _cancelTakeover();
       if (ready && !_closed) _onState?.call(false);
       _socket = null;
       _displaySupported = false;
@@ -109,6 +125,30 @@ class PresenceConnection {
       delay = delay * 2 > const Duration(seconds: 30) ? const Duration(seconds: 30) : delay * 2;
     }
     http.close(force: true);
+  }
+
+  void _cancelTakeover() {
+    final id = _takeover;
+    _takeover = null;
+    if (id != null) _onTakeoverEnded?.call(id);
+  }
+
+  Future<void> _askTakeover(WebSocket socket, String id, String mode, Object? requester) async {
+    _takeover = id;
+    var answer = 'deny';
+    try {
+      final from = requester is Map ? requester : const {};
+      final decision = await _onTakeover!(id, mode, from['name'] as String? ?? '',
+          from['platform'] as String? ?? '');
+      if (decision == 'view' || decision == mode) answer = decision;
+    } catch (_) {
+      // A failed confirmation must leave the active desktop in place.
+    }
+    if (_closed || _socket != socket || _takeover != id) return;
+    _takeover = null;
+    if (socket.readyState == WebSocket.open) {
+      socket.add(jsonEncode({'kind': 'takeover-answer', 'requestId': id, 'mode': answer}));
+    }
   }
 
   void setLanBusy(bool busy) {
@@ -138,6 +178,7 @@ class PresenceConnection {
 
   void close() {
     _closed = true;
+    _cancelTakeover();
     unawaited(_socket?.close());
   }
 }
@@ -145,5 +186,6 @@ class PresenceConnection {
 PresenceConnection? openPresence(Uri origin, String token, Map<String, Object> device,
         bool Function(String host) isPrivateHost, ProxySettings proxy, void Function(bool online)? onState, void Function()? onDevicesChanged, void Function(String requestId)? onListApps,
         void Function(Object? tool)? onDeviceTool, void Function(Object? invite)? onDisplayInvite, bool displayReady,
-        Future<Map<String, Object>> Function()? refreshDevice, [void Function(Object?)? onDeviceUpdate, void Function()? onNotificationsChanged]) =>
-    PresenceConnection._(origin, token, device, isPrivateHost, proxy, onState, onDevicesChanged, onListApps, onDeviceTool, onDisplayInvite, displayReady, refreshDevice, onDeviceUpdate, onNotificationsChanged);
+        Future<Map<String, Object>> Function()? refreshDevice, [void Function(Object?)? onDeviceUpdate, void Function()? onNotificationsChanged,
+        Future<String> Function(String, String, String, String)? onTakeover, void Function(String)? onTakeoverEnded]) =>
+    PresenceConnection._(origin, token, device, isPrivateHost, proxy, onState, onDevicesChanged, onListApps, onDeviceTool, onDisplayInvite, displayReady, refreshDevice, onDeviceUpdate, onNotificationsChanged, onTakeover, onTakeoverEnded);

@@ -5,3 +5,4 @@
 !cmd/**
 !internal
 !internal/**
+!apps/openremote/pubspec.yaml

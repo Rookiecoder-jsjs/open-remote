@@ -20,7 +20,7 @@ extension SCStreamConfiguration {
   }
 }
 
-/// Screen (and optionally system sound) capture → H.264 / Opus.
+/// Captures video only. Starting system audio must never gate the first picture.
 @available(macOS 12.3, *)
 final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
   static let maximumBitrate = 500_000_000
@@ -39,10 +39,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
   /// Re-encodes of a still picture (lets the encoder sharpen it); after
   /// that nothing is sent until the screen changes.
   private static let settleFrames = 6
-  private var audio: OpusEncoder?
   private let videoWork = CaptureWork(DispatchQueue(label: "org.openremote.app.screen", qos: .userInteractive))
   private var videoQueue: DispatchQueue { videoWork.queue }
-  private let audioQueue = DispatchQueue(label: "org.openremote.app.audio", qos: .userInitiated)
   private var reportFrameAverages: ((Double?, Double?, Double?, Int, Int) -> Void)?
   // Read and updated only by the SCK callback after capture starts.
   private var nextFrameStats = DispatchTime.distantFuture
@@ -82,7 +80,7 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
 
   /// Windows left out of the picture (the privacy screen's covers).
   var excludedWindows: () -> [CGWindowID] = { [] }
-  private var target: SCDisplay?
+  private(set) var target: SCDisplay?
 
   private func filter(_ display: SCDisplay, _ content: SCShareableContent) -> SCContentFilter {
     let excluded = Set(excludedWindows())
@@ -109,11 +107,12 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
   /// Captures the main display scaled to fit [limitWidth]×[limitHeight].
   @MainActor
   func start(
-    codec: String, software: Bool = false, audio withAudio: Bool,
+    codec: String, software: Bool = false,
     limitWidth: Int, limitHeight: Int, fps: Int, bitrate: Int,
     display requestedDisplay: CGDirectDisplayID? = nil, holdVideo: Bool = false,
     initialContent: SCShareableContent? = nil,
-    video: @escaping (Data) -> Bool, sound: @escaping (Data) -> Void,
+    nativePixels: Bool = false, keyBudget: Int = 0,
+    video: @escaping (Data) -> Bool,
     reportFrameAverages: @escaping (Double?, Double?, Double?, Int, Int) -> Void
   ) async throws {
     let virtual = VirtualDisplay.shared
@@ -164,7 +163,8 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     guard let target else { throw RemoteMediaError.noDisplay }
     self.target = target
-    let (width, height) = fittedSize(target, limitWidth: limitWidth, limitHeight: limitHeight)
+    // H3. A manual native stream uses backing pixels even at 2x.
+    let (width, height) = fittedSize(target, limitWidth: limitWidth, limitHeight: limitHeight, nativePixels: nativePixels)
     let refresh = Self.displayRefresh(target.displayID)
     let fps = min(fps, refresh ?? fps)
     self.holdVideo = holdVideo
@@ -190,10 +190,19 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     softwareEncoder = software
     do {
       encoder = try VideoEncoder(codec: codec, width: width, height: height, fps: fps, bitrate: bitrate,
-                                 software: software, output: video)
+                                 requireHardware: nativePixels, software: software, output: video)
     } catch where software {
       softwareEncoder = false
       encoder = try VideoEncoder(codec: codec, width: width, height: height, fps: fps, bitrate: bitrate, output: video)
+    }
+    if nativePixels, let encoder {
+      encoder.firstPictureBudget = keyBudget
+      encoder.refreshStill = { [weak self, weak encoder] in
+        self?.videoWork.async { [weak self, weak encoder] in
+          guard let self, let encoder, self.encoder === encoder, !self.videoPaused, let image = self.lastImage else { return }
+          self.encode(image)
+        }
+      }
     }
     encoderName = encoder?.name ?? encoderName
     frameInterval = .microseconds(1_000_000 / max(fps, 1))
@@ -204,25 +213,12 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     // At the display's full refresh rate, let WindowServer pace delivery (.zero)
     // and use an explicit interval only when throttling below display refresh.
     config.minimumFrameInterval = Self.minimumInterval(fps: fps, refresh: refresh)
-    // strategy: H3
     config.queueDepth = 3
     config.showsCursor = showsCursor
     self.config = config
-    var captureAudio = false
-    if #available(macOS 13.0, *), withAudio {
-      audio = try OpusEncoder(output: sound)
-      config.capturesAudio = true
-      config.excludesCurrentProcessAudio = true
-      config.sampleRate = 48_000
-      config.channelCount = 2
-      captureAudio = true
-    }
     let capture = SCStream(filter: filter(target, content), configuration: config, delegate: self)
     stream = capture
     try capture.addStreamOutput(self, type: .screen, sampleHandlerQueue: videoQueue)
-    if #available(macOS 13.0, *), captureAudio {
-      try capture.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
-    }
     self.reportFrameAverages = reportFrameAverages
     statsWindowStart = .now()
     completeFrames = 0
@@ -268,14 +264,19 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
   }
 
-  private func fittedSize(_ target: SCDisplay, limitWidth: Int, limitHeight: Int) -> (Int, Int) {
+  private func fittedSize(_ target: SCDisplay, limitWidth: Int, limitHeight: Int, nativePixels: Bool = false) -> (Int, Int) {
     let mode = VirtualDisplay.shared.extent(target.displayID)
     // Native pixels (Retina), not points. The original-size preset on a
     // managed virtual screen follows its logical desktop.
     let nativeWidth = max(target.width, mode?.pixelWidth ?? 0)
     let nativeHeight = max(target.height, mode?.pixelHeight ?? 0)
     let original = (limitWidth, limitHeight) == (7680, 4320) || (limitWidth, limitHeight) == (4320, 7680)
-    let follow = original && VirtualDisplay.shared.contains(target.displayID)
+    if nativePixels, limitWidth <= nativeWidth, limitHeight <= nativeHeight,
+       abs(limitWidth * nativeHeight - limitHeight * nativeWidth) < 2 * max(nativeWidth, nativeHeight) {
+      // The negotiated short edge is already rounded down to an even number.
+      return (limitWidth, limitHeight)
+    }
+    let follow = !nativePixels && original && VirtualDisplay.shared.contains(target.displayID)
     return Self.fit(nativeWidth, nativeHeight,
                     limitWidth: follow ? min(limitWidth, mode?.width ?? nativeWidth) : limitWidth,
                     limitHeight: follow ? min(limitHeight, mode?.height ?? nativeHeight) : limitHeight)
@@ -321,12 +322,6 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     next.destinationRect = current.destinationRect
     next.scalesToFit = current.scalesToFit
     next.showsCursor = showsCursor
-    if #available(macOS 13.0, *) {
-      next.capturesAudio = current.capturesAudio
-      next.excludesCurrentProcessAudio = current.excludesCurrentProcessAudio
-      next.sampleRate = current.sampleRate
-      next.channelCount = current.channelCount
-    }
     if #available(macOS 15.0, *) { next.captureDynamicRange = current.captureDynamicRange }
     return next
   }
@@ -489,10 +484,10 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
     videoWork.async { [weak self] in self?.freshPicture = (after, ready) }
   }
 
-  func requestKeyframe() {
+  func requestKeyframe(recoveryBytes: Int = 0) {
     videoWork.async { [weak self] in
       guard let self else { return }
-      self.encoder?.requestKeyframe()
+      self.encoder?.requestKeyframe(recoveryBytes: recoveryBytes)
       // A still screen sends nothing, so answer with the last picture now.
       if !self.videoPaused, let image = self.lastImage, (self.hdrConverter != nil || DispatchTime.now() > self.lastFresh + self.frameInterval) {
         self.encode(image)
@@ -593,12 +588,11 @@ final class ScreenStreamer: NSObject, SCStreamOutput, SCStreamDelegate {
           reportFrameStatsIfDue(lastFresh)
         }
       } else if !videoPaused, raw == SCFrameStatus.idle.rawValue, settled < Self.settleFrames, let image = lastImage {
-        // strategy: H4
         settled += 1
         if hdrConverter == nil { encode(image) }
       }
     default:
-      audio?.consume(sample)
+      break
     }
   }
 }

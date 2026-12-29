@@ -8,6 +8,98 @@ import 'package:material_ui/material_ui.dart';
 import 'package:openremote_ui/openremote_ui.dart';
 
 void main() {
+  testWidgets('blur follows the painted capsule and subpixel motion', (
+    tester,
+  ) async {
+    final history = <List<ORBlurPanel>>[];
+    final blur = ORNativeBlurController(onPanels: history.add)..active = true;
+    addTearDown(blur.dispose);
+    final pill = RepaintBoundary(
+      child: ORNativeBlurRegion(
+        borderRadius: BorderRadius.circular(ORRadius.pill),
+        inset: const EdgeInsets.only(top: 8),
+        child: const SizedBox(width: 120, height: 40),
+      ),
+    );
+    Future<void> draw(double dx) => tester.pumpWidget(
+      ORNativeBlurScope(
+        controller: blur,
+        child: Align(
+          alignment: Alignment.topLeft,
+          child: Transform.translate(
+            offset: Offset(dx, 10),
+            child: Transform.scale(
+              alignment: Alignment.topLeft,
+              scale: 0.75,
+              child: pill,
+            ),
+          ),
+        ),
+      ),
+    );
+
+    await draw(10);
+    final panel = history.single.single;
+    expect(panel.rect, const Rect.fromLTWH(10, 16, 90, 24));
+    for (final key in [
+      'radius',
+      'radiusTL',
+      'radiusTR',
+      'radiusBR',
+      'radiusBL',
+    ]) {
+      expect(panel.toMap()[key], closeTo(12, 0.001));
+    }
+    await draw(10.2);
+    expect(history.last.single.rect.left, closeTo(10.2, 0.001));
+    await draw(10.2);
+    expect(history, hasLength(2));
+  });
+
+  testWidgets('a sliding panel stops at the dock and clears when clipped', (
+    tester,
+  ) async {
+    final history = <List<ORBlurPanel>>[];
+    final blur = ORNativeBlurController(onPanels: history.add)..active = true;
+    addTearDown(blur.dispose);
+    final panel = RepaintBoundary(
+      child: ORNativeBlurRegion(
+        borderRadius: BorderRadius.circular(28),
+        child: const SizedBox(width: 300, height: 400),
+      ),
+    );
+    Future<void> draw(Offset slide) => tester.pumpWidget(
+      ORNativeBlurScope(
+        controller: blur,
+        child: Align(
+          alignment: Alignment.topLeft,
+          child: ClipRect(
+            child: FractionalTranslation(translation: slide, child: panel),
+          ),
+        ),
+      ),
+    );
+
+    await draw(Offset.zero);
+    expect(history.single.single.topRight, 28);
+    await draw(const Offset(.5, 0));
+    final side = history.last.single;
+    expect(side.rect, const Rect.fromLTWH(150, 0, 150, 400));
+    expect(
+      [side.topLeft, side.topRight, side.bottomRight, side.bottomLeft],
+      [28, 0, 0, 28],
+    );
+    await draw(const Offset(0, .25));
+    final sheet = history.last.single;
+    expect(sheet.rect, const Rect.fromLTWH(0, 100, 300, 300));
+    expect(
+      [sheet.topLeft, sheet.topRight, sheet.bottomRight, sheet.bottomLeft],
+      [28, 28, 0, 0],
+    );
+    await draw(const Offset(1.05, 0));
+    expect(history.last, isEmpty);
+  });
+
   testWidgets('ORNativeBlurScope tracks elevated menus and popovers and clears on close', (
     tester,
   ) async {

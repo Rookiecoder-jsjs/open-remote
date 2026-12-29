@@ -14,9 +14,20 @@ import 'package:openremote_native/openremote_native.dart';
 import 'package:openremote_ui/openremote_ui.dart';
 
 import '../../keyboard.dart';
+import '../../native_touch.dart';
 import '../../remote_keys.dart';
+import 'pointer_lock_session.dart';
 import 'session_ipc_protocol.dart';
 import 'session_hint.dart';
+import 'stats_contrast.dart';
+
+const _viewportMouseButtons = [
+  (kPrimaryButton, 0),
+  (kMiddleMouseButton, 1),
+  (kSecondaryButton, 2),
+  (kBackMouseButton, 3),
+  (kForwardMouseButton, 4),
+];
 
 typedef StreamInputSender = void Function(String token, Map<String, Object?> input);
 
@@ -40,6 +51,8 @@ class SessionViewportCanvas extends StatefulWidget {
     this.nativeViewOverride,
     this.inputSenderOverride,
     this.fullScreen = false,
+    this.pointerLockBlocked = false,
+    this.pointerLockBannerKey,
   });
 
   final SessionSharedState shared;
@@ -51,6 +64,8 @@ class SessionViewportCanvas extends StatefulWidget {
   final Widget? nativeViewOverride;
   final StreamInputSender? inputSenderOverride;
   final bool fullScreen;
+  final bool pointerLockBlocked;
+  final GlobalKey? pointerLockBannerKey;
 
   @override
   State<SessionViewportCanvas> createState() => SessionViewportCanvasState();
@@ -72,13 +87,31 @@ class SessionViewportCanvasState extends State<SessionViewportCanvas>
     hostOs: widget.shared.remotePlatform,
   );
 
+  final _area = GlobalKey();
+  late final PointerLockSession _pointerLock = PointerLockSession(
+    onStateChanged: () {
+      if (mounted) setState(() {});
+    },
+    onMoveRelative: (dx, dy) {
+      if (_canControl) _sendInput({'kind': 'move-relative', 'dx': dx, 'dy': dy});
+    },
+    onTransition: _onPointerLockTransition,
+  );
+  Timer? _pointerLockNoticeTimer;
+  PointerLockNotice? _pointerLockNotice;
+  bool _routeCurrent = true;
   int _buttons = 0;
+  late final NativeTouchController _nativeTouch = NativeTouchController(
+    onSend: _sendInput,
+  );
   Offset _last = Offset.zero;
   Size _box = Size.zero;
   double _dpr = 1.0;
   bool _pointerInside = false;
   (int, int, double)? _lastReportedMetrics;
   DateTime _suppressMetricsUntil = DateTime.fromMillisecondsSinceEpoch(0);
+
+  bool get pointerLocked => _pointerLock.locked;
 
   String? get _token => widget.viewport.streamToken;
   bool get _canControl =>
@@ -88,12 +121,164 @@ class SessionViewportCanvasState extends State<SessionViewportCanvas>
       _token != null &&
       _token!.isNotEmpty;
 
+  bool get _viewportBlocked =>
+      widget.pointerLockBlocked ||
+      !_routeCurrent ||
+      (widget.viewport.kind == ViewportKind.appWindow &&
+          (widget.viewport.minimized || widget.viewport.secureDesktop));
+
+  bool get _canLockPointer =>
+      mounted &&
+      _pointerLock.supported &&
+      !widget.shared.localCursor &&
+      _canControl &&
+      !_viewportBlocked &&
+      (WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed) ==
+          AppLifecycleState.resumed;
+
+  bool get _nativeTouchActive =>
+      defaultTargetPlatform == TargetPlatform.windows &&
+      widget.shared.nativeTouch &&
+      widget.shared.hostNativeTouch &&
+      _canControl &&
+      !_viewportBlocked &&
+      (WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed) ==
+          AppLifecycleState.resumed;
+
+  void _syncNativeTouchGuard() {
+    if (!_nativeTouchActive && _nativeTouch.hasActive) {
+      _nativeTouch.cancelAll();
+    }
+  }
+
+  int? _currentViewId() => View.maybeOf(context)?.viewId;
+
+  Rect? _pointerLockRect() {
+    final box = _area.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize || box.size.isEmpty) return null;
+    final origin = box.localToGlobal(Offset.zero);
+    return origin & box.size;
+  }
+
+  String _pointerLockShortcutLabel() {
+    if (widget.shared.pointerLockShortcut.isNotEmpty) {
+      return widget.shared.pointerLockShortcut;
+    }
+    final mac = defaultTargetPlatform == TargetPlatform.macOS;
+    final combo =
+        _keyboard.local[LocalShortcut.togglePointerLock] ??
+        LocalShortcut.togglePointerLock.byDefault;
+    return combo.caps(mac: mac).join(mac ? '' : '+');
+  }
+
+  void _showPointerLockNotice(PointerLockNotice notice) {
+    _pointerLockNoticeTimer?.cancel();
+    setState(() => _pointerLockNotice = notice);
+    _pointerLockNoticeTimer = Timer(const Duration(milliseconds: 2600), () {
+      if (mounted) setState(() => _pointerLockNotice = null);
+    });
+  }
+
+  void _clearPointerLockNotice() {
+    _pointerLockNoticeTimer?.cancel();
+    _pointerLockNoticeTimer = null;
+    if (_pointerLockNotice != null && mounted) {
+      setState(() => _pointerLockNotice = null);
+    }
+  }
+
+  void _releasePointerButtons() {
+    if (_buttons == 0) return;
+    final held = _buttons;
+    _buttons = 0;
+    if (!_canControl) return;
+    for (final (flag, button) in _viewportMouseButtons) {
+      if (held & flag != 0) {
+        _sendInput({
+          'kind': 'click',
+          'x': 0.0,
+          'y': 0.0,
+          'atPointer': true,
+          'button': button,
+          'down': false,
+        });
+      }
+    }
+  }
+
+  void _onPointerLockTransition(bool locked, PointerLockReason reason) {
+    if (!mounted) return;
+    if (locked) {
+      _showPointerLockNotice(PointerLockNotice.locked);
+    } else {
+      _releasePointerButtons();
+      if (reason == PointerLockReason.manual) {
+        _showPointerLockNotice(PointerLockNotice.unlocked);
+      } else {
+        _clearPointerLockNotice();
+      }
+    }
+  }
+
+  void _syncPointerLockGuard() {
+    if (!_pointerLock.locked && !_pointerLock.pending) return;
+    if (widget.shared.localCursor) {
+      _pointerLock.unlock(reason: PointerLockReason.modeChanged);
+    } else if (widget.shared.viewOnly) {
+      _pointerLock.unlock(reason: PointerLockReason.viewOnly);
+    } else if (!_canControl) {
+      _pointerLock.unlock(reason: PointerLockReason.disconnected);
+    } else if (_viewportBlocked) {
+      _pointerLock.unlock(reason: PointerLockReason.overlay);
+    }
+  }
+
+  Future<bool> _acquirePointerLock({int swallowButtons = 0}) {
+    if (!_canLockPointer) return Future.value(false);
+    return _pointerLock.lock(
+      viewId: _currentViewId(),
+      rect: _pointerLockRect(),
+      swallowButtons: swallowButtons,
+    );
+  }
+
+  void _togglePointerLock() {
+    if (!_pointerLock.supported || widget.shared.localCursor) return;
+    if (_pointerLock.locked || _pointerLock.pending) {
+      _pointerLock.unlock(reason: PointerLockReason.manual);
+    } else if (_canLockPointer) {
+      if (!_focus.hasFocus) _focus.requestFocus();
+      unawaited(_acquirePointerLock());
+    }
+  }
+
+  int _hardwareMods() {
+    final k = HardwareKeyboard.instance;
+    return (k.isControlPressed ? KeyMods.ctrl : 0) |
+        (k.isAltPressed ? KeyMods.alt : 0) |
+        (k.isShiftPressed ? KeyMods.shift : 0) |
+        (k.isMetaPressed ? KeyMods.meta : 0);
+  }
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     if (_ownsKeyboard) unawaited(_keyboard.load());
     _focus.addListener(_onFocusChanged);
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final isCurrent = ModalRoute.of(context)?.isCurrent ?? true;
+    if (isCurrent != _routeCurrent) {
+      _routeCurrent = isCurrent;
+      if (!_routeCurrent) {
+        _pointerLock.unlock(reason: PointerLockReason.overlay);
+        _nativeTouch.cancelAll();
+      }
+    }
   }
 
   @override
@@ -107,24 +292,49 @@ class SessionViewportCanvasState extends State<SessionViewportCanvas>
         }
       }
       _lastReportedMetrics = null;
+      _nativeTouch.cancelAll();
       _syncCursorActive();
+    } else if (oldWidget.viewport.epoch != widget.viewport.epoch ||
+        oldWidget.viewport.displayId != widget.viewport.displayId ||
+        oldWidget.viewport.windowId != widget.viewport.windowId) {
+      _nativeTouch.cancelAll();
     } else if (oldWidget.shared.localCursor != widget.shared.localCursor ||
         oldWidget.shared.canControl != widget.shared.canControl ||
         oldWidget.shared.viewOnly != widget.shared.viewOnly) {
       _syncCursorActive();
     }
+    if (oldWidget.shared.localCursor != widget.shared.localCursor) {
+      if (widget.shared.localCursor) {
+        _pointerLock.unlock(reason: PointerLockReason.modeChanged);
+        _pointerLock.clearManualUnlock();
+        _clearPointerLockNotice();
+      } else {
+        _pointerLock.clearManualUnlock();
+        if (_canLockPointer) {
+          _showPointerLockNotice(PointerLockNotice.ready);
+        }
+      }
+    }
+    _syncPointerLockGuard();
+    _syncNativeTouchGuard();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state != AppLifecycleState.resumed) _releaseKeys();
+    if (state != AppLifecycleState.resumed) {
+      _pointerLock.unlock(reason: PointerLockReason.focusLost);
+      _releaseKeys();
+    }
   }
 
   @override
   void dispose() {
+    _pointerLockNoticeTimer?.cancel();
+    _pointerLock.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _focus.removeListener(_onFocusChanged);
     _releaseKeys();
+    _nativeTouch.dispose();
     if (_pointerInside && widget.inputSenderOverride == null) {
       final token = _token;
       if (token != null && token.isNotEmpty) {
@@ -149,7 +359,10 @@ class SessionViewportCanvasState extends State<SessionViewportCanvas>
   }
 
   void _onFocusChanged() {
-    if (!_focus.hasFocus) _releaseKeys();
+    if (!_focus.hasFocus) {
+      _pointerLock.unlock(reason: PointerLockReason.focusLost);
+      _releaseKeys();
+    }
   }
 
   void _sendInput(Map<String, Object?> payload) {
@@ -162,6 +375,8 @@ class SessionViewportCanvasState extends State<SessionViewportCanvas>
   void _releaseKeys() {
     _keys.reset();
     _buttons = 0;
+    _pointerLock.clearSwallowedButtons();
+    _nativeTouch.cancelAll();
     final token = _token;
     if (token != null && token.isNotEmpty && widget.shared.canControl) {
       _sendInput(const {'kind': 'release'});
@@ -217,9 +432,112 @@ class SessionViewportCanvasState extends State<SessionViewportCanvas>
     return (x, y);
   }
 
+  void _handleViewportTouch(PointerEvent e) {
+    if (e is PointerHoverEvent) return;
+    if (e is PointerDownEvent) {
+      if (!_nativeTouchActive) {
+        _nativeTouch.cancelAll();
+        return;
+      }
+      final rect = _pictureRect(_box, _dpr);
+      if (rect.isEmpty || !rect.contains(e.localPosition)) return;
+      final pos = _normalized(e.localPosition);
+      if (pos == null) return;
+      if (_pointerLock.locked || _pointerLock.pending) {
+        _pointerLock.unlock(reason: PointerLockReason.modeChanged);
+      }
+      if (!_focus.hasFocus) _focus.requestFocus();
+      if (widget.viewport.kind == ViewportKind.appWindow) {
+        widget.onAppWindowFocus?.call();
+      }
+      _nativeTouch.handleDown(
+        pointer: e.pointer,
+        normalized: Offset(pos.$1, pos.$2),
+      );
+      return;
+    }
+    if (!_nativeTouch.tracksPointer(e.pointer)) return;
+    if (!_nativeTouchActive) {
+      _nativeTouch.cancelAll();
+      return;
+    }
+    final pos = _normalized(e.localPosition);
+    if (pos == null) return;
+    final pt = Offset(pos.$1, pos.$2);
+    if (e is PointerMoveEvent) {
+      _nativeTouch.handleMove(pointer: e.pointer, normalized: pt);
+    } else if (e is PointerUpEvent || e is PointerCancelEvent) {
+      _nativeTouch.handleUp(
+        pointer: e.pointer,
+        normalized: pt,
+        cancel: e is PointerCancelEvent,
+      );
+    }
+  }
+
   void _onPointer(PointerEvent e) {
+    if (e.kind == PointerDeviceKind.touch &&
+        (_nativeTouchActive || _nativeTouch.tracksPointer(e.pointer))) {
+      _handleViewportTouch(e);
+      return;
+    }
     if (!_canControl) return;
     _last = e.localPosition;
+    if (!widget.shared.localCursor && _pointerLock.supported) {
+      final now = e is PointerUpEvent || e is PointerCancelEvent ? 0 : e.buttons;
+      if (!_pointerLock.locked) {
+        if (e is PointerDownEvent) {
+          if (_canLockPointer && !_pointerLock.pending) {
+            if (!_focus.hasFocus) _focus.requestFocus();
+            if (widget.viewport.kind == ViewportKind.appWindow) {
+              widget.onAppWindowFocus?.call();
+            }
+            unawaited(_acquirePointerLock(swallowButtons: e.buttons));
+          }
+          return;
+        }
+        if (e is PointerUpEvent || e is PointerCancelEvent) {
+          for (final (flag, button) in _viewportMouseButtons) {
+            if (_pointerLock.consumeSwallowedButton(flag, down: false)) continue;
+            if (_buttons & flag != 0) {
+              _sendInput({
+                'kind': 'click',
+                'x': 0.0,
+                'y': 0.0,
+                'atPointer': true,
+                'button': button,
+                'down': false,
+              });
+              _buttons &= ~flag;
+            }
+          }
+        }
+        return;
+      }
+      if (e is PointerDownEvent) {
+        if (!_focus.hasFocus) _focus.requestFocus();
+        if (widget.viewport.kind == ViewportKind.appWindow) {
+          widget.onAppWindowFocus?.call();
+        }
+      }
+      final changed = now ^ _buttons;
+      for (final (flag, button) in _viewportMouseButtons) {
+        final down = now & flag != 0;
+        if (_pointerLock.consumeSwallowedButton(flag, down: down)) continue;
+        if (changed & flag == 0) continue;
+        if (down && e is! PointerDownEvent) continue;
+        _sendInput({
+          'kind': 'click',
+          'x': 0.0,
+          'y': 0.0,
+          'atPointer': true,
+          'button': button,
+          'down': down,
+        });
+        _buttons ^= flag;
+      }
+      return;
+    }
     if (e is PointerDownEvent) {
       if (!_focus.hasFocus) _focus.requestFocus();
       if (widget.viewport.kind == ViewportKind.appWindow) {
@@ -234,11 +552,7 @@ class SessionViewportCanvasState extends State<SessionViewportCanvas>
     }
     final now = e is PointerUpEvent || e is PointerCancelEvent ? 0 : e.buttons;
     final changed = now ^ _buttons;
-    for (final (flag, button) in const [
-      (kPrimaryButton, 0),
-      (kMiddleMouseButton, 1),
-      (kSecondaryButton, 2),
-    ]) {
+    for (final (flag, button) in _viewportMouseButtons) {
       if (changed & flag == 0) continue;
       final down = now & flag != 0;
       if (down && e is! PointerDownEvent) continue;
@@ -272,6 +586,18 @@ class SessionViewportCanvasState extends State<SessionViewportCanvas>
 
   void _sendWheel(Offset point, int dx, int dy) {
     if (dx == 0 && dy == 0) return;
+    if (!widget.shared.localCursor && _pointerLock.supported) {
+      if (!_pointerLock.locked) return;
+      _sendInput({
+        'kind': 'wheel',
+        'x': 0.0,
+        'y': 0.0,
+        'atPointer': true,
+        'dx': dx.clamp(-1200, 1200),
+        'dy': dy.clamp(-1200, 1200),
+      });
+      return;
+    }
     final pos = _normalized(point);
     if (pos == null) return;
     _sendInput({
@@ -299,9 +625,14 @@ class SessionViewportCanvasState extends State<SessionViewportCanvas>
       down: e is! KeyUpEvent,
       repeat: e is KeyRepeatEvent,
       passthrough: false,
+      systemMods: _hardwareMods(),
     );
     switch (action) {
       case RunLocal(:final shortcut):
+        if (shortcut == LocalShortcut.togglePointerLock) {
+          _togglePointerLock();
+          return KeyEventResult.handled;
+        }
         widget.onLocalShortcut?.call(shortcut);
         return KeyEventResult.handled;
       case DropKey():
@@ -345,12 +676,15 @@ class SessionViewportCanvasState extends State<SessionViewportCanvas>
       );
     }
     if (!kIsWeb && defaultTargetPlatform == TargetPlatform.macOS) {
-      return AppKitView(
-        key: ValueKey(token),
-        viewType: 'openremote_native/native-video',
-        creationParams: <String, Object>{'streamToken': token},
-        creationParamsCodec: const StandardMessageCodec(),
-        hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+      return StatsNativeVideo(
+        id: token,
+        child: AppKitView(
+          key: ValueKey(token),
+          viewType: 'openremote_native/native-video',
+          creationParams: <String, Object>{'streamToken': token},
+          creationParamsCodec: const StandardMessageCodec(),
+          hitTestBehavior: PlatformViewHitTestBehavior.transparent,
+        ),
       );
     }
     return const ColoredBox(color: Colors.black);
@@ -387,12 +721,23 @@ class SessionViewportCanvasState extends State<SessionViewportCanvas>
         _dpr = dpr;
         _maybeReportMetrics(box, dpr);
         final rect = _pictureRect(box, dpr);
+        if (_pointerLock.locked) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted || !_pointerLock.locked) return;
+            final lockRect = _pointerLockRect();
+            if (lockRect != null) {
+              _pointerLock.updateRect(viewId: _currentViewId(), rect: lockRect);
+            }
+          });
+        }
         return Focus(
           focusNode: _focus,
           autofocus: true,
           onKeyEvent: _onKeyEvent,
           child: MouseRegion(
-            cursor: _canControl && !widget.shared.localCursor
+            cursor: _canControl &&
+                    !widget.shared.localCursor &&
+                    !_pointerLock.supported
                 ? SystemMouseCursors.none
                 : MouseCursor.defer,
             onEnter: (_) {
@@ -413,6 +758,7 @@ class SessionViewportCanvasState extends State<SessionViewportCanvas>
               onPointerSignal: _onPointerSignal,
               onPointerPanZoomUpdate: _onPanZoom,
               child: ColoredBox(
+                key: _area,
                 color: Colors.black,
                 child: Stack(
                   fit: StackFit.expand,
@@ -421,6 +767,12 @@ class SessionViewportCanvasState extends State<SessionViewportCanvas>
                       Positioned.fromRect(
                         rect: rect,
                         child: _buildSurface(token),
+                      ),
+                    if (_pointerLockNotice case final notice?)
+                      PointerLockBanner(
+                        notice: notice,
+                        shortcut: _pointerLockShortcutLabel(),
+                        cardKey: widget.pointerLockBannerKey,
                       ),
                     ?overlay,
                   ],

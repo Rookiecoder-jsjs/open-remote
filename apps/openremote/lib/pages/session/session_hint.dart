@@ -40,6 +40,8 @@ VoidCallback? showSessionHint(
   String? tip,
   String? actionLabel,
   VoidCallback? onAction,
+  VoidCallback? onDetails,
+  String? detailsTooltip,
   Duration? hold,
 }) {
   final overlay = Overlay.maybeOf(context, rootOverlay: true);
@@ -59,6 +61,13 @@ VoidCallback? showSessionHint(
               remove();
               onAction();
             },
+      onDetails: onDetails == null
+          ? null
+          : () {
+              remove();
+              onDetails();
+            },
+      detailsTooltip: detailsTooltip,
       onDone: remove,
       customHold: hold,
     ),
@@ -83,6 +92,8 @@ class _SessionHint extends StatefulWidget {
     required this.tip,
     required this.actionLabel,
     required this.onAction,
+    this.onDetails,
+    this.detailsTooltip,
     required this.onDone,
     required this.customHold,
   });
@@ -92,13 +103,15 @@ class _SessionHint extends StatefulWidget {
   final String? tip;
   final String? actionLabel;
   final VoidCallback? onAction;
+  final VoidCallback? onDetails;
+  final String? detailsTooltip;
   final VoidCallback onDone;
   final Duration? customHold;
 
   /// Long error messages need longer to read. An action needs time to reach.
   Duration get hold =>
       customHold ??
-      (onAction != null
+      ((onAction != null || onDetails != null)
           ? const Duration(seconds: 6)
           : Duration(milliseconds: math.min(5000, 1800 + 40 * (text.length + (tip?.length ?? 0)))));
 
@@ -143,9 +156,11 @@ class _SessionHintState extends State<_SessionHint> with SingleTickerProviderSta
       tip: widget.tip,
       actionLabel: widget.actionLabel,
       onAction: widget.onAction,
+      onDetails: widget.onDetails,
+      detailsTooltip: widget.detailsTooltip,
     );
     return IgnorePointer(
-      ignoring: widget.onAction == null,
+      ignoring: widget.onAction == null && widget.onDetails == null,
       child: SafeArea(
         minimum: const EdgeInsets.all(ORSpace.md),
         child: Center(
@@ -177,6 +192,8 @@ class SessionHintCard extends StatelessWidget {
     this.tip,
     this.actionLabel,
     this.onAction,
+    this.onDetails,
+    this.detailsTooltip,
   });
 
   final Widget leading;
@@ -184,6 +201,8 @@ class SessionHintCard extends StatelessWidget {
   final String? tip;
   final String? actionLabel;
   final VoidCallback? onAction;
+  final VoidCallback? onDetails;
+  final String? detailsTooltip;
 
   @override
   Widget build(BuildContext context) {
@@ -194,7 +213,7 @@ class SessionHintCard extends StatelessWidget {
     );
     return SessionCardSurface(
       // A button must not squeeze its message.
-      maxWidth: onAction == null ? 340 : 400,
+      maxWidth: (onAction == null && onDetails == null) ? 340 : 420,
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -227,6 +246,39 @@ class SessionHintCard extends StatelessWidget {
             const SizedBox(width: ORSpace.sm),
             SessionCardButton(label: actionLabel!, onTap: onAction!),
           ],
+          if (onDetails != null) ...[
+            const SizedBox(width: ORSpace.sm),
+            Tooltip(
+              message: detailsTooltip ?? '!',
+              child: Semantics(
+                button: true,
+                label: detailsTooltip ?? '!',
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.click,
+                  child: GestureDetector(
+                    key: const ValueKey('session-hint-details-button'),
+                    behavior: HitTestBehavior.opaque,
+                    onTap: onDetails,
+                    child: Container(
+                      width: 24,
+                      height: 24,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: const Color(0x38FFFFFF),
+                        shape: BoxShape.circle,
+                        border: Border.all(color: const Color(0x66FFFFFF), width: 0.7),
+                      ),
+                      child: const Icon(
+                        Icons.priority_high_rounded,
+                        color: Colors.white,
+                        size: 14,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
         ],
       ),
     );
@@ -249,26 +301,34 @@ class SessionCardSurface extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final radius = BorderRadius.circular(12);
+    final nativeBlur = ORNativeBlurScope.isActive(context);
     // Text and lines behind the card must not run through its message. Native
-    // video views are not blurred and rely on the tint alone.
-    return ClipRRect(
-      borderRadius: radius,
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
-        child: Container(
-          constraints: BoxConstraints(maxWidth: maxWidth),
-          padding: padding,
-          decoration: BoxDecoration(
-            // Light enough to see the desktop through, and still 4.5:1 for the
-            // text over a white page. The edge keeps it apart from dark windows.
-            color: const Color(0xAD1B1C1F),
-            borderRadius: radius,
-            border: Border.all(color: const Color(0x33FFFFFF), width: .5),
-          ),
-          child: child,
-        ),
+    // video views are not blurred by Flutter BackdropFilter; when native OS
+    // blur is active, register this card as a native blur region.
+    final card = Container(
+      constraints: BoxConstraints(maxWidth: maxWidth),
+      padding: padding,
+      decoration: BoxDecoration(
+        // Light enough to see the desktop through, and still 4.5:1 for the
+        // text over a white page. The edge keeps it apart from dark windows.
+        color: const Color(0xAD1B1C1F),
+        borderRadius: radius,
+        border: Border.all(color: const Color(0x33FFFFFF), width: .5),
       ),
+      child: child,
     );
+    final clipped = ClipRRect(
+      borderRadius: radius,
+      child: nativeBlur
+          ? card
+          : BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
+              child: card,
+            ),
+    );
+    return nativeBlur
+        ? ORNativeBlurRegion(borderRadius: radius, child: clipped)
+        : clipped;
   }
 }
 

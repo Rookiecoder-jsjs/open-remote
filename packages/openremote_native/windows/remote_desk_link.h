@@ -101,6 +101,8 @@ class DeskLink {
   bool SupportsColor() const { return supports_color_; }
   bool SupportsMultiScreen() const { return supports_multiscreen_; }
   bool SupportsWindowTarget() const { return supports_window_target_; }
+  bool SupportsStreamModes() const { return supports_stream_modes_; }
+  bool SupportsNativeTouch() const { return supports_native_touch_; }
   bool IsOpen() const { return !closed_; }
   bool SupportsCaptureDrain() const { return supports_capture_drain_; }
   bool DrainCaptures();
@@ -132,6 +134,8 @@ class DeskLink {
   int drain_reply_ = 0;
   std::atomic<bool> supports_multiscreen_{false};
   std::atomic<bool> supports_window_target_{false};
+  std::atomic<bool> supports_stream_modes_{false};
+  std::atomic<bool> supports_native_touch_{false};
   std::atomic<bool> supports_av1_{false};
   std::atomic<bool> supports_bitrate_confirmation_{false};
   std::atomic<bool> supports_display_target_{false};

@@ -20,6 +20,7 @@ final class RemoteChannel {
     filesChannel = FlutterMethodChannel(name: "openremote_native/files", binaryMessenger: registrar.messenger())
     textures = registrar.textures()
     registrar.register(HDRViewFactory { [weak self] id in self?.viewers[id]?.hdrVideo }, withId: "openremote_native/hdr")
+    registrar.register(MobileVideoFactory { [weak self] id in self?.viewers[id]?.texture }, withId: "openremote_native/mobile-video")
     channel.setMethodCallHandler { [weak self] call, result in
       guard let self else {
         result(FlutterMethodNotImplemented)
@@ -70,6 +71,22 @@ final class RemoteChannel {
     case "videoCapabilities":
       result(["encoders": [String](), "decoders": RemoteCodecs.decoders])
 
+    case "localColorDiagnostics":
+      let hasEDR = RemoteHDRVideo.supported
+      let edrValue: Double = {
+        if #available(iOS 16.0, *) {
+          return Double(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .map { $0.screen.potentialEDRHeadroom }.max() ?? 1.0)
+        }
+        return 1.0
+      }()
+      let fallbackModel = UIDevice.current.model
+      DispatchQueue.global(qos: .userInitiated).async {
+        let diag = RemoteViewerSession.localColorDiagnosticsProbe(
+          hasEDR: hasEDR, edrValue: edrValue, fallbackModel: fallbackModel)
+        DispatchQueue.main.async { result(["viewer": diag.payload]) }
+      }
+
     case "viewerStart":
       let target = args["target"] as? String ?? ""
       let assistTarget = args["assistTarget"] as? String ?? ""
@@ -93,13 +110,24 @@ final class RemoteChannel {
           self.channel.invokeMethod("viewerEvent", arguments: ["id": sessionID, "event": event])
         }
         viewers[sessionID] = session
-        result(["id": sessionID, "textureId": session.texture.textureId])
+        let native = args["allowNativeVideo"] as? Bool == true && MobileVideoFactory.available
+        if native { session.allowNativeDisplay() }
+        result(["id": sessionID, "textureId": session.texture.textureId, "nativeVideo": native])
       } catch {
         result(self.error("start_failed"))
       }
 
     case "viewerSmooth":
       viewers[id]?.setSmooth(args["on"] as? Bool == true)
+      result(nil)
+    case "viewerNativeVideoCrop":
+      let u0 = (args["u0"] as? NSNumber)?.floatValue ?? 0
+      let v0 = (args["v0"] as? NSNumber)?.floatValue ?? 0
+      let uw = (args["uw"] as? NSNumber)?.floatValue ?? 1
+      let vh = (args["vh"] as? NSNumber)?.floatValue ?? 1
+      DispatchQueue.main.async { [weak self] in
+        self?.viewers[id]?.setNativeVideoCrop(u0: u0, v0: v0, uw: uw, vh: vh)
+      }
       result(nil)
     case "viewerInput":
       if let input = args["input"] as? [String: Any] { viewers[id]?.input(input) }
@@ -130,6 +158,9 @@ final class RemoteChannel {
       let rect = args["rect"] as? [String: Double]
       let position = rect.map { CGRect(x: $0["x"] ?? 0, y: $0["y"] ?? 0, width: $0["width"] ?? 0, height: $0["height"] ?? 0) }
       DispatchQueue.main.async { viewer.enterPictureInPicture(position: position) { result($0) } }
+    case "viewerRegionLuma":
+      ViewerRegionLuma.read(viewers[id]?.hdrVideo.frame?.decodedHDR, hdr: true,
+                            crop: args["crop"], result: result)
     case "viewerScreenshot":
       guard let viewer = viewers[id] else { return result(error("no_session")) }
       let slot = (args["slot"] as? NSNumber)?.intValue ?? 0

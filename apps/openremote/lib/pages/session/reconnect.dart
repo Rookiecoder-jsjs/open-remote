@@ -110,8 +110,7 @@ class ReconnectWindow {
 
 const _hostError = '被控端出错：';
 
-/// A failure on the controlled computer, in words. The raw text stays under
-/// "details".
+/// A failure on the controlled computer, in words.
 String _hostFailure(String raw) {
   bool has(String pattern) => RegExp(pattern, caseSensitive: false).hasMatch(raw);
   if (has('No interactive desktop')) return '被控端没有可用的桌面，请先在电脑上登录';
@@ -175,31 +174,6 @@ String connectionMessage(String detail) {
   }
   return detail;
 }
-
-Future<void> showConnectionDetail(BuildContext context, String detail) =>
-    showOUDialog<void>(
-      context,
-      builder: (ctx) => ORDialog(
-        title: S.of(ctx).connectionDetailTitle,
-        width: 420,
-        actions: [
-          ORButton(
-            label: S.of(ctx).close,
-            variant: ORButtonVariant.primary,
-            onPressed: () => Navigator.pop(ctx),
-          ),
-        ],
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 280),
-          child: SingleChildScrollView(
-            child: SelectableText(
-              detail,
-              style: ctx.or.text.body.copyWith(color: ctx.or.colors.textSecondary),
-            ),
-          ),
-        ),
-      ),
-    );
 
 /// Display-only ownership. Never send input to a retiring viewer, or use
 /// its size to decide whether the replacement has produced its first frame.

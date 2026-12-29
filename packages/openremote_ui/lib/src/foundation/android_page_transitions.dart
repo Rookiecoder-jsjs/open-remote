@@ -186,7 +186,10 @@ class _SlidingPageState extends State<_SlidingPage>
       translation: Offset(1 - front - cover / 3, 0),
       child: DecoratedBox(
         decoration: BoxDecoration(
-          color: Theme.of(context).scaffoldBackgroundColor,
+          // Only paint the backing color while sliding over the route below;
+          // once settled, let transparent pages (e.g. Android video underlay)
+          // punch through while normal pages keep their own Scaffold fill.
+          color: front < 1 ? Theme.of(context).scaffoldBackgroundColor : null,
           boxShadow: front < 1
               ? const [
                   BoxShadow(

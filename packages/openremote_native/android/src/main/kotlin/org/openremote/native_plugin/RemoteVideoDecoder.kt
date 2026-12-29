@@ -62,14 +62,17 @@ internal class RemoteVideoDecoder(
     private val onVideoSize: (Int, Int) -> Unit,
     private val onDecoderName: (String) -> Unit,
     private val onOutput: () -> Unit,
+    private val onFrameRendered: ((Long) -> Unit)? = null,
     @Volatile private var onFirstSurfaceFrame: (() -> Unit)? = null,
     private val onKeyframeNeeded: () -> Unit = {},
     private val onHDRPresented: (String, Long) -> Unit = { _, _ -> },
     private val onHDRUnavailable: (String) -> Unit = {},
+    private val onTrueColorPresented: (String, Long) -> Unit = { _, _ -> },
     private val onFrameLatency: (FrameLatencyReading) -> Unit = {},
     private val onReceiveInterval: (Double) -> Unit = {},
     private val trueColorDecoders: List<String> = emptyList(),
     private val onTrueColorUnavailable: (String) -> Unit = {},
+    private val softwareDecode: Boolean = false,
 ) {
     private var hdrRequest: String? = null
     private var hdrOutput: Surface? = null
@@ -77,6 +80,32 @@ internal class RemoteVideoDecoder(
     private var trueColorOutput: Surface? = null
     @Volatile private var rejectedOutput: MediaCodec? = null
     val inputTimestamp: Long get() = synchronized(lock) { ptsUs }
+
+    @Volatile private var nativeSurface: Surface? = null
+    private var nativeReady: (() -> Unit)? = null
+    private var nativeUnavailable: (() -> Unit)? = null
+    val videoSurface: Surface get() = nativeSurface ?: producer.surface
+
+    // Called on the decode queue. Start a new codec epoch so an old output
+    // index or a delayed OnFrameRendered cannot acknowledge the new holder.
+    fun setVideoSurface(
+        surface: Surface?,
+        ready: (() -> Unit)?,
+        unavailable: (() -> Unit)? = null,
+    ) = synchronized(lock) {
+        if (!surfaceReady || nativeSurface === surface) return@synchronized
+        nativeSurface = surface
+        nativeReady = ready
+        nativeUnavailable = unavailable
+        if (hdrRequest == null && trueColorRequest == null) {
+            resetLocked()
+            waitForKeyframeLocked()
+        } else {
+            resetLocked()
+            if (surface != null && surface.isValid) waitForKeyframeLocked()
+            else stopRecoveryLocked()
+        }
+    }
 
     fun selectColor(mode: String?, request: String?) = synchronized(lock) {
         stopRecoveryLocked()
@@ -121,6 +150,12 @@ internal class RemoteVideoDecoder(
     private var reportedName = ""
     @Volatile private var surfaceReady = true
     private var ptsUs = 0L
+    private data class Presentation(val width: Int, val height: Int, val after: Long, val ready: () -> Unit)
+    private var trial: Presentation? = null
+
+    fun armStream(width: Int, height: Int, ready: (() -> Unit)?) = synchronized(lock) {
+        trial = ready?.let { Presentation(width, height, ptsUs, it) }
+    }
     private val frameTimings = LinkedHashMap<Long, FrameLatencyAnchor>()
     private val receiveTimings = LinkedHashMap<Long, Long>()
     @Volatile private var receivePending = false
@@ -156,8 +191,8 @@ internal class RemoteVideoDecoder(
     fun decode(accessUnit: ByteArray, timing: FrameLatencyAnchor? = null, receiveStartNs: Long? = null) {
         synchronized(lock) {
             val outputReady = when {
-                hdrRequest != null -> hdrOutput?.isValid == true
-                trueColorRequest != null -> trueColorOutput?.isValid == true
+                hdrRequest != null -> (nativeSurface ?: hdrOutput)?.isValid == true
+                trueColorRequest != null -> (nativeSurface ?: trueColorOutput)?.isValid == true
                 else -> surfaceReady
             }
             if (!outputReady) return
@@ -169,7 +204,7 @@ internal class RemoteVideoDecoder(
             }
 
             val hasVps = nals.any { it.size > 1 && it[0] == 0x40.toByte() && it[1] == 0x01.toByte() }
-            val hasSps264 = nals.any { it.isNotEmpty() && (it[0].toInt() and 0x9f) == 0x07 }
+            val hasSps264 = nals.any { (it[0].toInt() and 0x9f) == 0x07 }
             var changed = false
             if ((hasVps && !hevc) || (hasSps264 && hevc)) {
                 hevc = !hevc
@@ -179,17 +214,16 @@ internal class RemoteVideoDecoder(
                 changed = true
             }
 
-            val slices = ArrayList<ByteArray>(nals.size)
+            val slices = ArrayList<AnnexBNal>(nals.size)
             var isSync = false
             var isCra = false
             for (nal in nals) {
-                if (nal.isEmpty()) continue
                 val first = nal[0].toInt() and 0xff
                 if (hevc) {
                     when ((first ushr 1) and 0x3f) {
-                        32 -> if (vps == null || !vps!!.contentEquals(nal)) { vps = nal; changed = true }
-                        33 -> if (sps == null || !sps!!.contentEquals(nal)) { sps = nal; changed = true }
-                        34 -> if (pps == null || !pps!!.contentEquals(nal)) { pps = nal; changed = true }
+                        32 -> if (!nal.matches(vps)) { vps = nal.snapshot(); changed = true }
+                        33 -> if (!nal.matches(sps)) { sps = nal.snapshot(); changed = true }
+                        34 -> if (!nal.matches(pps)) { pps = nal.snapshot(); changed = true }
                         in 16..21 -> {
                             isSync = true
                             isCra = ((first ushr 1) and 0x3f) == 21
@@ -199,8 +233,8 @@ internal class RemoteVideoDecoder(
                     }
                 } else {
                     when (first and 0x1f) {
-                        7 -> if (sps == null || !sps!!.contentEquals(nal)) { sps = nal; changed = true }
-                        8 -> if (pps == null || !pps!!.contentEquals(nal)) { pps = nal; changed = true }
+                        7 -> if (!nal.matches(sps)) { sps = nal.snapshot(); changed = true }
+                        8 -> if (!nal.matches(pps)) { pps = nal.snapshot(); changed = true }
                         5 -> { isSync = true; slices.add(nal) }
                         in 1..4 -> slices.add(nal)
                     }
@@ -241,13 +275,16 @@ internal class RemoteVideoDecoder(
                     total += putAnnexB(buf, pps)
                 }
                 for (slice in slices) {
-                    total += putAnnexB(buf, slice)
+                    total += slice.writeTo(buf)
                 }
                 ptsUs += 16_667L
                 if (receiveStartNs != null && receiveStartNs > 0) {
                     receiveTimings[ptsUs] = receiveStartNs
                     while (receiveTimings.size > 64) receiveTimings.remove(receiveTimings.keys.first())
                     receivePending = true
+                }
+                if (trial != null && isSync && isHardware(decoder.codecInfo)) {
+                    installFrameListener(decoder, null)
                 }
                 val flags = if (isSync) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                 if (timing != null) {
@@ -314,6 +351,7 @@ internal class RemoteVideoDecoder(
                     }
                     val flags = if (sequence != null) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                     decoder.queueInputBuffer(index, 0, frame.size - 8, ptsUs, flags)
+                    if (sequence != null) stopRecoveryLocked()
                     expectKeyframe = false
                 }
                 drainLocked(decoder, waitFirstFrame = sequence != null || announcedW == 0)
@@ -349,7 +387,7 @@ internal class RemoteVideoDecoder(
     private fun openDecoder(format: MediaFormat, mime: String, videoName: String): Boolean {
         val request = hdrRequest
         if (request != null) {
-            val surface = hdrOutput?.takeIf { it.isValid } ?: return false
+            val surface = (nativeSurface ?: hdrOutput)?.takeIf { it.isValid } ?: return false
             if (mime != MediaFormat.MIMETYPE_VIDEO_HEVC) return false
             format.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT2020)
             format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084)
@@ -364,8 +402,9 @@ internal class RemoteVideoDecoder(
         }
         val trueColor = trueColorRequest
         if (trueColor != null) {
-            val surface = trueColorOutput?.takeIf { it.isValid } ?: return false
+            val surface = (nativeSurface ?: trueColorOutput)?.takeIf { it.isValid } ?: return false
             if (mime != MediaFormat.MIMETYPE_VIDEO_HEVC) return false
+            format.setInteger(MediaFormat.KEY_PRIORITY, 0)
             for (name in trueColorDecoders) {
                 val created = try { MediaCodec.createByCodecName(name) } catch (_: Exception) { continue }
                 if (startDecoder(created, format, surface, "H.265 4:4:4")) return true
@@ -373,33 +412,41 @@ internal class RemoteVideoDecoder(
             onTrueColorUnavailable(trueColor)
             return false
         }
-        val surface = try { producer.surface } catch (_: Throwable) { return false }
+        val surface = try { videoSurface } catch (_: Throwable) { return false }
         if (!surface.isValid) return false
         format.setInteger(MediaFormat.KEY_PRIORITY, 0)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            // strategy: D4
+        if (!softwareDecode && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
         }
 
-        if (mime == MediaFormat.MIMETYPE_VIDEO_AV1) {
-            for (name in av1HardwareDecoders()) {
-                val created = try { MediaCodec.createByCodecName(name) } catch (_: Throwable) { continue }
-                if (startDecoder(created, format, surface, videoName)) return true
+        val ok = if (mime == MediaFormat.MIMETYPE_VIDEO_AV1) {
+            if (softwareDecode) false
+            else av1HardwareDecoders().any { name ->
+                val created = try { MediaCodec.createByCodecName(name) } catch (_: Throwable) { null }
+                created != null && startDecoder(created, format, surface, videoName)
             }
-            return false
-        }
-
-        val created = try {
-            val name = findPreferredDecoder(mime)
-            if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createDecoderByType(mime)
-        } catch (_: Throwable) {
-            try {
-                MediaCodec.createDecoderByType(mime)
+        } else {
+            val created = try {
+                val name = findPreferredDecoder(mime, preferSoftware = softwareDecode)
+                if (name != null) MediaCodec.createByCodecName(name) else MediaCodec.createDecoderByType(mime)
             } catch (_: Throwable) {
-                return false
+                try {
+                    MediaCodec.createDecoderByType(mime)
+                } catch (_: Throwable) {
+                    null
+                }
             }
+            created != null && startDecoder(created, format, surface, videoName)
         }
-        return startDecoder(created, format, surface, videoName)
+        if (!ok && nativeSurface != null && surface === nativeSurface) {
+            nativeSurface = null
+            nativeReady = null
+            val unavailable = nativeUnavailable
+            nativeUnavailable = null
+            unavailable?.invoke()
+            waitForKeyframeLocked()
+        }
+        return ok
     }
 
     private fun startDecoder(
@@ -407,7 +454,8 @@ internal class RemoteVideoDecoder(
     ): Boolean {
         return try {
             val request = hdrRequest
-            if (request != null || trueColorRequest != null) {
+            val trueColor = trueColorRequest
+            if (request != null || trueColor != null) {
                 check(Build.VERSION.SDK_INT >= 29 && created.codecInfo.isHardwareAccelerated)
             }
             created.configure(format, surface, null, 0)
@@ -415,12 +463,14 @@ internal class RemoteVideoDecoder(
             codec = created
             startOutputThread(created)
             if (request != null) check(installFrameListener(created, request))
-            else if (onFirstSurfaceFrame != null) installFrameListener(created, null)
+            else if (trueColor != null) check(installFrameListener(created, trueColor))
+            else if (onFirstSurfaceFrame != null || nativeReady != null) installFrameListener(created, null)
             val hw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 created.codecInfo.isHardwareAccelerated
             } else {
                 !created.name.startsWith("OMX.google.", ignoreCase = true)
             }
+            if (onFrameRendered != null && request == null && trueColor == null) installFrameListener(created, null)
             val label = buildString {
                 append(videoName)
                 append(" · MediaCodec")
@@ -437,31 +487,86 @@ internal class RemoteVideoDecoder(
         }
     }
 
-    // Register once for startup diagnostics, HDR or sampled access units.
-    // Old peers therefore do not add per-frame callbacks on the UI thread.
+    private var renderCallbackThread: HandlerThread? = null
+    private var renderCallbackHandler: Handler? = null
+
+    private fun frameListenerHandler(): Handler {
+        renderCallbackHandler?.let { return it }
+        val thread = HandlerThread("or-frame-rendered").apply { start() }
+        val handler = Handler(thread.looper)
+        renderCallbackThread = thread
+        renderCallbackHandler = handler
+        return handler
+    }
+
+    // Runs on a dedicated background HandlerThread so 120 Hz hardware
+    // presentation receipts never add work to the UI thread.
     private fun installFrameListener(created: MediaCodec, request: String?): Boolean {
         if (frameListenerCodec === created) return true
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return false
         return try {
+            val handler = if (onFrameRendered != null) frameListenerHandler() else mainHandler
             created.setOnFrameRenderedListener({ active, timestamp, renderedNs ->
                 var timing: FrameLatencyAnchor? = null
+                var first: (() -> Unit)? = null
+                var isHdr = false
+                var isTrueColor = false
                 val current = synchronized(lock) {
                     if (codec === active) timing = frameTimings.remove(timestamp)
-                    codec === active && hdrRequest == request
+                    if (codec === active) {
+                        first = nativeReady
+                        nativeReady = null
+                        if (first != null && frameTimings.isEmpty() && onFrameRendered == null &&
+                            hdrRequest == null && trueColorRequest == null) {
+                            runCatching { active.setOnFrameRenderedListener(null, null) }
+                            frameListenerCodec = null
+                        }
+                    }
+                    isHdr = request != null && hdrRequest == request
+                    isTrueColor = request != null && trueColorRequest == request
+                    codec === active && (request == null || isHdr || isTrueColor)
                 }
                 timing?.reading(renderedNs, System.nanoTime(), timestamp)?.let(onFrameLatency)
                 if (current) {
+                    onFrameRendered?.invoke(renderedNs)
+                    first?.let { cb -> mainHandler.post(cb) }
                     // MediaCodec rendered to the surface. Flutter composition may be later.
                     onFirstSurfaceFrame?.let { report ->
                         onFirstSurfaceFrame = null
-                        report()
+                        mainHandler.post(report)
                     }
-                    if (request != null) onHDRPresented(request, timestamp)
+                    if (isHdr && request != null) mainHandler.post { onHDRPresented(request, timestamp) }
+                    else if (isTrueColor && request != null) mainHandler.post { onTrueColorPresented(request, timestamp) }
+                    // D5. Only confirm output from the marked generation.
+                    val ready = synchronized(lock) {
+                        trial?.takeIf { codec === active && timestamp > it.after &&
+                            announcedW == it.width && announcedH == it.height && isHardware(active.codecInfo) }
+                            ?.also { trial = null }?.ready
+                    }
+                    ready?.invoke()
                 }
-            }, mainHandler)
+            }, handler)
             frameListenerCodec = created
             true
         } catch (_: Throwable) { false }
+    }
+
+    @Volatile private var renderPaused = false
+
+    /**
+     * Suppresses output buffer rendering while keeping the codec and reference
+     * chain alive (e.g. while a blurred Flutter overlay covers the underlay
+     * SurfaceView). Resuming renders the very next decoded frame with no
+     * keyframe wait.
+     */
+    fun setRenderPaused(paused: Boolean) {
+        if (renderPaused == paused) return
+        renderPaused = paused
+        if (paused) synchronized(paceLock) {
+            val active = pendingCodec
+            while (pending.isNotEmpty()) present(active, pending.removeFirst(), render = false)
+            backlog = 0
+        }
     }
 
     private fun drainLocked(decoder: MediaCodec, waitFirstFrame: Boolean) {
@@ -475,9 +580,11 @@ internal class RemoteVideoDecoder(
                 outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> formatChanged(decoder)
                 outIndex >= 0 -> {
                     noteDecoded(decoder, info.presentationTimeUs)
-                    val render = codec === decoder && rejectedOutput !== decoder
+                    val valid = codec === decoder && rejectedOutput !== decoder
+                    val render = valid && !renderPaused
                     decoder.releaseOutputBuffer(outIndex, render)
                     if (render) renderedOutput()
+                    else if (valid) onOutput()
                 }
                 else -> return
             }
@@ -528,13 +635,14 @@ internal class RemoteVideoDecoder(
     private fun present(decoder: MediaCodec?, index: Int, render: Boolean = true) {
         if (decoder == null) return
         try {
-            decoder.releaseOutputBuffer(index, render && codec === decoder)
-            if (render && codec === decoder) renderedOutput()
+            val draw = render && !renderPaused && codec === decoder
+            decoder.releaseOutputBuffer(index, draw)
+            if (draw) renderedOutput()
+            else if (render && codec === decoder) onOutput()
         } catch (_: Throwable) {}
     }
 
     private fun pace(decoder: MediaCodec, index: Int) = synchronized(paceLock) {
-        // strategy: D6
         if (pendingCodec !== decoder) {
             pending.clear()
             pendingCodec = decoder
@@ -582,7 +690,6 @@ internal class RemoteVideoDecoder(
     }
 
     private fun startOutputThread(decoder: MediaCodec) {
-        // strategy: D5
         outputCodec = decoder
         Thread({
             val info = MediaCodec.BufferInfo()
@@ -593,10 +700,12 @@ internal class RemoteVideoDecoder(
                         outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> formatChanged(decoder)
                         outIndex >= 0 -> {
                             noteDecoded(decoder, info.presentationTimeUs)
-                            val render = codec === decoder && rejectedOutput !== decoder
+                            val valid = codec === decoder && rejectedOutput !== decoder
+                            val render = valid && !renderPaused
                             if (render && smooth) pace(decoder, outIndex) else {
                                 decoder.releaseOutputBuffer(outIndex, render)
                                 if (render) renderedOutput()
+                                else if (valid) onOutput()
                             }
                         }
                     }
@@ -611,7 +720,6 @@ internal class RemoteVideoDecoder(
             // If this thread ever stops while its codec runs, input drains again.
             synchronized(lock) { if (outputCodec === decoder) outputCodec = null }
         }, "openremote-video-output").apply {
-            // strategy: S6
             priority = Thread.MAX_PRIORITY
             isDaemon = true
         }.start()
@@ -697,8 +805,13 @@ internal class RemoteVideoDecoder(
         threadToQuit?.quitSafely()
         synchronized(lock) {
             surfaceReady = false
+            nativeReady = null
+            nativeSurface = null
             stopRecoveryLocked()
             resetLocked()
+            renderCallbackHandler = null
+            renderCallbackThread?.quitSafely()
+            renderCallbackThread = null
         }
         // VideoOutput.release() unregisters the Flutter texture and must run on @UiThread.
         mainHandler.post {
@@ -761,13 +874,53 @@ internal class RemoteVideoDecoder(
             }
         }
 
+        fun streamModes(rows: List<*>): List<Map<String, Int>> {
+            val mime = MediaFormat.MIMETYPE_VIDEO_HEVC
+            val caps = regularCodecInfos.mapNotNull { info ->
+                runCatching {
+                    if (info.isEncoder || !isHardware(info) ||
+                        info.supportedTypes.none { it.equals(mime, true) }) null
+                    else info.getCapabilitiesForType(mime).videoCapabilities
+                }.getOrNull()
+            }
+            return rows.mapNotNull { raw ->
+                val row = raw as? Map<*, *> ?: return@mapNotNull null
+                val w = (row["width"] as? Number)?.toInt() ?: return@mapNotNull null
+                val h = (row["height"] as? Number)?.toInt() ?: return@mapNotNull null
+                val limit = (row["fps"] as? Number)?.toInt() ?: return@mapNotNull null
+                val rate = listOf(240, 165, 144, 120, 90, 60, 45, 30, 15).firstOrNull { fps ->
+                    fps <= limit && caps.any { runCatching { it.areSizeAndRateSupported(w, h, fps.toDouble()) }.getOrDefault(false) }
+                } ?: return@mapNotNull null
+                mapOf("width" to w, "height" to h, "fps" to rate)
+            }
+        }
+
         private fun canDecodeHevcHardware(): Boolean = hevcHardwareSupported
 
-        fun codecsArgument(): String = buildList {
-            if (av1HardwareDecoders().isNotEmpty()) add("av1")
-            if (canDecodeHevcHardware()) add("h265")
-            add("h264")
-        }.joinToString(",")
+        fun canDecodeHevcSoftware(): Boolean = try {
+            regularCodecInfos.any { info ->
+                !info.isEncoder && isSoftware(info) &&
+                    info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_HEVC, ignoreCase = true) }
+            }
+        } catch (_: Throwable) {
+            false
+        }
+
+        fun codecsArgument(softwareDecode: Boolean = false): String {
+            if (softwareDecode) {
+                val list = buildList {
+                    if (canDecodeHevcSoftware()) add("h265")
+                    add("h264")
+                }
+                val joined = list.joinToString(",")
+                return "$joined;soft=$joined"
+            }
+            return buildList {
+                if (av1HardwareDecoders().isNotEmpty()) add("av1")
+                if (canDecodeHevcHardware()) add("h265")
+                add("h264")
+            }.joinToString(",")
+        }
 
         /** "codec:hardware" for what this device decodes in hardware. */
         fun decoders(): List<String> = buildList {
@@ -780,6 +933,18 @@ internal class RemoteVideoDecoder(
         }
 
         fun hdrSupported(): Boolean = hdrHardwareDecoders().isNotEmpty()
+
+        fun hdrDiagnostics(): Triple<List<String>, String, String> {
+            if (Build.VERSION.SDK_INT < 34) {
+                return Triple(emptyList(), "os_too_old", "Android 14 (API 34)+ required for HDR10 display output")
+            }
+            val decoders = hdrHardwareDecoders()
+            return if (decoders.isNotEmpty()) {
+                Triple(decoders, "ok", decoders.joinToString(", "))
+            } else {
+                Triple(emptyList(), "hw_decode_unsupported", "No hardware HEVC Main 10 HDR10 decoder found")
+            }
+        }
 
         private fun hdrHardwareDecoders(): List<String> = cachedHdrHardwareDecoders
 
@@ -794,12 +959,25 @@ internal class RemoteVideoDecoder(
             }
         }
 
-        private fun findPreferredDecoder(mime: String): String? {
+        private fun isSoftware(info: android.media.MediaCodecInfo): Boolean {
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                info.isSoftwareOnly || !info.isHardwareAccelerated
+            } else {
+                info.name.startsWith("OMX.google.", ignoreCase = true) ||
+                    info.name.startsWith("c2.android.", ignoreCase = true)
+            }
+        }
+
+        private fun findPreferredDecoder(mime: String, preferSoftware: Boolean = false): String? {
             return try {
                 val matching = regularCodecInfos.filter { info ->
                     !info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
                 }
-                matching.firstOrNull { isHardware(it) }?.name ?: matching.firstOrNull()?.name
+                if (preferSoftware) {
+                    matching.firstOrNull { isSoftware(it) }?.name ?: matching.firstOrNull()?.name
+                } else {
+                    matching.firstOrNull { isHardware(it) }?.name ?: matching.firstOrNull()?.name
+                }
             } catch (_: Throwable) {
                 null
             }
@@ -841,33 +1019,54 @@ internal class RemoteVideoDecoder(
             buf.put(nal)
             return nal.size + 4
         }
-
-        private fun splitNalUnits(data: ByteArray): List<ByteArray> {
-            val result = ArrayList<ByteArray>()
-            var begin = -1
-            var i = 0
-            while (i + 2 < data.size) {
-                if (data[i].toInt() == 0 && data[i + 1].toInt() == 0) {
-                    val startLen = when {
-                        data[i + 2].toInt() == 1 -> 3
-                        i + 3 < data.size && data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1 -> 4
-                        else -> 0
-                    }
-                    if (startLen != 0) {
-                        if (begin >= 0 && i > begin) {
-                            result.add(data.copyOfRange(begin, i))
-                        }
-                        begin = i + startLen
-                        i += startLen
-                        continue
-                    }
-                }
-                i++
-            }
-            if (begin >= 0 && begin < data.size) {
-                result.add(data.copyOfRange(begin, data.size))
-            }
-            return result
-        }
     }
+}
+
+// Ranges borrow the access unit only during decode(). MediaCodec owns the
+// bytes after put(), and parameter sets retained across frames use snapshot().
+internal class AnnexBNal(private val data: ByteArray, private val start: Int, private val end: Int) {
+    val size: Int get() = end - start
+    operator fun get(index: Int): Byte = data[start + index]
+
+    fun snapshot(): ByteArray = data.copyOfRange(start, end)
+
+    fun matches(saved: ByteArray?): Boolean {
+        if (saved == null || saved.size != size) return false
+        for (i in saved.indices) if (saved[i] != data[start + i]) return false
+        return true
+    }
+
+    fun writeTo(destination: ByteBuffer): Int {
+        destination.put(0); destination.put(0); destination.put(0); destination.put(1)
+        destination.put(data, start, size)
+        return size + 4
+    }
+}
+
+internal fun splitNalUnits(data: ByteArray): List<AnnexBNal> {
+    val result = ArrayList<AnnexBNal>()
+    var begin = -1
+    var i = 0
+    while (i + 2 < data.size) {
+        if (data[i].toInt() == 0 && data[i + 1].toInt() == 0) {
+            val startLen = when {
+                data[i + 2].toInt() == 1 -> 3
+                i + 3 < data.size && data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1 -> 4
+                else -> 0
+            }
+            if (startLen != 0) {
+                if (begin >= 0 && i > begin) {
+                    result.add(AnnexBNal(data, begin, i))
+                }
+                begin = i + startLen
+                i += startLen
+                continue
+            }
+        }
+        i++
+    }
+    if (begin >= 0 && begin < data.size) {
+        result.add(AnnexBNal(data, begin, data.size))
+    }
+    return result
 }

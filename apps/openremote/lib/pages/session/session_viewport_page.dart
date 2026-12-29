@@ -95,6 +95,8 @@ class SessionViewportPageState extends State<SessionViewportPage> {
   Size _lastLocalSize = Size.zero;
   bool _closingByHost = false;
   bool _detachedNotified = false;
+  bool _menuOpen = false;
+  bool _menuMounted = false;
 
   ValueListenable<bool> get _fullScreen =>
       widget.fullScreenListenable ?? OpenRemoteNative.fullScreen;
@@ -244,6 +246,7 @@ class SessionViewportPageState extends State<SessionViewportPage> {
         unawaited(widget.client.dispatch(SessionCommand.setViewMode(nextView)));
       case LocalShortcut.fullScreen:
         unawaited(OpenRemoteNative.toggleFullScreen());
+      case LocalShortcut.togglePointerLock:
       case LocalShortcut.miniWindow:
       case LocalShortcut.toolbar:
       case LocalShortcut.annotate:
@@ -258,6 +261,12 @@ class SessionViewportPageState extends State<SessionViewportPage> {
       leadingInset: widget.leadingInset,
       trailing: widget.trailing,
       fullScreenListenable: widget.fullScreenListenable,
+      onMenuOpenChanged: (open) {
+        if (_menuOpen != open) setState(() => _menuOpen = open);
+      },
+      onMenuMountedChanged: (shown) {
+        if (_menuMounted != shown) setState(() => _menuMounted = shown);
+      },
       onPictureFocusRequested: () => _canvasKey.currentState?.focusCanvas(),
       onExit: () => unawaited(
         widget.client.dispatch(SessionCommand.disconnect()),
@@ -267,6 +276,7 @@ class SessionViewportPageState extends State<SessionViewportPage> {
             key: _canvasKey,
             shared: shared,
             viewport: viewport,
+            pointerLockBlocked: _menuOpen || _menuMounted,
             nativeViewOverride: widget.nativeViewOverride,
             inputSenderOverride: widget.inputSenderOverride,
             onLocalShortcut: _handleLocalShortcut,

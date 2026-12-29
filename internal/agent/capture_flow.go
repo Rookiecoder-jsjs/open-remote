@@ -54,10 +54,9 @@ func (s *hostSession) captureThresholds() (float64, float64, time.Duration, time
 }
 
 func (s *hostSession) updateCaptureFlow() {
-	if s.windowRemote.mainPaused {
+	if s.mainVideoPaused() {
 		return
 	}
-	// strategy: T11
 	enabled := s.videoState.CaptureFlow
 	if !enabled && !s.captureFlow.paused {
 		return

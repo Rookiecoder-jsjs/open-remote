@@ -15,13 +15,14 @@ import (
 )
 
 type hostMicrophone struct {
-	mu      sync.Mutex
-	events  *eventWriter
-	control *webrtc.DataChannel
-	last    uint32
-	epoch   uint32
-	ready   bool
-	setup   bool
+	mu          sync.Mutex
+	events      *eventWriter
+	control     *webrtc.DataChannel
+	last        uint32
+	epoch       uint32
+	ready       bool
+	setup       bool
+	downloading bool
 }
 
 func bindMicrophone(pc *webrtc.PeerConnection, events *eventWriter) (*hostMicrophone, error) {
@@ -54,7 +55,7 @@ func bindMicrophone(pc *webrtc.PeerConnection, events *eventWriter) (*hostMicrop
 		}
 		m.stopLocked()
 		m.last, m.epoch = request.Epoch, request.Epoch
-		m.setup = request.InstallDriver
+		m.setup, m.downloading = request.InstallDriver, false
 		m.events.send(Event{Kind: request.Kind, Epoch: request.Epoch, InstallDriver: request.InstallDriver})
 	})
 	packets := rateWindow{max: 80}
@@ -85,8 +86,10 @@ func (m *hostMicrophone) result(data []byte) {
 		return
 	}
 	if result.Kind == "microphone-setup" {
-		if m.setup && !m.ready {
-			m.setup = false
+		// Legacy setup is sent once. A two-stage setup may advance exactly
+		// once, so a duplicate progress event cannot renew the viewer timer.
+		if !m.ready && (m.setup || (m.downloading && result.Stage == "install")) {
+			m.setup, m.downloading = false, result.Stage == "download"
 			payload, _ := json.Marshal(result)
 			if err := m.control.SendText(string(payload)); err != nil {
 				m.stopLocked()
@@ -105,7 +108,7 @@ func (m *hostMicrophone) stopLocked() {
 	if m.epoch != 0 {
 		m.events.send(Event{Kind: "microphone-stop", Epoch: m.epoch})
 		m.epoch, m.ready = 0, false
-		m.setup = false
+		m.setup, m.downloading = false, false
 	}
 }
 

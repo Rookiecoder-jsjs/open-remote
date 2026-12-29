@@ -5,6 +5,9 @@
 
 part of 'phone_session.dart';
 
+// Native mobile display is on by default; pass OPENREMOTE_MOBILE_NATIVE_VIDEO=false to force fallback.
+const _allowMobileNativeVideo = bool.fromEnvironment('OPENREMOTE_MOBILE_NATIVE_VIDEO', defaultValue: true);
+
 /// Live viewer lifecycle, viewer events, cursor shape and video quality.
 extension _SessionViewer on _PhoneSessionPageState {
   void _chooseMultiScreen(MultiScreenMode mode) {
@@ -31,7 +34,8 @@ extension _SessionViewer on _PhoneSessionPageState {
     _qualityRetry = null;
     _qualityResponseTimeout?.cancel();
     _qualityChange = null;
-    _requestedBitrate = null;
+    _confirmedBitrate = null;
+    _controlBitrate = null;
     _qualityRetries = 0;
     _setCursorShape(null);
     _displays.reset();
@@ -39,12 +43,14 @@ extension _SessionViewer on _PhoneSessionPageState {
     _remoteWindows.bind(null);
     _streamStalls.setMainVideoPaused(false);
     _hostSupports = null;
+    _hostNativeTouch = false;
     _securityPreferences.reset();
     _controlGranted = null;
     _keyboardFocus.unfocus();
     _clipboard?.close();
     _clipboard = null;
     _clearMicrophone();
+    _nativeDisplayNotice.dismiss();
     _gamepad.resetLink();
     _setState(() {
       _phase = switching ? RemotePhase.switching : RemotePhase.connecting;
@@ -59,12 +65,19 @@ extension _SessionViewer on _PhoneSessionPageState {
       _colorFeedback.value = null;
     });
     try {
+      final softwareDecode = VideoChoice.supportsSoftwareDecode
+          ? await VideoChoice.softwareDecode()
+          : false;
+      if (!mounted) return;
+      if (_softwareDecode != softwareDecode) {
+        _setState(() => _softwareDecode = softwareDecode);
+      }
       unawaited(_decodeNotice.load().then((_) => _checkSoftwareDecode()));
       unawaited(_startupCodec.load().then((_) {
         if (mounted) _applyVideoQuality();
       }));
       final viewer = await ORRemoteViewer.start(
-        server: t.server,
+        server: t.currentServer,
         token: t.token,
         source: t.source,
         target: t.target,
@@ -76,14 +89,41 @@ extension _SessionViewer on _PhoneSessionPageState {
         relayOnly: _relayOnly,
         observeStartup: _diagnostics != null,
         observeStreamHealth: true,
+        allowNativeVideo: _allowMobileNativeVideo,
         recovering: _recovery.active,
+        softwareDecode: softwareDecode,
       );
       if (!mounted || _phase == RemotePhase.failed) {
         unawaited(viewer.stop());
         return;
       }
       _diagnostics?.mark('viewerHandleReady');
+      _systemAudioNotice.reset();
       _viewer = viewer;
+      final output = _mobileVideo = _allowMobileNativeVideo && viewer.nativeVideo
+          ? MobileVideoTarget(
+              viewer.id,
+              onReady: () {
+                if (!mounted || _viewer != viewer) return;
+                _nativeDisplayNotice.dismiss();
+                if (_stats.displayMode != DisplayRenderMode.native) {
+                  _setState(
+                    () => _stats = _stats.copyWith(
+                      displayMode: DisplayRenderMode.native,
+                    ),
+                  );
+                }
+              },
+              onFallback: (why) => _streamStalls.event({
+                'kind': 'native-display-unavailable',
+                'why': why,
+              }),
+              onUnavailable: (_) {
+                if (!mounted || _viewer != viewer) return;
+                _onNativeDisplayFallback(viewer);
+              },
+            )
+          : null;
       _multiScreen.bind(viewer);
       _remoteWindows.bind(viewer);
       _unlock.bind(viewer);
@@ -99,9 +139,15 @@ extension _SessionViewer on _PhoneSessionPageState {
                     AppLifecycleState.resumed) ==
                 AppLifecycleState.resumed,
       )..setSyncEnabled(_m.syncClipboard);
-      viewer.setMuted(!_m.sound);
+      _syncMediaPause(force: true);
       unawaited(viewer.setSmooth(_m.smooth));
-      _events = viewer.events.listen(_onViewerEvent);
+      _events = viewer.events.listen((event) {
+        if (_viewer != viewer) return;
+        if (output != null && event['generation'] != null) {
+          output.receive(event);
+        }
+        _onViewerEvent(event);
+      });
       final device = _remote?.target;
       if (device != null) SessionControl.attach(device, this);
       _setState(() {});
@@ -135,9 +181,33 @@ extension _SessionViewer on _PhoneSessionPageState {
     }
   }
 
+  void _onNativeDisplayFallback(ORRemoteViewer viewer) {
+    if (_stats.displayMode != DisplayRenderMode.compatibilityFallback) {
+      _setState(
+        () => _stats = _stats.copyWith(
+          displayMode: DisplayRenderMode.compatibilityFallback,
+        ),
+      );
+    }
+    if (!_appForeground || _inPip) return;
+    _nativeDisplayNotice.showFallback(
+      context,
+      onRetry: () => _retryNativeDisplay(viewer),
+    );
+  }
+
+  void _retryNativeDisplay(ORRemoteViewer viewer) {
+    if (!mounted || _viewer != viewer) return;
+    _nativeDisplayNotice.dismiss();
+    if (_mobileVideo?.id == viewer.id && _mobileVideo!.retry()) {
+      _setState(() => _stats = _stats.copyWith(clearDisplayMode: true));
+    }
+  }
+
   Future<void> _retryViewer({bool keepSwitching = false}) async {
     if (_restartingViewer) return;
     _restartingViewer = true;
+    _nativeDisplayNotice.dismiss();
     _hostReconnectTimer?.cancel();
     _hostReconnectTimer = null;
     if (_diagnostics != null) {
@@ -255,6 +325,8 @@ extension _SessionViewer on _PhoneSessionPageState {
     final remote = _remote;
     if (remote == null || _assistPromptOpen) return;
     _assistPromptOpen = true;
+    _releaseAllInput();
+    _syncMobileInputState();
     final result = await showAssistCodePrompt(
       context,
       deviceName: widget.deviceName,
@@ -263,6 +335,7 @@ extension _SessionViewer on _PhoneSessionPageState {
       problem: problem,
     );
     _assistPromptOpen = false;
+    if (mounted) _syncMobileInputState();
     if (!mounted || result == null) return;
     final (code, save) = result;
     _remote = remote.withVerificationCode(code, save: save);
@@ -273,6 +346,7 @@ extension _SessionViewer on _PhoneSessionPageState {
 
   void _onViewerEvent(Map<String, Object?> e) {
     if (!mounted || _hostReconnectTimer != null || _resumeRejoin) return;
+    if (_systemAudioNotice.receive(context, e['kind'], muted: _viewerMuted)) return;
     if (_awdlNotice.receive(e)) {
       _awdlNotice.show(context, overPicture: true);
       return;
@@ -360,11 +434,13 @@ extension _SessionViewer on _PhoneSessionPageState {
             });
             _releaseAllInput();
             _setState(() => _phase = _recovery.active ? RemotePhase.switching : RemotePhase.connecting);
+            _syncMobileInputState();
           case 'connected':
             _displays.waitForList();
             if (_videoSize != null) {
               _recovery.end();
               _setState(() => _phase = RemotePhase.streaming);
+              _syncMobileInputState();
               _syncCursorVisibility();
             } else if (_phase == RemotePhase.connecting) {
               _setState(() => _phase = RemotePhase.preparingVideo);
@@ -396,6 +472,7 @@ extension _SessionViewer on _PhoneSessionPageState {
         if (wasSwitching && !grantedControl) {
           _showHint(S.of(context).switchToControlViewOnly);
         }
+        _syncMobileInputState();
         _syncCursorVisibility();
         _restoreSecurityPreferences();
       case 'video-size':
@@ -416,14 +493,21 @@ extension _SessionViewer on _PhoneSessionPageState {
           _phase = RemotePhase.streaming;
           _stats = nextStats;
         });
+        _syncMobileInputState();
         if (firstFrame) _syncCursorVisibility();
       case 'cursor-state':
         _receiveCursorShape(e['cursor']);
       case 'picture-in-picture':
-        _setState(() => _inPip = e['active'] == true);
+        final inPip = e['active'] == true;
+        if (inPip) _releaseAllInput();
+        _setState(() => _inPip = inPip);
         _streamStalls.check();
+        _syncMobileInputState();
       case 'route':
         _statsTracker.applyRoute(e);
+      case 'stream-options':
+        _setState(() => _stats = _stats.applyStreamOptions(e));
+        _applyVideoQuality();
       case 'video-adapted':
         showAdaptationNotice(context, e, fixedSize: _requestedStreamFormat?.fixedSize ?? false);
         _setState(() => _stats = applyQualityOrVideoEvent(_stats, e));
@@ -431,6 +515,13 @@ extension _SessionViewer on _PhoneSessionPageState {
       case 'quality-ready':
       case 'video-applied':
         final ready = e['kind'] == 'quality-ready';
+        if (ready) {
+          final supported = e['nativeTouch'] == true;
+          if (!supported && _nativeTouch.hasActive) {
+            _nativeTouch.cancelAll();
+          }
+          _hostNativeTouch = supported;
+        }
         _setState(() => _stats = applyQualityOrVideoEvent(_stats, e));
         if (ready) {
           _qualityReady = true;
@@ -456,6 +547,7 @@ extension _SessionViewer on _PhoneSessionPageState {
         _showError(S.of(context).reason(e['error'] as String?) ?? S.of(context).remoteFailed);
       case 'video-error':
       case 'quality-error':
+        if (e['id'] == _controlBitrate?.id) _controlBitrate = null;
         if (e['kind'] == 'video-error') {
           _setState(() => _stats = _stats.copyWith(pending: false));
         }
@@ -472,7 +564,12 @@ extension _SessionViewer on _PhoneSessionPageState {
         _setState(() => _micAvailable = true);
         _m.update(() {});
       case 'microphone-setup':
-        if (_micChanging) _m.update(() => _micInstalling = true);
+        if (_micChanging) {
+          _m.update(() {
+            _micInstalling = true;
+            _micDownloading = e['stage'] == 'download';
+          });
+        }
       case 'microphone-state':
       case 'microphone-error':
         final enabled = e['enabled'] == true;
@@ -486,14 +583,38 @@ extension _SessionViewer on _PhoneSessionPageState {
           _showError(S.of(context).microphoneError(error));
         }
       case 'quality-applied':
-        final bitrate = (e['bitrate'] as num?)?.toInt();
-        _setState(() => _stats = _stats.copyWith(bitrate: () => bitrate));
-        _finishVideoQuality(e);
+        final control = _controlBitrate;
+        if (control != null && e['id'] == control.id) {
+          _controlBitrate = null;
+          _setState(() => _stats = _stats.copyWith(
+            bitrate: () => control.request.confirmedLimit(e['bitrate']),
+          ));
+        } else {
+          _finishVideoQuality(e);
+        }
+      case 'local-color-diagnostics':
+        if (ColorDiagnostics.fromJson(e['colorDiagnostics']) case final diag?) {
+          _setState(
+            () => _stats = _stats.copyWith(viewerColorDiagnostics: diag),
+          );
+        }
       case 'color-track':
         _statsTracker.clearLocalStats();
+        final hdr = e['codec'] == 'h265-hdr';
+        final colorTexture = (e['textureId'] as num?)?.toInt();
+        if (hdr || colorTexture != null) _nativeDisplayNotice.dismiss();
         _setState(() {
-          _showHDR = e['codec'] == 'h265-hdr';
-          _colorTextureId = (e['textureId'] as num?)?.toInt();
+          _showHDR = hdr;
+          _colorTextureId = colorTexture;
+          if (hdr) {
+            _stats = _stats.copyWith(displayMode: DisplayRenderMode.native);
+          } else if (colorTexture != null) {
+            _stats = _stats.copyWith(clearDisplayMode: true);
+          } else if (_mobileVideo?.failed == true) {
+            _stats = _stats.copyWith(
+              displayMode: DisplayRenderMode.compatibilityFallback,
+            );
+          }
         });
       case 'codec-options':
         _setState(() {
@@ -521,12 +642,59 @@ extension _SessionViewer on _PhoneSessionPageState {
         });
         if (e['kind'] == 'codec-error' && !retrying) {
           final s = S.of(context);
-          if (color != null) {
+          if (color == 'h265-444' || color == 'h265-hdr') {
+            final feature = ColorFeature.fromCodec(color!);
+            final rawSwitchMessage = _colorSwitchError(s, color, e['error']);
+            final attr = ColorAttribution.evaluate(
+              feature: feature,
+              negotiated: false,
+              hdrActive: false,
+              viewer: _stats.viewerColorDiagnostics,
+              host: _stats.hostColorDiagnostics,
+              runtimeError: rawSwitchMessage,
+            );
+            final message = e['error'] == '两端不支持此编码' &&
+                    (_stats.viewerColorDiagnostics != null ||
+                        _stats.hostColorDiagnostics != null)
+                ? shortAttributionHint(attr, zh: s.isZh)
+                : rawSwitchMessage;
+            _colorFeedback.value = (color: color, message: message);
+            _dismissHint = showColorUnavailableFeedback(
+              context,
+              attribution: attr,
+              stats: _stats,
+              usePage: true,
+              overrideText: message,
+              kind: SessionHintKind.error,
+              onOpenDetails: () => unawaited(
+                _openVideoCapabilitiesPage(
+                  initialFocus: VideoCapability.fromCodec(color),
+                  runtimeError: message,
+                ),
+              ),
+            );
+          } else if (color != null) {
             final message = _colorSwitchError(s, color, e['error']);
             _colorFeedback.value = (color: color, message: message);
-            _showError(message);
+            _dismissHint = showVideoCodecErrorFeedback(
+              context,
+              message: message,
+              stats: _stats,
+              usePage: true,
+              onOpenDetails: () => unawaited(
+                _openVideoCapabilitiesPage(runtimeError: message),
+              ),
+            );
           } else {
-            _showError(s.videoCodecError);
+            _dismissHint = showVideoCodecErrorFeedback(
+              context,
+              message: s.videoCodecError,
+              stats: _stats,
+              usePage: true,
+              onOpenDetails: () => unawaited(
+                _openVideoCapabilitiesPage(runtimeError: s.videoCodecError),
+              ),
+            );
           }
         }
         _checkSoftwareDecode();
@@ -559,6 +727,7 @@ extension _SessionViewer on _PhoneSessionPageState {
         }
       case 'error':
         _decodeNotice.dismiss();
+        _nativeDisplayNotice.dismiss();
         _stopSessionMicrophone();
         if (_remote?.isAssist == false && _recovery.retry(e, background: _inBackground) &&
             (_manualReconnect || _recovery.active || e['errorCode'] != 'account_host_unavailable' || _hostReconnectAttempt == null)) {
@@ -604,14 +773,17 @@ extension _SessionViewer on _PhoneSessionPageState {
               : problem ?? switchError ?? rawError ?? '连接失败';
           _assistProblem = problem;
         });
+        _syncMobileInputState();
         if (problem != null) unawaited(_retryAssistCode(problem));
       case 'ended':
         _decodeNotice.dismiss();
+        _nativeDisplayNotice.dismiss();
         _recovery.end();
         _switchingToControl = false;
         _switchingWaitingApproval = false;
         _awdlNotice.close();
         _multiScreen.bind(null);
+        _hostNativeTouch = false;
         _releaseAllInput();
         _setCursorShape(null);
         _releaseRefreshRate();
@@ -619,6 +791,7 @@ extension _SessionViewer on _PhoneSessionPageState {
           if (_phase != RemotePhase.failed) _phase = RemotePhase.ended;
           _stopSessionMicrophone();
         });
+        _syncMobileInputState();
     }
     restoreDisplaysIfReady(
       _displays,
@@ -707,6 +880,20 @@ extension _SessionViewer on _PhoneSessionPageState {
     if (mounted) _decodeNotice.softwareH265(context, _stats, _useH264);
   }
 
+  Future<void> _openVideoCapabilitiesPage({
+    VideoCapability? initialFocus,
+    String? runtimeError,
+  }) => _runPortraitSubpage(
+    () => openVideoCapabilitiesPage(
+      context,
+      data: VideoCapabilitiesViewData.fromStats(
+        _stats,
+        initialFocus: initialFocus,
+        runtimeError: runtimeError,
+      ),
+    ),
+  );
+
   void _setVideoCodec(String preference, {String? feedbackColor}) {
     final viewer = _viewer;
     if (viewer == null || _stats.codecPending) return;
@@ -717,11 +904,6 @@ extension _SessionViewer on _PhoneSessionPageState {
           _ when _stats.usesColorStream => 'normal',
           _ => null,
         };
-    if (preference == 'h265-444' &&
-        !_stats.codecOptions.containsKey(preference)) {
-      _showError(_trueColorUnavailable(S.of(context)));
-      return;
-    }
     if (!_stats.canSelectCodec(preference) ||
         _qualityChange != null ||
         (color != null && _displays.busy)) {
@@ -732,6 +914,9 @@ extension _SessionViewer on _PhoneSessionPageState {
       }
       return;
     }
+    if (isVideoChoice(preference)) {
+      unawaited(VideoChoice.saveSessionCodec(preference));
+    }
     _startupCodec.cancel();
     _decodeNotice.dismiss();
     _releaseAllInput();
@@ -741,6 +926,28 @@ extension _SessionViewer on _PhoneSessionPageState {
     _setState(() => _stats = _stats.copyWith(codecPending: true));
     _streamStalls.settingsChanged();
     viewer.setVideoCodec(id, preference);
+  }
+
+  void _setSoftwareDecode(bool on) {
+    if (!mounted || !VideoChoice.supportsSoftwareDecode || _softwareDecode == on) {
+      return;
+    }
+    _setState(() => _softwareDecode = on);
+    unawaited(VideoChoice.setSoftwareDecode(on));
+    if (!_live || _phase != RemotePhase.streaming) return;
+    if (_remote?.isAssist == true) {
+      final zh = S.of(context).isZh;
+      showSessionHint(
+        context,
+        zh ? '已保存解码方式，下次连接生效' : 'Decoding mode saved; applies on next connection',
+      );
+      return;
+    }
+    _decodeNotice.dismiss();
+    _nativeDisplayNotice.dismiss();
+    _recovery.end();
+    _recovery.detail = null;
+    unawaited(_retryViewer(keepSwitching: true));
   }
 
   void _applyVideoQuality() {
@@ -758,6 +965,7 @@ extension _SessionViewer on _PhoneSessionPageState {
       saved: _m.streamLimit,
       screen: _displays.desktopSize(_stats),
       extendedSizes: _stats.extendedSizes,
+      modes: _stats.streamModes,
       fps: streamDisplayFrameRate(_preferredFrameRate, _displays.refreshMilliHz),
     );
     var changeFormat = _stats.formatReady && format != _requestedStreamFormat;
@@ -766,12 +974,12 @@ extension _SessionViewer on _PhoneSessionPageState {
       _requestedStreamFormat = format;
       changeFormat = false;
     }
-    final targetBitrate = _m.bitrateMbps == null
-        ? automaticBitrateLimit(_stats.maxBitrate)
-        : math.min(_m.bitrateMbps! * 1000000, _stats.maxBitrate);
-    final changeBitrate =
-        (_m.bitrateMbps != null || _requestedBitrate != null) &&
-        _requestedBitrate != targetBitrate;
+    // Keep automatic distinct from a custom cap equal to its numeric fallback.
+    final request = SessionBitrateRequest(_m.bitrateBps, _stats.maxBitrate);
+    final changeBitrate = _confirmedBitrate != request.limit;
+    if (changeFormat && format.fixedSize && experimentalStreamSize(format.limit) && changeBitrate) {
+      changeFormat = false;
+    }
     if (!changeFormat) {
       if (_startupCodec.take(_stats) case final String codec) {
         final id = _nextChangeId();
@@ -792,7 +1000,7 @@ extension _SessionViewer on _PhoneSessionPageState {
     _qualityChange = (
       id: id,
       revision: _qualityRevision,
-      bitrate: changeFormat ? null : targetBitrate,
+      bitrate: changeFormat ? null : request,
       format: changeFormat ? format : null,
     );
     _qualityResponseTimeout = Timer(
@@ -810,7 +1018,8 @@ extension _SessionViewer on _PhoneSessionPageState {
       viewer.setVideoFormat(id, format.limit.width.toInt(), format.limit.height.toInt(),
         format.fps, fixedSize: format.fixedSize);
     } else {
-      viewer.setBitrate(id, targetBitrate);
+      _controlBitrate = null;
+      viewer.setBitrate(id, request.bps, automatic: request.automatic);
     }
   }
 
@@ -821,13 +1030,26 @@ extension _SessionViewer on _PhoneSessionPageState {
     final fps = _stats.targetFps;
     if (fps == null || fps <= 0 || fps == _requestedRefreshRate) return;
     _requestedRefreshRate = fps;
-    unawaited(OpenRemoteNative.preferRefreshRate(fps));
+    unawaited(
+      OpenRemoteNative.preferRefreshRate(fps).then((applied) {
+        if (!mounted || _requestedRefreshRate != fps) return;
+        _streamStalls.event({
+          'kind': 'refresh-rate-request',
+          'requestedHz': fps,
+          if (applied > 0) 'displayHz': applied.round(),
+        });
+      }),
+    );
   }
 
   /// The session is over: the window goes back to the system's choice.
   void _releaseRefreshRate() {
     if (_requestedRefreshRate == 0) return;
     _requestedRefreshRate = 0;
+    _streamStalls.event(const {
+      'kind': 'refresh-rate-request',
+      'requestedHz': 0,
+    });
     unawaited(OpenRemoteNative.preferRefreshRate(0));
   }
 
@@ -858,7 +1080,18 @@ extension _SessionViewer on _PhoneSessionPageState {
     }
     if (!failed) {
       if (change.format != null) _requestedStreamFormat = change.format;
-      if (change.bitrate != null) _requestedBitrate = change.bitrate;
+      if (change.bitrate case final request?) {
+        _confirmedBitrate = request.confirmedLimit(event['bitrate']);
+        // A host may confirm a smaller limit. Never overwrite a newer edit.
+        final sameSelection = _m.bitrateBps == request.selected;
+        if (sameSelection) {
+          _setState(() => _stats = _stats.copyWith(bitrate: () => _confirmedBitrate));
+          if (!request.automatic && change.revision == _qualityRevision &&
+              _confirmedBitrate != _m.bitrateBps) {
+            _m.updateOptions(() => _m.bitrateBps = _confirmedBitrate);
+          }
+        }
+      }
     }
     _applyVideoQuality();
     return true;

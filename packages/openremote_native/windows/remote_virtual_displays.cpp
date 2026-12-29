@@ -16,68 +16,19 @@
 namespace openremote_native::virtual_display {
 namespace {
 
-struct Configuration {
-  std::vector<DISPLAYCONFIG_PATH_INFO> paths;
-  std::vector<DISPLAYCONFIG_MODE_INFO> modes;
-};
-
-Configuration Query(UINT32 flags, bool* succeeded = nullptr) {
-  if (succeeded) *succeeded = false;
-  // The path count can change between calls when a monitor arrives.
-  for (int attempt = 0; attempt < 3; ++attempt) {
-    UINT32 paths = 0, modes = 0;
-    if (::GetDisplayConfigBufferSizes(flags, &paths, &modes) != ERROR_SUCCESS) break;
-    Configuration config;
-    const LONG result = ReadDisplayConfig(paths, modes, config.paths, config.modes,
-        [flags](auto* np, auto* p, auto* nm, auto* m) {
-          return ::QueryDisplayConfig(flags, np, p, nm, m, nullptr);
-        });
-    if (result == ERROR_INSUFFICIENT_BUFFER) continue;
-    if (result != ERROR_SUCCESS) break;
-    if (succeeded) *succeeded = true;
-    return config;
-  }
-  return {};
-}
-
-template <class Info>
-void DeviceInfo(Info& info, DISPLAYCONFIG_DEVICE_INFO_TYPE type, LUID adapter, UINT32 id) {
-  info.header.type = type;
-  info.header.size = sizeof(info);
-  info.header.adapterId = adapter;
-  info.header.id = id;
-}
-
-std::wstring SourceName(const DISPLAYCONFIG_PATH_SOURCE_INFO& source) {
-  DISPLAYCONFIG_SOURCE_DEVICE_NAME info{};
-  DeviceInfo(info, DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, source.adapterId, source.id);
-  return ::DisplayConfigGetDeviceInfo(&info.header) == ERROR_SUCCESS ? info.viewGdiDeviceName : L"";
-}
-
 bool SameAdapter(LUID a, LUID b) { return a.HighPart == b.HighPart && a.LowPart == b.LowPart; }
 
 bool SameTarget(const DISPLAYCONFIG_PATH_TARGET_INFO& a, const DISPLAYCONFIG_PATH_TARGET_INFO& b) {
   return a.id == b.id && SameAdapter(a.adapterId, b.adapterId);
 }
 
-bool IsOwned(const DISPLAYCONFIG_PATH_INFO& path, bool require_openremote_instance = false) {
-  DISPLAYCONFIG_ADAPTER_NAME adapter{};
-  DeviceInfo(adapter, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, path.targetInfo.adapterId, 0);
-  if (::DisplayConfigGetDeviceInfo(&adapter.header) == ERROR_SUCCESS) {
-    std::wstring instance = adapter.adapterDevicePath;
-    std::transform(instance.begin(), instance.end(), instance.begin(),
-                   [](wchar_t c) { return static_cast<wchar_t>(std::towupper(c)); });
-    if (instance.find(L"OPENREMOTEVIRTUALDISPLAY") != std::wstring::npos) return true;
-  }
-  return !require_openremote_instance && IsVirtualDevice(SourceName(path.sourceInfo));
-}
-
 // The signed driver provisions connectors together. Windows desktop paths
 // join and leave independently; keep the driver's unused outputs detached.
-std::vector<DISPLAYCONFIG_PATH_INFO> Available(bool require_openremote_instance = false) {
+std::vector<DISPLAYCONFIG_PATH_INFO> Available() {
+  DisplayOwnership ownership;
   std::vector<DISPLAYCONFIG_PATH_INFO> result;
   for (const auto& path : Query(QDC_ALL_PATHS).paths) {
-    if (path.targetInfo.targetAvailable && IsOwned(path, require_openremote_instance)) result.push_back(path);
+    if (path.targetInfo.targetAvailable && ownership.Owns(path)) result.push_back(path);
   }
   return result;
 }
@@ -104,19 +55,20 @@ std::optional<Screen> Attach(const std::vector<DISPLAYCONFIG_PATH_INFO>& possibl
   auto active = Query(QDC_ONLY_ACTIVE_PATHS, &queried);
   if (!queried) return std::nullopt;
   // A late PnP activation can race the poll. Never add another screen to it.
+  DisplayOwnership ownership;
   if (only_if_idle && std::any_of(active.paths.begin(), active.paths.end(),
-                                 [](const auto& path) { return IsOwned(path); })) return std::nullopt;
+                                 [&](const auto& path) { return ownership.Owns(path); })) return std::nullopt;
   for (auto path : possible) {
     const auto used = [&path](const DISPLAYCONFIG_PATH_INFO& other) {
       return SameTarget(path.targetInfo, other.targetInfo) ||
              (path.sourceInfo.id == other.sourceInfo.id && SameAdapter(path.sourceInfo.adapterId, other.sourceInfo.adapterId));
     };
-    if (std::any_of(active.paths.begin(), active.paths.end(), used)) continue;
+    if (!ownership.Owns(path) || std::any_of(active.paths.begin(), active.paths.end(), used)) continue;
     const std::wstring device = SourceName(path.sourceInfo);
     if (device.empty()) continue;
     // Preserve the existing arrangement and place the new display to its right.
     POINTL origin{};
-    for (const auto& screen : Screens()) {
+    for (const auto& screen : Screens(/*identify_managed=*/false)) {
       if (screen.rect.right > origin.x) origin = {screen.rect.right, screen.rect.top};
     }
     DISPLAYCONFIG_MODE_INFO source{};
@@ -138,7 +90,7 @@ std::optional<Screen> Attach(const std::vector<DISPLAYCONFIG_PATH_INFO>& possibl
       continue;
     }
     for (int attempt = 0; attempt < 20; ++attempt) {
-      if (auto screen = FindScreen(device)) return screen;
+      if (auto screen = FindManagedScreen(device)) return screen;
       ::Sleep(75);
     }
     Apply(active);
@@ -216,8 +168,9 @@ int Capacity() {
 
 bool CloseScreen(const std::wstring& device) {
   auto config = Query(QDC_ONLY_ACTIVE_PATHS);
+  DisplayOwnership ownership;
   const auto found = std::find_if(config.paths.begin(), config.paths.end(), [&](const auto& path) {
-    return IsOwned(path) && SourceName(path.sourceInfo) == device;
+    return ownership.OwnsSource(path, config) && SourceName(path.sourceInfo) == device;
   });
   if (found == config.paths.end() || config.paths.size() < 2) return false;
   const auto source = found->sourceInfo.modeInfoIdx;
@@ -264,13 +217,13 @@ bool SetPrimary(const std::wstring& device) {
   return false;
 }
 
-std::optional<Screen> OpenScreen(int width, int height, bool provision_headless) {
+std::optional<Screen> OpenScreen(int width, int height, bool provision_headless, std::string* error) {
   if (!Installed() || !ValidSize(width, height)) return std::nullopt;
   auto available = Available();
   const bool provision = available.empty();
   if (provision) {
     const auto started = ::GetTickCount64();
-    if (!Request(true, width, height, nullptr, 4)) return std::nullopt;
+    if (!Request(true, width, height, error, 4)) return std::nullopt;
     const auto enabled = ::GetTickCount64();
     IdleDisplayOutputs idle_outputs;
     int last_owned_active = -1;
@@ -279,9 +232,10 @@ std::optional<Screen> OpenScreen(int width, int height, bool provision_headless)
       available = Available();
       const auto targets = Targets(available);
       int owned_active = 0;
+      DisplayOwnership ownership;
       bool active_known = false;
       for (const auto& path : Query(QDC_ONLY_ACTIVE_PATHS, &active_known).paths) {
-        if (IsOwned(path, true)) ++owned_active;
+        if (ownership.Owns(path)) ++owned_active;
       }
       if (owned_active == last_owned_active) {
         ++stable_checks;
@@ -291,8 +245,7 @@ std::optional<Screen> OpenScreen(int width, int height, bool provision_headless)
       }
       // Wait for all provisioned connectors to settle in active paths so late
       // PnP arrivals do not re-expand the desktop after we prune to one screen.
-      if (provision_headless && idle_outputs.ShouldAttach(targets, active_known && owned_active == 0) &&
-          std::all_of(available.begin(), available.end(), [](const auto& path) { return IsOwned(path, true); })) {
+      if (provision_headless && idle_outputs.ShouldAttach(targets, active_known && owned_active == 0)) {
         const auto attaching = ::GetTickCount64();
         const auto attached = Attach(available, width, height, true);
         channel_internal::RemoteLog(("virtual display idle attach wait_ms=" + std::to_string(attaching - enabled) +
@@ -316,8 +269,9 @@ std::optional<Screen> OpenScreen(int width, int height, bool provision_headless)
     // Only use this fast path for an exclusively OpenRemote headless desktop.
     if (provision_headless) {
       auto active = Query(QDC_ONLY_ACTIVE_PATHS);
+      DisplayOwnership ownership;
       if (active.paths.size() >= 2 && std::all_of(active.paths.begin(), active.paths.end(),
-          [](const auto& path) { return IsOwned(path, true); })) {
+          [&](const auto& path) { return ownership.Owns(path); })) {
         auto primary = std::find_if(active.paths.begin(), active.paths.end(), [&](const auto& path) {
           const auto index = path.sourceInfo.modeInfoIdx;
           return index < active.modes.size() && active.modes[index].sourceMode.position.x == 0 &&
@@ -328,7 +282,7 @@ std::optional<Screen> OpenScreen(int width, int height, bool provision_headless)
         const auto name = SourceName(keep.sourceInfo);
         active.paths = {keep};
         if (!name.empty() && Apply(active)) {
-          if (auto screen = FindScreen(name)) return screen;
+          if (auto screen = FindManagedScreen(name)) return screen;
         }
       }
     }
@@ -344,7 +298,7 @@ std::optional<Screen> OpenScreen(int width, int height, bool provision_headless)
         return std::nullopt;
       }
     }
-    if (first) return FindScreen(first->device);
+    if (first) return FindManagedScreen(first->device);
   }
   auto screen = Attach(available, width, height);
   if (!screen && provision && !provision_headless) Request(false, 0, 0, nullptr);
@@ -353,18 +307,19 @@ std::optional<Screen> OpenScreen(int width, int height, bool provision_headless)
 
 std::optional<Screen> OpenSecondScreen(int width, int height, bool* provisioned) {
   if (!Installed() || !AnyPhysicalScreen()) return std::nullopt;
-  auto paths = Available(true);
+  auto paths = Available();
   if (!paths.empty()) return Attach(paths, width, height);
   // Start just one connector when the OpenRemote driver is inactive.
   if (!Device().empty() || !Request(true, width, height, nullptr, 1)) return std::nullopt;
   *provisioned = true;
   for (int attempt = 0; attempt < 40; ++attempt) {
+    DisplayOwnership ownership;
     for (const auto& active : Query(QDC_ONLY_ACTIVE_PATHS).paths) {
-      if (IsOwned(active, true)) {
-        if (auto screen = FindScreen(SourceName(active.sourceInfo)); screen && screen->managed) return screen;
+      if (ownership.Owns(active)) {
+        if (auto screen = FindManagedScreen(SourceName(active.sourceInfo))) return screen;
       }
     }
-    paths = Available(true);
+    paths = Available();
     if (!paths.empty() && attempt >= 6) return Attach(paths, width, height);
     ::Sleep(150);
   }
@@ -385,8 +340,9 @@ bool PlaceSecondScreenOnRight(const std::wstring& device) {
   const POINTL position{edge->rect.right, edge->rect.top};
 
   auto config = Query(QDC_ONLY_ACTIVE_PATHS);
+  DisplayOwnership ownership;
   for (const auto& path : config.paths) {
-    if (!IsOwned(path, true) || SourceName(path.sourceInfo) != device) continue;
+    if (!ownership.OwnsSource(path, config) || SourceName(path.sourceInfo) != device) continue;
     const auto index = path.sourceInfo.modeInfoIdx;
     if (index >= config.modes.size() || config.modes[index].infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
       return false;
@@ -403,8 +359,9 @@ bool CloseSecondScreen(const std::wstring& device, bool provisioned) {
   bool disabled = !provisioned;
   if (provisioned) {
     const auto active = Query(QDC_ONLY_ACTIVE_PATHS);
+    DisplayOwnership ownership;
     const bool other_owned = std::any_of(active.paths.begin(), active.paths.end(), [&](const auto& path) {
-      return IsOwned(path, true) && SourceName(path.sourceInfo) != device;
+      return ownership.Owns(path) && SourceName(path.sourceInfo) != device;
     });
     disabled = other_owned || Request(false, 0, 0, nullptr);
   }
@@ -526,7 +483,8 @@ ManagedSpec SnapshotSpec(const Screen& screen) {
 // every spec in [specs]. Returns the reopened target screen at [target_index].
 std::optional<Screen> ReloadManagedScreens(const std::vector<ManagedSpec>& specs, size_t target_index,
                                            bool provision_headless,
-                                           const std::function<void()>& before_reload = {}) {
+                                           const std::function<void()>& before_reload = {},
+                                           std::string* error = nullptr) {
   // Never disable the sole headless MttVDD display during an active session:
   // Windows PnP vetoes removal of the last active display for ~15 s and breaks DXGI.
   if (provision_headless || !AnyPhysicalScreen()) return std::nullopt;
@@ -543,25 +501,25 @@ std::optional<Screen> ReloadManagedScreens(const std::vector<ManagedSpec>& specs
   if (before_reload) before_reload();
   bool disabled = false;
   for (int pass = 0; pass < 2 && !disabled; ++pass) {
-    if (!Request(false, 0, 0, nullptr)) return std::nullopt;
+    if (!Request(false, 0, 0, error)) return std::nullopt;
     for (int attempt = 0; attempt < 25; ++attempt) {
-      if (Available(true).empty()) {
+      if (Available().empty()) {
         disabled = true;
         break;
       }
       ::Sleep(75);
     }
   }
-  if (!disabled || !Available(true).empty()) return std::nullopt;
+  if (!disabled || !Available().empty()) return std::nullopt;
 
   const int count = (specs.size() == 1 && provision_headless) ? 1 : 4;
-  if (!Request(true, target.width, target.height, nullptr, count, extra_modes)) return std::nullopt;
+  if (!Request(true, target.width, target.height, error, count, extra_modes)) return std::nullopt;
 
   // Wait for the driver's outputs to appear and for DWM to finish auto-attaching
   // headless displays before mutating display paths.
   std::vector<DISPLAYCONFIG_PATH_INFO> available;
   for (int attempt = 0; attempt < 45; ++attempt) {
-    available = Available(true);
+    available = Available();
     const auto active_now = ManagedScreens();
     const bool ready = count == 1
                            ? (!available.empty() && (!provision_headless || !active_now.empty()))
@@ -579,8 +537,9 @@ std::optional<Screen> ReloadManagedScreens(const std::vector<ManagedSpec>& specs
   std::vector<Screen> active = ManagedScreens();
   if (provision_headless && active.size() > specs.size()) {
     auto config = Query(QDC_ONLY_ACTIVE_PATHS);
+    DisplayOwnership ownership;
     if (config.paths.size() == active.size() &&
-        std::all_of(config.paths.begin(), config.paths.end(), [](const auto& path) { return IsOwned(path, true); })) {
+        std::all_of(config.paths.begin(), config.paths.end(), [&](const auto& path) { return ownership.Owns(path); })) {
       std::vector<DISPLAYCONFIG_PATH_INFO> kept;
       kept.reserve(specs.size());
       for (const auto& path : config.paths) {
@@ -610,13 +569,13 @@ std::optional<Screen> ReloadManagedScreens(const std::vector<ManagedSpec>& specs
     active = ManagedScreens();
   }
   if (active.empty()) {
-    if (auto first = Attach(Available(true), specs[0].width, specs[0].height)) {
+    if (auto first = Attach(Available(), specs[0].width, specs[0].height)) {
       active.push_back(*first);
     }
   }
   while (active.size() < specs.size()) {
     const auto& next_spec = specs[active.size()];
-    auto attached = Attach(Available(true), next_spec.width, next_spec.height);
+    auto attached = Attach(Available(), next_spec.width, next_spec.height);
     if (!attached) break;
     active.push_back(*attached);
   }
@@ -643,12 +602,18 @@ std::optional<Screen> ReloadManagedScreens(const std::vector<ManagedSpec>& specs
 
 std::optional<Screen> AddScreenWithMode(int width, int height, int scale, bool provision_headless,
                                         std::wstring* next_device,
-                                        const std::function<void()>& before_reload) {
+                                        const std::function<void()>& before_reload,
+                                        std::string* error) {
   if (!Installed() || !ValidSize(width, height)) return std::nullopt;
   // Snapshot existing managed screens first in case a physical-monitor host
   // needs to reload MttVDD to register an uncommon custom resolution.
   const auto existing = ManagedScreens();
-  auto output = OpenScreen(width, height, provision_headless);
+  std::string failure;
+  auto output = OpenScreen(width, height, provision_headless, &failure);
+  if (!failure.empty()) {
+    if (error) *error = failure;
+    return std::nullopt;
+  }
   if (output && SetSize(output->device, width, height)) {
     if (scale > 0) SetScaleBestEffort(output->device, scale);
     auto refreshed = FindScreen(output->device);
@@ -674,7 +639,7 @@ std::optional<Screen> AddScreenWithMode(int width, int height, int scale, bool p
   added.scale = scale;
   added.primary = false;
   specs.push_back(added);
-  auto reloaded = ReloadManagedScreens(specs, specs.size() - 1, false, before_reload);
+  auto reloaded = ReloadManagedScreens(specs, specs.size() - 1, false, before_reload, error);
   if (reloaded) {
     if (next_device) *next_device = reloaded->device;
     or_log::Observe(or_log::Change::Created, width, height);
@@ -693,14 +658,13 @@ std::optional<Screen> AddScreenWithMode(int width, int height, int scale, bool p
 bool ConfigureScreen(const Screen& screen, int width, int height, int refresh_millihz, int scale,
                      std::wstring* next_device, const std::function<void()>& before_reload) {
   if (next_device) *next_device = screen.device;
-  if (!ValidSize(width, height)) return false;
+  if (!screen.managed || !ValidSize(width, height)) return false;
   // Zero-reload path: preloaded ratios/portrait modes switch via ChangeDisplaySettingsExW.
   if (SetSize(screen.device, width, height, refresh_millihz)) {
     or_log::Observe(or_log::Change::Mode, width, height, refresh_millihz);
     if (scale > 0) SetScaleBestEffort(screen.device, scale);
     return true;
   }
-  if (!screen.managed) return false;
   if (refresh_millihz != 0 && !ReloadableRate(refresh_millihz)) return false;
   // Never disable the sole headless MttVDD display to reload an unadvertised mode.
   if (!AnyPhysicalScreen()) return false;
@@ -805,18 +769,19 @@ bool RestoreDesktop(Desktop& saved, const std::function<bool()>& close_managed) 
   }
   if (sizes.empty()) {
     if (!Device().empty() && !close_managed()) return false;
-  } else if (Available(true).empty()) {
+  } else if (Available().empty()) {
     if (!Request(true, sizes.front().first, sizes.front().second, nullptr, 4, sizes)) return false;
-    for (int n = 0; n < 20 && Available(true).empty(); ++n) ::Sleep(100);
+    for (int n = 0; n < 20 && Available().empty(); ++n) ::Sleep(100);
   }
   // Re-enumeration can change the adapter LUID. Resolve the original
   // connector, never restore to an unrelated monitor with a reused GDI name.
   const auto available = Query(QDC_ALL_PATHS);
+  DisplayOwnership available_ownership;
   for (UINT32 i = 0; i < saved.count; ++i) {
     auto& path = saved.paths[i];
     const auto match = std::find_if(available.paths.begin(), available.paths.end(), [&](const auto& candidate) {
       if (candidate.sourceInfo.id != path.sourceInfo.id || candidate.targetInfo.id != path.targetInfo.id) return false;
-      if (saved.managed[i]) return IsOwned(candidate, true);
+      if (saved.managed[i]) return available_ownership.Owns(candidate);
       if (!saved.monitor[i][0]) return SameTarget(candidate.targetInfo, path.targetInfo);
       return MonitorPath(candidate.targetInfo) == saved.monitor[i];
     });
@@ -832,8 +797,9 @@ bool RestoreDesktop(Desktop& saved, const std::function<bool()>& close_managed) 
   if (!queried) return false;
   if (MatchesDesktop(saved, live, false)) return true;
   if (!saved.count) return false;
+  DisplayOwnership ownership;
   for (const auto& path : live.paths) {
-    if (!IsOwned(path) && std::none_of(saved.paths, saved.paths + saved.count, [&](const auto& old) {
+    if (!ownership.Owns(path) && std::none_of(saved.paths, saved.paths + saved.count, [&](const auto& old) {
           return SameTarget(path.targetInfo, old.targetInfo);
         })) return false;
   }
@@ -859,12 +825,12 @@ bool SaveDesktop() {
   saved.mode_count = static_cast<UINT32>(active.modes.size());
   std::copy(active.paths.begin(), active.paths.end(), saved.paths);
   std::copy(active.modes.begin(), active.modes.end(), saved.modes);
+  DisplayOwnership ownership;
   for (UINT32 i = 0; i < saved.count; ++i) {
     const auto& path = saved.paths[i];
     if (path.sourceInfo.modeInfoIdx >= saved.mode_count) return false;
     saved.dpi[i] = Scales(SourceName(path.sourceInfo)).current;
-    saved.managed[i] = IsOwned(path, true) ? 1 : 0;
-    if (!saved.managed[i] && IsOwned(path)) return false;
+    saved.managed[i] = ownership.Owns(path) ? 1 : 0;
     const auto monitor = MonitorPath(path.targetInfo);
     if (monitor.size() >= 128) return false;
     std::copy(monitor.begin(), monitor.end(), saved.monitor[i]);

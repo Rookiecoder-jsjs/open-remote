@@ -120,6 +120,23 @@ uint32_t UnicodeCodepointToKeySym(uint32_t cp) {
   return 0;
 }
 
+std::pair<int, int> ClampRelativeDelta(double dx, double dy) {
+  auto clamp_axis = [](double v) -> int {
+    if (!std::isfinite(v)) return 0;
+    return static_cast<int>(std::llround(std::clamp(v, -1200.0, 1200.0)));
+  };
+  return {clamp_axis(dx), clamp_axis(dy)};
+}
+
+bool TryCoalesceRelativeDelta(int cur_dx, int cur_dy, int add_dx, int add_dy, int& out_dx, int& out_dy) {
+  const int sum_x = cur_dx + add_dx;
+  const int sum_y = cur_dy + add_dy;
+  if (sum_x < -1200 || sum_x > 1200 || sum_y < -1200 || sum_y > 1200) return false;
+  out_dx = sum_x;
+  out_dy = sum_y;
+  return true;
+}
+
 std::pair<int, int> WheelAccumulator::Push(int dx, int dy) {
   // Open Remote sends pixel deltas where ~60 units correspond to one mouse notch
   // (matching packages/openremote_native/windows/remote_input.h: -dy * 2 vs 120).
@@ -326,8 +343,7 @@ struct X11Input::Impl {
           type_keysym(UnicodeCodepointToKeySym(cp));
         }
       } else if (kind == "move-relative") {
-        const int dx = std::clamp(json::Int(cmd, "dx"), -1200, 1200);
-        const int dy = std::clamp(json::Int(cmd, "dy"), -1200, 1200);
+        const auto [dx, dy] = ClampRelativeDelta(json::Num(cmd, "dx"), json::Num(cmd, "dy"));
         if (dx != 0 || dy != 0) {
           XTestFakeRelativeMotionEvent(dpy, dx, dy, CurrentTime);
           XFlush(dpy);
@@ -456,11 +472,27 @@ void X11Input::SetEnabled(bool enabled) {
 void X11Input::Handle(const JsonObject& input) {
   {
     std::lock_guard<std::mutex> lock(impl_->mu);
-    if (impl_->queue.size() > 512) {
-      const std::string kind = json::Str(input, "kind");
-      if (kind == "move" || kind == "move-relative") return;  // Drop stale motion on backlog.
+    const std::string kind = json::Str(input, "kind");
+    if (kind != "release" && (!impl_->started || !impl_->enabled)) return;
+    if (kind == "move-relative") {
+      const auto [add_dx, add_dy] = ClampRelativeDelta(json::Num(input, "dx"), json::Num(input, "dy"));
+      if (add_dx == 0 && add_dy == 0) return;
+      if (!impl_->queue.empty() && json::Str(impl_->queue.back(), "kind") == "move-relative") {
+        const auto [cur_dx, cur_dy] = ClampRelativeDelta(
+            json::Num(impl_->queue.back(), "dx"), json::Num(impl_->queue.back(), "dy"));
+        int merged_x = 0, merged_y = 0;
+        if (TryCoalesceRelativeDelta(cur_dx, cur_dy, add_dx, add_dy, merged_x, merged_y)) {
+          impl_->queue.back()["dx"] = merged_x;
+          impl_->queue.back()["dy"] = merged_y;
+          return;
+        }
+      }
+      if (impl_->queue.size() > 512) return;
+      impl_->queue.push_back(JsonObject{{"kind", "move-relative"}, {"dx", add_dx}, {"dy", add_dy}});
+    } else {
+      if (impl_->queue.size() > 512 && kind == "move") return;  // Drop stale absolute motion on backlog.
+      impl_->queue.push_back(input);
     }
-    impl_->queue.push_back(input);
   }
   impl_->cv.notify_one();
 }

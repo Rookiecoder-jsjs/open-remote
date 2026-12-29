@@ -63,8 +63,7 @@ class _IncomingRequestListenerState extends State<IncomingRequestListener> {
       _shown = null;
       _activeRequestRoute = null;
     }
-    final request =
-        g.incomingRequest ?? g.incomingFilesRequest ?? g.incomingTerminal;
+    final request = g.pendingRequest;
     if (_shown == null && request != null) {
       _shown = request;
       _requestNavigator = navigator;
@@ -79,7 +78,9 @@ class _IncomingRequestListenerState extends State<IncomingRequestListener> {
   }
 
   IncomingRequest? _currentRequest(IncomingRequest request) =>
-      request.terminalId != null
+      request.tool != null
+      ? widget.state.incomingTool
+      : request.terminalId != null
       ? widget.state.incomingTerminal
       : request.files
       ? widget.state.incomingFilesRequest
@@ -102,28 +103,60 @@ class _IncomingRequestListenerState extends State<IncomingRequestListener> {
             : request.assist && request.requesterUser.isNotEmpty
             ? '$baseName (${request.requesterUser})'
             : baseName;
-        final title = request.terminalId != null
-            ? s.incomingTerminal(displayName)
-            : request.files
-            ? s.incomingFiles(displayName)
-            : request.assist
-            ? (request.control
-                  ? s.incomingAssistControl(displayName)
-                  : s.incomingAssistView(displayName))
-            : (request.control
-                  ? s.incomingControl(displayName)
-                  : s.incomingView(displayName));
-        final hint = request.replacing
-            ? s.lanReplaceHint
-            : request.terminalId != null
-            ? (request.local ? s.lanTerminalHint : s.incomingTerminalHint)
-            : request.files
-            ? s.incomingFilesHint
-            : request.assist
-            ? (request.verified
-                  ? s.incomingAssistVerifiedHint
-                  : s.incomingAssistUnverifiedHint)
-            : s.incomingHint;
+        final tool = request.tool;
+        final assistHint = request.verified
+            ? s.incomingAssistVerifiedHint
+            : s.incomingAssistUnverifiedHint;
+        final (title, hint, grant) = switch (tool) {
+          HostTool.restart => (
+            s.restartDevice,
+            s.incomingPowerTool(displayName, s.restartDevice),
+            'allow',
+          ),
+          HostTool.shutdown => (
+            s.shutdownDevice,
+            s.incomingPowerTool(displayName, s.shutdownDevice),
+            'allow',
+          ),
+          HostTool.map => (
+            s.portMapping,
+            s.incomingPortMapping(displayName, request.port!),
+            'allow',
+          ),
+          HostTool.catalog => (
+            s.quickLaunch,
+            s.lanShareApps(displayName),
+            'allow',
+          ),
+          null when request.terminalId != null => (
+            s.incomingTerminal(displayName),
+            request.local ? s.lanTerminalHint : s.incomingTerminalHint,
+            'terminal',
+          ),
+          null when request.files => (
+            s.incomingFiles(displayName),
+            request.assist
+                ? '$assistHint\n${s.incomingFilesHint}'
+                : s.incomingFilesHint,
+            'files',
+          ),
+          null when request.assist => (
+            request.control
+                ? s.incomingAssistControl(displayName)
+                : s.incomingAssistView(displayName),
+            assistHint,
+            request.control ? 'control' : 'view',
+          ),
+          null => (
+            request.control
+                ? s.incomingControl(displayName)
+                : s.incomingView(displayName),
+            request.replacing
+                ? (request.local ? s.lanReplaceHint : s.accountReplaceHint)
+                : s.incomingHint,
+            request.control ? 'control' : 'view',
+          ),
+        };
         final platform = platformOf(request.platform);
         return ORDialog(
           title: title,
@@ -147,16 +180,10 @@ class _IncomingRequestListenerState extends State<IncomingRequestListener> {
               ),
             ORButton(
               label: s.accept,
-              onPressed: () => Navigator.pop(
-                context,
-                request.terminalId != null
-                    ? 'terminal'
-                    : request.files
-                    ? 'files'
-                    : request.control
-                    ? 'control'
-                    : 'view',
-              ),
+              variant: tool == HostTool.restart || tool == HostTool.shutdown
+                  ? ORButtonVariant.danger
+                  : ORButtonVariant.primary,
+              onPressed: () => Navigator.pop(context, grant),
             ),
           ],
           child: Text(hint, style: context.or.text.label),

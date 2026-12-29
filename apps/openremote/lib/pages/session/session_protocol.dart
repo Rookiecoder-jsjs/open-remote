@@ -7,11 +7,60 @@ import 'package:material_ui/material_ui.dart';
 import 'package:openremote_native/openremote_native.dart';
 
 import '../../strings.dart';
+import 'color_diagnostics.dart';
 import 'remote_models.dart';
 import 'remote_stats_tracker.dart';
 import 'session_displays.dart';
 import 'session_hint.dart';
 import 'stream_stall_monitor.dart';
+
+/// A quality-channel snapshot may be replayed when a peer reconnects.
+/// Show each transition once and never report an initial successful start.
+class SystemAudioNotice {
+  bool _interrupted = false;
+  bool _announced = false;
+  VoidCallback? _dismiss;
+
+  bool receive(BuildContext context, Object? kind, {required bool muted}) {
+    if (kind == 'system-audio-unavailable') {
+      if (_interrupted) return true;
+      _interrupted = true;
+      if (!muted) _show(context);
+      return true;
+    }
+    if (kind != 'system-audio-restored') return false;
+    if (!_interrupted) return true;
+    _interrupted = false;
+    if (_announced && !muted) {
+      _dismiss = showSessionHint(
+        context,
+        S.of(context).remoteSoundRestored,
+        kind: SessionHintKind.success,
+      );
+    }
+    _announced = false;
+    return true;
+  }
+
+  void _show(BuildContext context) {
+    _dismiss = showSessionHint(context, S.of(context).remoteSoundRetrying);
+    _announced = _dismiss != null;
+  }
+
+  void unmuted(BuildContext context) {
+    if (!_interrupted || _announced) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (context.mounted && _interrupted && !_announced) _show(context);
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  void reset() {
+    _dismiss?.call();
+    _dismiss = null;
+    _interrupted = _announced = false;
+  }
+}
 
 /// Display commands that temporarily change the remote capture pipeline and
 /// therefore invalidate live frame statistics until confirmed.
@@ -101,6 +150,9 @@ RemoteStats applyQualityOrVideoEvent(
     mode: e['mode'] as String?,
     encoder: encoder != null && encoder.isNotEmpty ? encoder : null,
     capture: capture != null && capture.isNotEmpty ? capture : null,
+    hostColorDiagnostics: ready
+        ? ColorDiagnostics.fromJson(e['colorDiagnostics'])
+        : null,
   );
 }
 

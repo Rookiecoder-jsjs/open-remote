@@ -118,7 +118,8 @@ type AccountStore struct {
 	ticketMu    sync.Mutex
 	tickets     map[string]*twoFactorTicket
 
-	registrationEnabled bool // protected by mu, including the final registration write
+	registrationEnabled bool        // protected by mu, including the final registration write
+	relayPolicy         RelayPolicy // protected by mu
 	wallpaperMu         sync.RWMutex
 	wallpaperUploads    bool
 }
@@ -153,6 +154,7 @@ func OpenAccounts(directory string) (*AccountStore, error) {
 	if data, err := os.ReadFile(store.wallpaperPolicyPath()); err == nil {
 		store.wallpaperUploads = strings.TrimSpace(string(data)) == "true"
 	}
+	store.relayPolicy = loadRelayPolicy(directory)
 	return store, nil
 }
 
@@ -714,6 +716,9 @@ func (s *AccountStore) purgeAccount(user string) error {
 		}
 	}
 	if err := os.Remove(s.favoritesPath(user)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := s.removeRelayPolicyUserLocked(user); err != nil {
 		return err
 	}
 	return os.Remove(s.userFile(user))

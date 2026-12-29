@@ -11,6 +11,7 @@ import 'package:openremote_native/openremote_native.dart';
 
 import '../../keyboard.dart';
 import '../../strings.dart';
+import '../video_settings.dart';
 import 'app_launcher.dart';
 import 'remote_models.dart';
 import 'session_displays.dart';
@@ -190,6 +191,12 @@ class SessionCoordinator extends ChangeNotifier {
   bool _localCursor = true;
   bool get localCursor => _localCursor;
 
+  bool _hostNativeTouch = false;
+  bool get hostNativeTouch => _hostNativeTouch;
+
+  bool _nativeTouch = false;
+  bool get nativeTouch => _nativeTouch;
+
   bool _actualSize = false;
   bool get actualSize => _actualSize;
 
@@ -198,6 +205,9 @@ class SessionCoordinator extends ChangeNotifier {
 
   bool _smooth = true;
   bool get smooth => _smooth;
+
+  bool _softwareDecode = false;
+  bool get softwareDecode => _softwareDecode;
 
   double _previewVolume = 80;
   double get previewVolume => _previewVolume;
@@ -257,6 +267,7 @@ class SessionCoordinator extends ChangeNotifier {
   VoidCallback? onSendSas;
   ValueChanged<int?>? onSetBitrate;
   ValueChanged<String>? onSetVideoCodec;
+  ValueChanged<bool>? onSetSoftwareDecode;
   ValueChanged<String>? onSetDisplayMode;
   VoidCallback? onAddVirtualDisplay;
   VoidCallback? onOpenUnlockDialog;
@@ -330,6 +341,7 @@ class SessionCoordinator extends ChangeNotifier {
     _syncDisplayTabs();
     _localCursor =
         preferences.read<bool>('localCursor', legacyKey: _cursorLegacyKey) ?? _localCursor;
+    _nativeTouch = preferences.read<bool>('nativeTouch') ?? _nativeTouch;
     _showNetworkOverlay =
         preferences.read<bool>('showNetwork', legacyKey: _networkLegacyKey) ?? _showNetworkOverlay;
     _actualSize = preferences.read<bool>('actualSize') ?? _actualSize;
@@ -339,6 +351,14 @@ class SessionCoordinator extends ChangeNotifier {
     _preferredBitrate = preferences.read<int>('bitrate') ?? _preferredBitrate;
     _preferredStreamLimit = readStreamResolution(preferences.read<String>('streamLimit'));
     _smooth = preferences.read<bool>('smooth') ?? _smooth;
+    if (VideoChoice.supportsSoftwareDecode) {
+      unawaited(VideoChoice.softwareDecode().then((on) {
+        if (!_disposed && _softwareDecode != on) {
+          _softwareDecode = on;
+          _publishStates();
+        }
+      }));
+    }
     final inputUid = preferences.read<String>('microphoneInputUid');
     if (inputUid != null && inputUid.isNotEmpty) _micInputUid = inputUid;
     _preferencesReady = true;
@@ -357,6 +377,7 @@ class SessionCoordinator extends ChangeNotifier {
     if (message != null) _problem = message;
     _connecting = nextPhase != RemotePhase.streaming;
     if (nextPhase == RemotePhase.failed || nextPhase == RemotePhase.ended) {
+      _hostNativeTouch = false;
       clearMicrophone();
     } else if (nextPhase != RemotePhase.streaming) {
       setMicrophoneStopped();
@@ -371,6 +392,7 @@ class SessionCoordinator extends ChangeNotifier {
     _phase = RemotePhase.connecting;
     _connecting = true;
     _problem = null;
+    _hostNativeTouch = false;
     clearMicrophone();
     _publishStates();
   }
@@ -388,6 +410,7 @@ class SessionCoordinator extends ChangeNotifier {
     _phase = RemotePhase.connecting;
     _problem = null;
     _assistProblem = null;
+    _hostNativeTouch = false;
     clearMicrophone();
     onTargetReconfigured?.call();
     _publishStates();
@@ -403,6 +426,7 @@ class SessionCoordinator extends ChangeNotifier {
     stats.value = RemoteStats(since: stats.value.since);
     _phase = RemotePhase.connecting;
     _connecting = true;
+    _hostNativeTouch = false;
     clearMicrophone();
     onMenuCloseRequested?.call();
     onTargetReconfigured?.call();
@@ -429,6 +453,23 @@ class SessionCoordinator extends ChangeNotifier {
     _publishStates();
   }
 
+  void setHostNativeTouch(bool supported) {
+    if (_hostNativeTouch == supported) return;
+    _hostNativeTouch = supported;
+    _publishStates();
+  }
+
+  void setNativeTouch(bool enabled) {
+    if (_nativeTouch == enabled) {
+      onMenuCloseRequested?.call();
+      return;
+    }
+    _nativeTouch = enabled;
+    preferences.write('nativeTouch', enabled);
+    onMenuCloseRequested?.call();
+    _publishStates();
+  }
+
   void setActualSize(bool on) {
     _actualSize = on;
     preferences.write('actualSize', on);
@@ -443,6 +484,18 @@ class SessionCoordinator extends ChangeNotifier {
     _publishStates();
   }
 
+  void setSoftwareDecode(bool on) {
+    if (_softwareDecode == on) {
+      onMenuCloseRequested?.call();
+      return;
+    }
+    _softwareDecode = on;
+    unawaited(VideoChoice.setSoftwareDecode(on));
+    onMenuCloseRequested?.call();
+    onSetSoftwareDecode?.call(on);
+    _publishStates();
+  }
+
   void setPreferredBitrate(int? bitrate) {
     final saved = bitrate ?? 0;
     _preferredBitrate = saved;
@@ -454,7 +507,7 @@ class SessionCoordinator extends ChangeNotifier {
 
   void setPreferredStreamLimit(Size? limit) {
     _preferredStreamLimit = limit;
-    preferences.write('streamLimit', limit == null ? 'auto' : resolutionLabel(limit));
+    preferences.write('streamLimit', limit == null ? 'auto' : savedStreamResolution(limit));
     onMenuCloseRequested?.call();
     _publishStates();
   }
@@ -569,6 +622,7 @@ class SessionCoordinator extends ChangeNotifier {
         if (!_micStarting || !_micInstalling) return;
         onToast?.call(
           _strings().micInstallOnHost(
+            downloading: event['stage'] == 'download',
             windows: _remote?.platform == 'windows',
             linux: _remote?.platform == 'linux',
           ),
@@ -803,6 +857,8 @@ class SessionCoordinator extends ChangeNotifier {
         if (wantView != viewOnly) toggleViewMode();
       case 'cmd.setLocalCursor':
         setLocalCursor(command.args['local'] != false);
+      case 'cmd.setNativeTouch':
+        setNativeTouch(command.args['enabled'] == true);
       case 'cmd.setActualSize':
         setActualSize(command.args['on'] == true);
       case 'cmd.toggleSendShortcuts':
@@ -855,6 +911,8 @@ class SessionCoordinator extends ChangeNotifier {
         }
       case 'cmd.quality.smooth':
         setSmooth(command.args['on'] == true);
+      case 'cmd.quality.softwareDecode':
+        setSoftwareDecode(command.args['on'] == true);
       case 'cmd.display.select':
         if (command.args['displayId'] case final String id) {
           if (multiScreen.split) {
@@ -949,7 +1007,11 @@ class SessionCoordinator extends ChangeNotifier {
   void _onStatsChanged() {
     multiScreen.rtt = stats.value.rtt;
     mainViewportState.value = _buildMainViewportState();
-    sharedState.value = _buildSharedState();
+    final nextShared = _buildSharedState();
+    if (nextShared != sharedState.value) {
+      sharedState.value = nextShared;
+      unawaited(ipcHub.broadcastShared(nextShared));
+    }
   }
 
   void _onSubStateChanged() => _publishStates();
@@ -984,6 +1046,10 @@ class SessionCoordinator extends ChangeNotifier {
     final fullScreenShortcut = LocalShortcut.fullScreen.available
         ? keyboard.local[LocalShortcut.fullScreen]!.caps(mac: false).join('+')
         : 'fn F';
+    final pointerLockShortcut =
+        keyboard.local[LocalShortcut.togglePointerLock]!
+            .caps(mac: _macShortcuts)
+            .join(_macShortcuts ? '' : '+');
     return SessionSharedState(
       sessionId: sessionId,
       deviceName: deviceName,
@@ -1045,14 +1111,18 @@ class SessionCoordinator extends ChangeNotifier {
           MicInputItem(uid: item.uid, name: item.name),
       ]),
       localCursor: _localCursor,
+      hostNativeTouch: _hostNativeTouch,
+      nativeTouch: _nativeTouch,
       actualSize: _actualSize,
       sendShortcuts: sendShortcuts && !viewOnly,
       nextDisplayShortcut: nextShortcut,
       viewModeShortcut: viewShortcut,
       fullScreenShortcut: fullScreenShortcut,
+      pointerLockShortcut: pointerLockShortcut,
       preferredBitrate: _preferredBitrate,
       preferredStreamLimit: _preferredStreamLimit,
       smooth: _smooth,
+      softwareDecode: _softwareDecode,
       remoteWindowsAvailable: remoteWindows.available,
       openWindowCount: remoteWindows.streams.length,
       canOpenFiles: _hasFilesHandler && _remote != null && _canControl,

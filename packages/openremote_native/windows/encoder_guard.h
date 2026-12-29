@@ -116,7 +116,28 @@ inline std::vector<EncoderBackend> PlanEncoderBackends(GpuVendor vendor, bool he
     if (!hevc && !av1) return {EncoderBackend::Software};
     return {};
   }
-  if (av1 || color != 0) return {EncoderBackend::Mft};
+  if (av1) return {EncoderBackend::Mft};
+  if (color == 1) {
+    // HEVC 4:4:4: try NVENC SDK directly on NVIDIA before MFT; AMD VCN/AMF
+    // exposes no 4:4:4 HEVC profile, so leave MFT as the sole probe.
+    std::vector<EncoderBackend> chain;
+    if (has_d3d_device && vendor == GpuVendor::Nvidia) {
+      chain.push_back(EncoderBackend::NvencSdk);
+    }
+    chain.push_back(EncoderBackend::Mft);
+    return chain;
+  }
+  if (color == 2) {
+    // HEVC Main 10 HDR10 (P010): try vendor direct SDK before MFT.
+    std::vector<EncoderBackend> chain;
+    if (has_d3d_device && vendor == GpuVendor::Amd) {
+      chain.push_back(EncoderBackend::Amf);
+    } else if (has_d3d_device && vendor == GpuVendor::Nvidia) {
+      chain.push_back(EncoderBackend::NvencSdk);
+    }
+    chain.push_back(EncoderBackend::Mft);
+    return chain;
+  }
 
   std::vector<EncoderBackend> chain;
   if (has_d3d_device && vendor == GpuVendor::Amd) {

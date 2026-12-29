@@ -226,6 +226,39 @@ func TestAssistSettingsAndCrossAccountSignaling(t *testing.T) {
 		t.Fatal("denied request rotated the temporary code")
 	}
 
+	// File access always uses its own request and verification result.
+	for _, code := range []string{settings.TempCode, ""} {
+		files := dial("account/files", hostSession.Token)
+		send(files, Message{Kind: "register", Device: &Device{ID: hostDevID, Name: "Host Mac", Platform: "macos", Accepts: true}})
+		read(files, "ready")
+		client := dial("controller", partnerSession.Token)
+		send(client, Message{Kind: "join", AssistTarget: settings.AssistID, VerifyCode: code, Source: partnerDevID, Mode: ModeFiles})
+		req := read(files, "request")
+		if req.Mode != ModeFiles || !req.Assist || req.Account || req.Verified != (code != "") {
+			t.Fatalf("incorrect file assistance request: %+v", req)
+		}
+		read(client, "waiting")
+		if req.Verified {
+			send(files, Message{Kind: "approval", Mode: ModeFiles, Files: true})
+			read(files, "accepted")
+			read(client, "accepted")
+			finishAssistSession(t, ctx, files, client)
+		} else {
+			send(files, Message{Kind: "approval", Mode: "deny"})
+			read(client, "error")
+			read(files, "end")
+			if err := readUntilClosed(ctx, files); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	terminal := dial("controller", partnerSession.Token)
+	send(terminal, Message{Kind: "join", AssistTarget: settings.AssistID, VerifyCode: fixed, Source: partnerDevID, Mode: ModeTerminal})
+	if m := read(terminal, "error"); !strings.Contains(m.Error, "终端仅限同账号") {
+		t.Fatalf("assistance must not grant terminal access: %+v", m)
+	}
+
 	// Connect with fixed password -> verified=true.
 	host = startHost()
 	cFixed := dial("controller", partnerSession.Token)

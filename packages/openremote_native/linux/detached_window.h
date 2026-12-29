@@ -68,7 +68,10 @@ struct Detached {
     slot=fl_value_get_int(fl_value_lookup_string(args,"slot"));
     app=fl_value_get_bool(fl_value_lookup_string(args,"app"));
     auto* view=fl_view_new_for_engine(engine);
-    const auto name="openremote_native/viewport/"+std::to_string(fl_view_get_id(view));
+    const auto view_id = fl_view_get_id(view);
+    g_object_set_data(G_OBJECT(window), "openremote-view-id",
+                      GINT_TO_POINTER(static_cast<gint>(view_id)));
+    const auto name="openremote_native/viewport/"+std::to_string(view_id);
     gtk_container_add(GTK_CONTAINER(window),GTK_WIDGET(view));
     g_autoptr(FlStandardMethodCodec) codec=fl_standard_method_codec_new();
     bridge=fl_method_channel_new(fl_engine_get_binary_messenger(fl_view_get_engine(view)),

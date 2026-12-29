@@ -98,6 +98,24 @@ void main() {
     );
     expect(events.removeLast(), {'kind': 'microphone-setup'});
 
+    // Preserve legacy callbacks and forward the two stages from newer hosts.
+    for (final stage in ['', 'download', 'install']) {
+      expect(
+        mic.handleViewerEvent({
+          'kind': 'microphone-setup',
+          'epoch': 1,
+          'stage': stage,
+        }),
+        isTrue,
+      );
+      final event = events.removeLast();
+      if (stage.isEmpty) {
+        expect(event, {'kind': 'microphone-setup'});
+      } else {
+        expect(event, {'kind': 'microphone-setup', 'stage': stage});
+      }
+    }
+
     // Stale epoch is ignored.
     expect(
       mic.handleViewerEvent({'kind': 'microphone-ready', 'epoch': 99}),

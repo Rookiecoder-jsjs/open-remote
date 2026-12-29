@@ -5,10 +5,12 @@
 
 #include "desktop.h"
 #include "linux_microphone_channel.h"
+#include "linux_pointer_lock_policy.h"
 #include "linux_viewer.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -63,6 +65,22 @@ struct RemoteCursorCache {
     const int src_w = gdk_pixbuf_get_width(raw);
     const int src_h = gdk_pixbuf_get_height(raw);
     if (src_w <= 0 || src_h <= 0) return nullptr;
+    if (gdk_pixbuf_get_has_alpha(raw) && gdk_pixbuf_get_n_channels(raw) >= 4) {
+      const guchar* px = gdk_pixbuf_read_pixels(raw);
+      const int rowstride = gdk_pixbuf_get_rowstride(raw);
+      const int ch = gdk_pixbuf_get_n_channels(raw);
+      bool has_visible = false;
+      for (int y = 0; y < src_h && !has_visible; ++y) {
+        const guchar* row = px + y * rowstride;
+        for (int x = 0; x < src_w; ++x) {
+          if (row[x * ch + 3] != 0) {
+            has_visible = true;
+            break;
+          }
+        }
+      }
+      if (!has_visible) return nullptr;
+    }
     const double base_w = (logical_w >= 8.0 && logical_w <= 96.0)
         ? logical_w
         : (src_w >= 48 ? static_cast<double>(src_w) / 2.0 : static_cast<double>(src_w));
@@ -288,28 +306,425 @@ void Tray(Desktop* d) {
       },d,nullptr);
 }
 
-// A seat grab belongs only to the foreground session window. Key events
-// still travel through Flutter so the existing layout and shortcut maps apply.
+// Coordinates GDK seat grabs between keyboard shortcut forwarding (SessionKeys)
+// and relative mouse capture (SessionPointerLock) so neither cancels the other.
+struct SessionPointerLock;
+
 struct SessionKeys {
   GtkWindow* window;
   bool wanted = false;
   GdkSeat* seat = nullptr;
-  void release() {
-    if (seat) gdk_seat_ungrab(seat);
-    seat = nullptr;
+  SessionPointerLock* pointer_lock = nullptr;
+  void release();
+  bool acquire();
+  ~SessionKeys();
+};
+
+struct SessionPointerLock {
+  GtkWindow* main_window;
+  FlMethodChannel* channel;
+  SessionKeys* keys = nullptr;
+  openremote_linux::LinuxPointerLockPolicy policy{8};
+  GtkWindow* locked_window = nullptr;
+  GdkSeat* seat = nullptr;
+  GdkCursor* blank_cursor = nullptr;
+  bool has_view_id = false;
+  int64_t view_id = 0;
+  bool has_rect = false;
+  double rect_l = 0, rect_t = 0, rect_w = 0, rect_h = 0;
+  gulong motion_sig = 0;
+  gulong button_press_sig = 0;
+  gulong button_release_sig = 0;
+  gulong scroll_sig = 0;
+  gulong active_sig = 0;
+  gulong state_sig = 0;
+  gulong grab_broken_sig = 0;
+  gulong configure_sig = 0;
+  gulong destroy_sig = 0;
+  guint flush_timer = 0;
+
+  static int64_t NowMs() { return g_get_monotonic_time() / 1000; }
+
+  static bool ReadDouble(FlValue* map, const char* key, double* out) {
+    if (!map || fl_value_get_type(map) != FL_VALUE_TYPE_MAP) return false;
+    FlValue* v = fl_value_lookup_string(map, key);
+    if (!v) return false;
+    if (fl_value_get_type(v) == FL_VALUE_TYPE_FLOAT) {
+      *out = fl_value_get_float(v);
+      return true;
+    }
+    if (fl_value_get_type(v) == FL_VALUE_TYPE_INT) {
+      *out = static_cast<double>(fl_value_get_int(v));
+      return true;
+    }
+    return false;
   }
-  bool acquire() {
-    if (!wanted || !gtk_window_is_active(window)) return false;
-    if (seat) return true;
-    auto* widget = GTK_WIDGET(window);
-    auto* candidate = gdk_display_get_default_seat(gtk_widget_get_display(widget));
-    if (gdk_seat_grab(candidate, gtk_widget_get_window(widget), GDK_SEAT_CAPABILITY_KEYBOARD,
-                      TRUE, nullptr, nullptr, nullptr, nullptr) != GDK_GRAB_SUCCESS) return false;
-    seat = candidate;
+
+  static bool ReadInt64(FlValue* map, const char* key, int64_t* out) {
+    if (!map || fl_value_get_type(map) != FL_VALUE_TYPE_MAP) return false;
+    FlValue* v = fl_value_lookup_string(map, key);
+    if (!v || fl_value_get_type(v) != FL_VALUE_TYPE_INT) return false;
+    *out = fl_value_get_int(v);
     return true;
   }
-  ~SessionKeys() { release(); }
+
+  void ParseRect(FlValue* args) {
+    double l = 0, t = 0, w = 0, h = 0;
+    if (ReadDouble(args, "left", &l) && ReadDouble(args, "top", &t) &&
+        ReadDouble(args, "width", &w) && ReadDouble(args, "height", &h) &&
+        w > 1.0 && h > 1.0) {
+      has_rect = true;
+      rect_l = l;
+      rect_t = t;
+      rect_w = w;
+      rect_h = h;
+    } else {
+      has_rect = false;
+    }
+  }
+
+  GtkWindow* ResolveWindow(bool with_view, int64_t target_view_id) const {
+    if (!with_view || target_view_id == 0) return main_window;
+    GtkWindow* found = nullptr;
+    GList* toplevels = gtk_window_list_toplevels();
+    for (GList* it = toplevels; it; it = it->next) {
+      auto* win = GTK_WINDOW(it->data);
+      const gint vid = GPOINTER_TO_INT(g_object_get_data(G_OBJECT(win), "openremote-view-id"));
+      if (vid != 0 && static_cast<int64_t>(vid) == target_view_id) {
+        found = win;
+        break;
+      }
+    }
+    g_list_free(toplevels);
+    return found ? found : main_window;
+  }
+
+  void WarpToAnchor() {
+    if (!locked_window) return;
+    GdkWindow* gwin = gtk_widget_get_window(GTK_WIDGET(locked_window));
+    if (!gwin) return;
+    int wx = 0, wy = 0;
+    gdk_window_get_origin(gwin, &wx, &wy);
+    const int ww = gdk_window_get_width(gwin);
+    const int wh = gdk_window_get_height(gwin);
+    const auto [ax, ay] = openremote_linux::LinuxPointerLockPolicy::ComputeAnchor(
+        wx, wy, ww, wh, has_rect, rect_l, rect_t, rect_w, rect_h);
+    policy.UpdateAnchor(ax, ay);
+    GdkSeat* s = seat ? seat : gdk_display_get_default_seat(gdk_window_get_display(gwin));
+    if (GdkDevice* ptr = s ? gdk_seat_get_pointer(s) : nullptr) {
+      gdk_device_warp(ptr, gdk_window_get_screen(gwin),
+                      static_cast<gint>(std::lround(ax)),
+                      static_cast<gint>(std::lround(ay)));
+    }
+  }
+
+  void CancelFlushTimer() {
+    if (flush_timer) {
+      g_source_remove(flush_timer);
+      flush_timer = 0;
+    }
+  }
+
+  void EmitDelta(double dx, double dy) {
+    if (!channel || (dx == 0.0 && dy == 0.0)) return;
+    g_autoptr(FlValue) map = fl_value_new_map();
+    fl_value_set_string_take(map, "kind", fl_value_new_string("delta"));
+    fl_value_set_string_take(map, "dx", fl_value_new_float(dx));
+    fl_value_set_string_take(map, "dy", fl_value_new_float(dy));
+    if (has_view_id) fl_value_set_string_take(map, "viewId", fl_value_new_int(view_id));
+    fl_method_channel_invoke_method(channel, "event", map, nullptr, nullptr, nullptr);
+  }
+
+  void FlushPending() {
+    CancelFlushTimer();
+    if (const auto delta = policy.Flush(NowMs())) {
+      EmitDelta(delta->first, delta->second);
+    }
+  }
+
+  void DisconnectSignals() {
+    if (!locked_window) return;
+    auto disc = [&](gulong& id) {
+      if (id && g_signal_handler_is_connected(locked_window, id)) {
+        g_signal_handler_disconnect(locked_window, id);
+      }
+      id = 0;
+    };
+    disc(motion_sig);
+    disc(button_press_sig);
+    disc(button_release_sig);
+    disc(scroll_sig);
+    disc(active_sig);
+    disc(state_sig);
+    disc(grab_broken_sig);
+    disc(configure_sig);
+    disc(destroy_sig);
+  }
+
+  bool Lock(FlValue* args) {
+    int64_t vid = 0;
+    const bool with_vid = ReadInt64(args, "viewId", &vid);
+    GtkWindow* win = ResolveWindow(with_vid, vid);
+    if (!win || !gtk_widget_get_visible(GTK_WIDGET(win)) || !gtk_window_is_active(win)) {
+      return false;
+    }
+    GdkWindow* gwin = gtk_widget_get_window(GTK_WIDGET(win));
+    if (!gwin || (gdk_window_get_state(gwin) & GDK_WINDOW_STATE_ICONIFIED) != 0) {
+      return false;
+    }
+
+    if (policy.locked) {
+      if (locked_window != win) {
+        Unlock("focus_lost", /*notify_dart=*/true);
+      } else {
+        has_view_id = with_vid;
+        view_id = vid;
+        ParseRect(args);
+        WarpToAnchor();
+        return true;
+      }
+    }
+
+    has_view_id = with_vid;
+    view_id = vid;
+    ParseRect(args);
+
+    GdkDisplay* display = gdk_window_get_display(gwin);
+    GdkSeat* candidate = gdk_display_get_default_seat(display);
+    if (!candidate) return false;
+
+    if (keys && keys->seat) {
+      gdk_seat_ungrab(keys->seat);
+      keys->seat = nullptr;
+    }
+
+    GdkCursor* cursor = gdk_cursor_new_for_display(display, GDK_BLANK_CURSOR);
+    GdkSeatCapabilities caps = GDK_SEAT_CAPABILITY_POINTER;
+    const bool keep_keys = keys && keys->wanted && win == keys->window && gtk_window_is_active(keys->window);
+    if (keep_keys) {
+      caps = static_cast<GdkSeatCapabilities>(caps | GDK_SEAT_CAPABILITY_KEYBOARD);
+    }
+    if (gdk_seat_grab(candidate, gwin, caps, TRUE, cursor, nullptr, nullptr, nullptr) != GDK_GRAB_SUCCESS) {
+      if (cursor) g_object_unref(cursor);
+      if (keep_keys && keys) keys->acquire();
+      return false;
+    }
+
+    seat = candidate;
+    blank_cursor = cursor;
+    locked_window = win;
+    if (keep_keys && keys) keys->seat = candidate;
+
+    int wx = 0, wy = 0;
+    gdk_window_get_origin(gwin, &wx, &wy);
+    const auto [ax, ay] = openremote_linux::LinuxPointerLockPolicy::ComputeAnchor(
+        wx, wy, gdk_window_get_width(gwin), gdk_window_get_height(gwin),
+        has_rect, rect_l, rect_t, rect_w, rect_h);
+    policy.BeginLock(ax, ay);
+    if (GdkDevice* ptr = gdk_seat_get_pointer(seat)) {
+      gdk_device_warp(ptr, gdk_window_get_screen(gwin),
+                      static_cast<gint>(std::lround(ax)),
+                      static_cast<gint>(std::lround(ay)));
+    }
+
+    gtk_widget_add_events(GTK_WIDGET(win),
+                          GDK_POINTER_MOTION_MASK | GDK_BUTTON_PRESS_MASK |
+                              GDK_BUTTON_RELEASE_MASK | GDK_SCROLL_MASK);
+
+    motion_sig = g_signal_connect(
+        win, "motion-notify-event",
+        G_CALLBACK(+[](GtkWidget* w, GdkEventMotion* e, gpointer data) -> gboolean {
+          auto* self = static_cast<SessionPointerLock*>(data);
+          if (!self->policy.locked) return FALSE;
+          if (!gtk_window_is_active(GTK_WINDOW(w))) {
+            self->Unlock("focus_lost", /*notify_dart=*/true);
+            return FALSE;
+          }
+          const auto outcome = self->policy.OnMotion(e->x_root, e->y_root, NowMs());
+          if (outcome.recenter && self->seat) {
+            if (GdkWindow* gw = gtk_widget_get_window(w)) {
+              if (GdkDevice* ptr = gdk_seat_get_pointer(self->seat)) {
+                gdk_device_warp(ptr, gdk_window_get_screen(gw),
+                                static_cast<gint>(std::lround(self->policy.anchor_x)),
+                                static_cast<gint>(std::lround(self->policy.anchor_y)));
+              }
+            }
+          }
+          if (outcome.emit) {
+            self->CancelFlushTimer();
+            self->EmitDelta(outcome.emit->first, outcome.emit->second);
+          } else if (outcome.schedule_flush && !self->flush_timer) {
+            self->flush_timer = g_timeout_add(
+                static_cast<guint>(self->policy.coalesce_interval_ms),
+                [](gpointer p) -> gboolean {
+                  auto* lock = static_cast<SessionPointerLock*>(p);
+                  lock->flush_timer = 0;
+                  lock->FlushPending();
+                  return FALSE;
+                },
+                self);
+          }
+          const bool any_button = (e->state & (GDK_BUTTON1_MASK | GDK_BUTTON2_MASK | GDK_BUTTON3_MASK)) != 0;
+          return any_button ? FALSE : TRUE;
+        }),
+        this);
+
+    auto flush_cb = G_CALLBACK(+[](GtkWidget*, GdkEvent*, gpointer data) -> gboolean {
+      auto* self = static_cast<SessionPointerLock*>(data);
+      if (self->policy.locked) self->FlushPending();
+      return FALSE;
+    });
+    button_press_sig = g_signal_connect(win, "button-press-event", flush_cb, this);
+    button_release_sig = g_signal_connect(win, "button-release-event", flush_cb, this);
+    scroll_sig = g_signal_connect(win, "scroll-event", flush_cb, this);
+
+    active_sig = g_signal_connect(
+        win, "notify::is-active",
+        G_CALLBACK(+[](GtkWindow* w, GParamSpec*, gpointer data) {
+          auto* self = static_cast<SessionPointerLock*>(data);
+          if (!gtk_window_is_active(w)) self->Unlock("focus_lost", /*notify_dart=*/true);
+        }),
+        this);
+    state_sig = g_signal_connect(
+        win, "window-state-event",
+        G_CALLBACK(+[](GtkWidget*, GdkEventWindowState* e, gpointer data) -> gboolean {
+          auto* self = static_cast<SessionPointerLock*>(data);
+          if ((e->new_window_state & GDK_WINDOW_STATE_ICONIFIED) != 0) {
+            self->Unlock("minimized", /*notify_dart=*/true);
+          } else if (self->policy.locked) {
+            self->WarpToAnchor();
+          }
+          return FALSE;
+        }),
+        this);
+    grab_broken_sig = g_signal_connect(
+        win, "grab-broken-event",
+        G_CALLBACK(+[](GtkWidget*, GdkEventGrabBroken*, gpointer data) -> gboolean {
+          static_cast<SessionPointerLock*>(data)->Unlock("focus_lost", /*notify_dart=*/true);
+          return FALSE;
+        }),
+        this);
+    configure_sig = g_signal_connect(
+        win, "configure-event",
+        G_CALLBACK(+[](GtkWidget*, GdkEvent*, gpointer data) -> gboolean {
+          auto* self = static_cast<SessionPointerLock*>(data);
+          if (self->policy.locked) self->WarpToAnchor();
+          return FALSE;
+        }),
+        this);
+    destroy_sig = g_signal_connect(
+        win, "destroy",
+        G_CALLBACK(+[](GtkWidget*, gpointer data) {
+          auto* self = static_cast<SessionPointerLock*>(data);
+          self->locked_window = nullptr;
+          self->Unlock("closed", /*notify_dart=*/true);
+        }),
+        this);
+
+    return true;
+  }
+
+  void Unlock(const char* reason, bool notify_dart) {
+    CancelFlushTimer();
+    DisconnectSignals();
+    const bool was_locked = policy.locked;
+    const bool prev_has_vid = has_view_id;
+    const int64_t prev_vid = view_id;
+    policy.EndLock();
+    locked_window = nullptr;
+    has_view_id = false;
+    view_id = 0;
+
+    if (seat) {
+      GdkSeat* old_seat = seat;
+      seat = nullptr;
+      if (keys && keys->seat == old_seat) keys->seat = nullptr;
+      gdk_seat_ungrab(old_seat);
+    }
+    if (blank_cursor) {
+      g_object_unref(blank_cursor);
+      blank_cursor = nullptr;
+    }
+    if (keys && keys->wanted && !gtk_widget_in_destruction(GTK_WIDGET(keys->window)) &&
+        gtk_window_is_active(keys->window)) {
+      keys->acquire();
+    }
+    if (was_locked && notify_dart && channel) {
+      g_autoptr(FlValue) map = fl_value_new_map();
+      fl_value_set_string_take(map, "kind", fl_value_new_string("state"));
+      fl_value_set_string_take(map, "locked", fl_value_new_bool(false));
+      fl_value_set_string_take(map, "reason", fl_value_new_string(reason));
+      if (prev_has_vid) fl_value_set_string_take(map, "viewId", fl_value_new_int(prev_vid));
+      fl_method_channel_invoke_method(channel, "event", map, nullptr, nullptr, nullptr);
+    }
+  }
+
+  ~SessionPointerLock() {
+    if (keys && keys->pointer_lock == this) keys->pointer_lock = nullptr;
+    Unlock("closed", /*notify_dart=*/false);
+    g_clear_object(&channel);
+  }
 };
+
+void SessionKeys::release() {
+  if (pointer_lock && pointer_lock->policy.locked && pointer_lock->locked_window == window) {
+    seat = nullptr;
+    return;
+  }
+  if (seat) gdk_seat_ungrab(seat);
+  seat = nullptr;
+}
+
+bool SessionKeys::acquire() {
+  if (!wanted || !gtk_window_is_active(window)) return false;
+  if (pointer_lock && pointer_lock->policy.locked && pointer_lock->locked_window == window) {
+    // Re-grab with combined pointer + keyboard capabilities so pointer lock stays intact.
+    GdkWindow* gwin = gtk_widget_get_window(GTK_WIDGET(window));
+    auto* candidate = gdk_display_get_default_seat(gtk_widget_get_display(GTK_WIDGET(window)));
+    if (candidate && gwin &&
+        gdk_seat_grab(candidate, gwin,
+                      static_cast<GdkSeatCapabilities>(GDK_SEAT_CAPABILITY_POINTER | GDK_SEAT_CAPABILITY_KEYBOARD),
+                      TRUE, pointer_lock->blank_cursor, nullptr, nullptr, nullptr) == GDK_GRAB_SUCCESS) {
+      pointer_lock->seat = candidate;
+      seat = candidate;
+      return true;
+    }
+    return false;
+  }
+  if (seat) return true;
+  auto* widget = GTK_WIDGET(window);
+  auto* candidate = gdk_display_get_default_seat(gtk_widget_get_display(widget));
+  if (gdk_seat_grab(candidate, gtk_widget_get_window(widget), GDK_SEAT_CAPABILITY_KEYBOARD,
+                    TRUE, nullptr, nullptr, nullptr, nullptr) != GDK_GRAB_SUCCESS) return false;
+  seat = candidate;
+  return true;
+}
+
+SessionKeys::~SessionKeys() {
+  if (pointer_lock && pointer_lock->keys == this) pointer_lock->keys = nullptr;
+  release();
+}
+
+void PointerLockCall(FlMethodChannel*, FlMethodCall* call, gpointer data) {
+  auto* lock = static_cast<SessionPointerLock*>(data);
+  const char* name = fl_method_call_get_name(call);
+  FlValue* args = fl_method_call_get_args(call);
+  if (!strcmp(name, "lock")) {
+    g_autoptr(FlValue) reply = fl_value_new_bool(lock->Lock(args));
+    fl_method_call_respond_success(call, reply, nullptr);
+  } else if (!strcmp(name, "updateRect")) {
+    if (lock->policy.locked) {
+      lock->ParseRect(args);
+      lock->WarpToAnchor();
+    }
+    fl_method_call_respond_success(call, nullptr, nullptr);
+  } else if (!strcmp(name, "unlock")) {
+    lock->Unlock("manual", /*notify_dart=*/false);
+    fl_method_call_respond_success(call, nullptr, nullptr);
+  } else {
+    fl_method_call_respond_not_implemented(call, nullptr);
+  }
+}
 
 void Keyboard(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   auto* keys = static_cast<SessionKeys*>(data);
@@ -421,6 +836,9 @@ void Dispatch(FlMethodChannel*,FlMethodCall* call,gpointer data) {
       if(c){
         d->cursors.active=c;
         if(auto* gwin=gtk_widget_get_window(target)) gdk_window_set_cursor(gwin,c);
+      } else if (d->cursors.active) {
+        d->cursors.active=nullptr;
+        if(auto* gwin=gtk_widget_get_window(target)) gdk_window_set_cursor(gwin,nullptr);
       }
     }
   }else if(m=="resetRemoteCursor"){
@@ -489,8 +907,16 @@ void AttachDesktop(GtkWindow* window,FlView* view,bool primary){
   g_autoptr(FlStandardMethodCodec) codec=fl_standard_method_codec_new();
   {
     auto* keys = new SessionKeys{window};
+    g_autoptr(FlMethodChannel) pointer_lock_ch = fl_method_channel_new(
+        fl_engine_get_binary_messenger(engine),
+        "openremote_native/pointer_lock", FL_METHOD_CODEC(codec));
+    auto* pointer_lock = new SessionPointerLock{
+        window, FL_METHOD_CHANNEL(g_object_ref(pointer_lock_ch)), keys};
+    keys->pointer_lock = pointer_lock;
     g_object_set_data_full(G_OBJECT(window), "session-keys", keys,
       [](gpointer p) { delete static_cast<SessionKeys*>(p); });
+    g_object_set_data_full(G_OBJECT(window), "session-pointer-lock", pointer_lock,
+      [](gpointer p) { delete static_cast<SessionPointerLock*>(p); });
     g_signal_connect(window, "notify::is-active", G_CALLBACK(+[](GtkWindow* w, GParamSpec*, gpointer data) {
       auto* keys = static_cast<SessionKeys*>(data);
       if (gtk_window_is_active(w)) keys->acquire(); else keys->release();
@@ -498,6 +924,7 @@ void AttachDesktop(GtkWindow* window,FlView* view,bool primary){
     g_autoptr(FlMethodChannel) keyboard=fl_method_channel_new(fl_engine_get_binary_messenger(engine),
         "openremote_native/keyboard",FL_METHOD_CODEC(codec));
     fl_method_channel_set_method_call_handler(keyboard,Keyboard,keys,nullptr);
+    fl_method_channel_set_method_call_handler(pointer_lock_ch, PointerLockCall, pointer_lock, nullptr);
   }
   g_autoptr(FlMethodChannel) channel=fl_method_channel_new(fl_engine_get_binary_messenger(engine),
       "openremote_native",FL_METHOD_CODEC(codec));

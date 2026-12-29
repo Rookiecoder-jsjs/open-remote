@@ -170,16 +170,31 @@ class InputThread {
     while (true) {
       EncodableMap next;
       bool unlock = false;
+      bool keep_alive = false;
       {
         std::unique_lock<std::mutex> lock(mutex_);
-        ready_.wait(lock, [this] { return stop_ || !queue_.empty(); });
+        const int wait_ms = input.NextTouchTimerMs();
+        if (wait_ms > 0) {
+          ready_.wait_for(lock, std::chrono::milliseconds(wait_ms), [this] { return stop_ || !queue_.empty(); });
+        } else {
+          ready_.wait(lock, [this] { return stop_ || !queue_.empty(); });
+        }
         if (stop_) return;
-        next = std::move(queue_.front().first);
-        unlock = queue_.front().second;
-        queue_.pop_front();
+        if (queue_.empty()) {
+          keep_alive = true;
+        } else {
+          next = std::move(queue_.front().first);
+          unlock = queue_.front().second;
+          queue_.pop_front();
+        }
       }
       if (!pipe_->Active()) return;
       AttachToInputDesktop();
+      if (keep_alive) {
+        input.KeepTouchAlive();
+        continue;
+      }
+      input.FlushTouchChordIfDue();
       if (unlock) {
         input.Release();
         auto result = remote_unlock::Run(next, [this] { return stop_.load() || !pipe_->Active(); });
@@ -273,6 +288,9 @@ int wmain(int argc, wchar_t** argv) {
   DeskLog("connected, input desktop " + InputDesktopName());
   pipe->Json({{V("kind"), V("desk-capabilities")},
               {V("protocol"), EncodableValue(2)}, {V("control"), EncodableValue(control)},
+              {V("streamCapsVersion"), EncodableValue(1)},
+              {V("streamEncoderProbe"), EncodableValue(true)},
+              {V("nativeTouch"), EncodableValue(RemoteInput::NativeTouchSupported())},
               {V("displayTarget"), EncodableValue(true)}, {V("displaySwitch"), EncodableValue(true)},
               {V("sessionUnlock"), EncodableValue(unlock)}, {V("av1"), EncodableValue(true)},
               {V("bitrateConfirmation"), EncodableValue(true)}, {V("hevcColor"), EncodableValue(true)},
@@ -288,6 +306,7 @@ int wmain(int argc, wchar_t** argv) {
   InputThread input(pipe);
   std::shared_ptr<ScreenStreamer> streamer;
   int active_capture_id = 0;
+  StreamEncoderProbe stream_probe;
   auto multiscreen = std::make_unique<MultiScreenCapture>();
   // Tells the app which desktop is up (it shows "locked" to the viewer).
   std::atomic<bool> done{false};
@@ -322,7 +341,12 @@ int wmain(int argc, wchar_t** argv) {
       continue;
     }
     if (what != "input") DeskLog("command " + what);
-    if (what == "start") {
+    if (what == "stream-probe" && streamer) {
+      std::weak_ptr<Pipe> destination = pipe;
+      stream_probe.Start(*command, streamer->encoder_telemetry(), [destination](const EncodableMap& reply) {
+        if (auto connection = destination.lock()) connection->Json(reply);
+      });
+    } else if (what == "start") {
       if (streamer) streamer->Stop();
       CaptureFormat format;
       format.limit_width = static_cast<int>(json::Num(*command, "limitWidth", 1920));
@@ -330,6 +354,7 @@ int wmain(int argc, wchar_t** argv) {
       format.fps = static_cast<int>(json::Num(*command, "fps", 30));
       format.bitrate = static_cast<int>(json::Num(*command, "bitrate", 2000000));
       format.hevc = json::Bool(*command, "hevc");
+      format.native_pixels = json::Bool(*command, "nativePixels");
       format.av1 = json::Bool(*command, "av1");
       format.encoder = json::Str(*command, "encoder");
       const auto color = json::Num(*command, "color");

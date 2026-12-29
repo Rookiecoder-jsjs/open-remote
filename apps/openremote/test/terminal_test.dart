@@ -67,7 +67,7 @@ void main() {
     expect(html, isNot(contains('<script src=')));
   });
   test(
-    'saved approval preferences do not gate authenticated device sessions',
+    'retired approval preferences do not gate authenticated device sessions',
     () async {
       for (final approval in [false, true]) {
         for (final legacy in [false, true]) {
@@ -105,6 +105,34 @@ void main() {
       }
     },
   );
+  test('local confirmation persists and applies to each account and LAN terminal', () async {
+    SharedPreferences.setMockInitialValues({'host.confirmRemoteAccess': true});
+    final appearance = ORAppearance();
+    final state = AppState(appearance: appearance);
+    addTearDown(appearance.dispose);
+    addTearDown(state.dispose);
+    await state.restore();
+    expect(state.requireApproval, isTrue);
+    final event = <String, Object?>{
+      'kind': 'request', 'mode': 'terminal', 'source': 'a' * 32, 'verified': true,
+    };
+    for (final local in [false, true]) {
+      final id = local ? 'lan:terminal' : 'account';
+      final e = {...event, 'account': !local};
+      final first = state.requestTerminalAccess(id, e, local: local);
+      final pending = state.incomingTerminal!;
+      await state.answerRequest('terminal', request: pending);
+      expect(await first, isTrue);
+      final second = state.requestTerminalAccess(id, e, local: local);
+      await state.answerRequest('terminal', request: pending);
+      expect(state.incomingTerminal, isNotNull);
+      await state.answerRequest('deny', request: state.incomingTerminal);
+      expect(await second, isFalse);
+    }
+    await state.setRequireApproval(false);
+    expect(await state.requestTerminalAccess('direct', {...event, 'account': true}), isTrue);
+    expect((await SharedPreferences.getInstance()).getBool('host.confirmRemoteAccess'), isFalse);
+  });
   test('direct access requires the right service, transport and verification', () {
     for (final (service, mode) in [
       (HostService.desktop, 'view'),
@@ -120,6 +148,11 @@ void main() {
           'verified': true,
         };
         expect(service.canAccept(request, local: local), isTrue);
+        // A verified LAN desktop with approval on already passed the handoff prompt.
+        expect(service.canAccept(request, local: local, requireApproval: true),
+            local && service == HostService.desktop);
+        expect(service.canAccept({...request, 'verified': false}, local: local, requireApproval: true),
+            isFalse);
         expect(service.canAccept(request, local: !local), isFalse);
         for (final other in HostService.values.where((v) => v != service)) {
           expect(other.canAccept(request, local: local), isFalse);
@@ -135,6 +168,39 @@ void main() {
         }
       }
     }
+  });
+  test('verified assistance covers only the requested desktop or files mode', () {
+    for (final (service, mode) in [
+      (HostService.desktop, 'control'),
+      (HostService.desktop, 'view'),
+      (HostService.files, 'files'),
+    ]) {
+      final request = <String, Object?>{
+        'kind': 'request',
+        'mode': mode,
+        'assist': true,
+        'verified': true,
+      };
+      expect(service.canAccept(request, local: false), isTrue);
+      expect(service.canAccept(request, local: false, requireApproval: true), isFalse);
+      expect(service.canAccept(request, local: true), isFalse);
+      for (final other in HostService.values.where((v) => v != service)) {
+        expect(other.canAccept(request, local: false), isFalse);
+      }
+      for (final invalid in [
+        {...request, 'verified': false},
+        {...request, 'verified': 'true'},
+        {...request}..remove('verified'),
+        {...request, 'account': true},
+        {...request, 'assist': false},
+        {...request, 'mode': 'terminal'},
+      ]) {
+        expect(service.canAccept(invalid, local: false), isFalse);
+      }
+    }
+    expect(HostService.terminal.canAccept({
+      'kind': 'request', 'mode': 'terminal', 'assist': true, 'verified': true,
+    }, local: false), isFalse);
   });
   test('Phone and desktop offer one primary terminal action', () {
     for (final phone in [true, false]) {

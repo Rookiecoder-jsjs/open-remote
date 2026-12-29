@@ -10,12 +10,14 @@ import Flutter
 import Foundation
 import Network
 import OpenRemoteViewerCore
+import UIKit
 
-/// Latest decoded frame for Flutter's `Texture` widget on iOS.
+/// A single queue shared by the Flutter texture and the optional Metal output.
 final class RemoteVideoTexture: NSObject, FlutterTexture {
   private let registry: FlutterTextureRegistry
   private let lock = NSLock()
   private var latest: CVPixelBuffer?
+  private var latestHdrSerial: UInt32 = 0
   private var colorShown: (() -> Void)?
   private var active = true
   private(set) var textureId: Int64 = 0
@@ -28,6 +30,12 @@ final class RemoteVideoTexture: NSObject, FlutterTexture {
   private var largestOutputGapNs: UInt64 = 0
   private var outputGaps50 = 0
   private var outputGaps = 0
+  private var renderCount = 0
+  private var lastPresentedTime: CFTimeInterval = 0
+  private var largestRenderGapMs: Double = 0
+  private var screenHz: Double = 60.0
+  private var liveHzTotal: Double = 0.0
+  private var liveHzCount = 0
   // Smooth playback (流畅优先, as on macOS): hand Flutter decoded frames in order,
   // one per display refresh, instead of only the newest. When the host's clock
   // and this display's drift into phase, two frames land between refreshes and
@@ -35,25 +43,145 @@ final class RemoteVideoTexture: NSObject, FlutterTexture {
   // most 2 wait, and a backlog that lasts ~0.5 s is skipped. On by default;
   // ORRemoteViewer.setSmooth turns it off.
   private var fifo = true
-  private var pending: [(image: CVPixelBuffer, colorShown: (() -> Void)?, at: DispatchTime)] = []
+  private var pending: [(image: CVPixelBuffer, colorShown: (() -> Void)?, at: DispatchTime, hdrSerial: UInt32)] = []
   private var backlog = 0
   var onFirstOutput: (() -> Void)?
   var onSize: ((Int, Int) -> Void)?
   var onPictureFrame: (@MainActor (CVPixelBuffer) -> Void)?
+  var onNativeDisplay: ((Int64, Bool, String?) -> Void)?
+  var onHDRPresented: ((UInt32) -> Void)?
+  var onHDRUnavailable: (() -> Void)?
+  private weak var nativeView: MobileVideoView?
+  private var lastGeneration: Int64 = 0
+  private var cropRect = SIMD4<Float>(0, 0, 1, 1)
 
   init(registry: FlutterTextureRegistry) {
     self.registry = registry
     super.init()
     textureId = registry.register(self)
+    DispatchQueue.main.async { [weak self] in
+      let hz = Double(UIScreen.main.maximumFramesPerSecond)
+      guard let self, hz > 0 else { return }
+      self.lock.lock()
+      self.screenHz = hz
+      self.lock.unlock()
+    }
+  }
+
+  @MainActor
+  func attach(_ view: MobileVideoView) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard active, onNativeDisplay != nil, view.generation > 0, view.generation >= lastGeneration else { return false }
+    lastGeneration = view.generation
+    nativeView = view
+    return true
+  }
+
+  @MainActor
+  func detach(_ view: MobileVideoView) {
+    lock.lock()
+    guard active, nativeView === view else { lock.unlock(); return }
+    nativeView = nil
+    lock.unlock()
+    registry.textureFrameAvailable(textureId)
+  }
+
+  @MainActor
+  func display(_ view: MobileVideoView, ready: Bool, why: String? = nil) {
+    guard nativeView === view else { return }
+    onNativeDisplay?(view.generation, ready, why)
+  }
+
+  var nativeCrop: SIMD4<Float> {
+    lock.lock()
+    defer { lock.unlock() }
+    return cropRect
+  }
+
+  @MainActor
+  func setNativeCrop(u0: Float, v0: Float, uw: Float, vh: Float) {
+    let clampedU0 = min(max(u0, 0), 1)
+    let clampedV0 = min(max(v0, 0), 1)
+    let clampedUW = min(max(uw, 1e-4), max(1e-4, 1 - clampedU0))
+    let clampedVH = min(max(vh, 1e-4), max(1e-4, 1 - clampedV0))
+    let rect = SIMD4<Float>(clampedU0, clampedV0, clampedUW, clampedVH)
+    lock.lock()
+    cropRect = rect
+    let view = nativeView
+    lock.unlock()
+    view?.setCrop(rect)
+  }
+
+  private lazy var bgraContext = CIContext(options: [.cacheIntermediates: false])
+
+  private func bgraCopy(of image: CVPixelBuffer) -> CVPixelBuffer? {
+    let w = CVPixelBufferGetWidth(image)
+    let h = CVPixelBufferGetHeight(image)
+    guard w > 0, h > 0 else { return nil }
+    var dst: CVPixelBuffer?
+    let attrs: [String: Any] = [
+      kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+      kCVPixelBufferMetalCompatibilityKey as String: true,
+    ]
+    guard CVPixelBufferCreate(
+      kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &dst
+    ) == kCVReturnSuccess, let dst else { return nil }
+    bgraContext.render(CIImage(cvPixelBuffer: image), to: dst)
+    return dst
   }
 
   func copyPixelBuffer() -> Unmanaged<CVPixelBuffer>? {
+    guard let frame = takeFrame(for: nil) else { return nil }
+    if let shown = frame.shown { DispatchQueue.main.async(execute: shown) }
+    let image = frame.image
+    if CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_32BGRA,
+       let converted = bgraCopy(of: image) {
+      return Unmanaged.passRetained(converted)
+    }
+    return Unmanaged.passRetained(image)
+  }
+
+  typealias Frame = (image: CVPixelBuffer, shown: (() -> Void)?, published: DispatchTime?, hdrSerial: UInt32)
+
+  @MainActor
+  func isAttached(_ view: MobileVideoView) -> Bool { nativeView === view }
+
+  @MainActor
+  func reportHDRPresented(_ serial: UInt32) { onHDRPresented?(serial) }
+
+  @MainActor
+  func reportHDRUnavailable() { onHDRUnavailable?() }
+
+  func isNextFrameHDR(for view: MobileVideoView) -> Bool {
     lock.lock()
     defer { lock.unlock() }
+    guard active, nativeView === view else { return false }
+    if fifo, let first = pending.first { return first.hdrSerial != 0 }
+    return latestHdrSerial != 0
+  }
+
+  func hasPendingFrame(for view: MobileVideoView) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return active && nativeView === view && (!counted || !pending.isEmpty)
+  }
+
+  func takeFrame(for view: MobileVideoView?, redraw: Bool = false) -> Frame? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard active else { return nil }
+    if let view {
+      guard nativeView === view, redraw || !counted || !pending.isEmpty else { return nil }
+    } else if nativeView != nil {
+      // A raster callback for the cover must not advance the FIFO or confirm 4:4:4.
+      return latest.map { ($0, nil, nil, latestHdrSerial) }
+    }
     var again = false
     if fifo, active, !pending.isEmpty {
       let next = pending.removeFirst()
       latest = next.image
+      latestHdrSerial = next.hdrSerial
       colorShown = next.colorShown
       publishedAt = next.at
       counted = false
@@ -65,47 +193,88 @@ final class RemoteVideoTexture: NSObject, FlutterTexture {
       again = !pending.isEmpty
     }
     guard active, let latest else { return nil }
-    if again {
+    if again && view == nil {
       DispatchQueue.main.async { [weak self] in
-        guard let self else { return }
+        guard let self, self.nativeView == nil, self.active else { return }
         self.registry.textureFrameAvailable(self.textureId)
       }
     }
-    if !counted {
-      counted = true
-      let now = DispatchTime.now()
-      displayTotal += Double(now.uptimeNanoseconds - publishedAt.uptimeNanoseconds) / 1e6
-      if let lastOutput {
-        let gap = now.uptimeNanoseconds - lastOutput.uptimeNanoseconds
-        if gap > 50_000_000 { outputGaps50 += 1 }
-        if gap > 100_000_000 { outputGaps += 1 }
-        largestOutputGapNs = max(largestOutputGapNs, gap)
-      } else {
-        DispatchQueue.main.async { [weak self] in self?.onFirstOutput?() }
-      }
-      lastOutput = now
-      displayCount += 1
-    }
-    if let shown = colorShown {
-      colorShown = nil
-      DispatchQueue.main.async(execute: shown)
-    }
-    return Unmanaged.passRetained(latest)
+    let fresh = counted ? nil : publishedAt
+    counted = true
+    if view == nil, let fresh { recordOutputLocked(fresh) }
+    let shown = colorShown
+    // Preserve the acknowledgement for a redraw or a failed Metal handoff.
+    // colorShown checks the request and only confirms it once.
+    if view == nil { colorShown = nil }
+    return (latest, shown, fresh, latestHdrSerial)
   }
 
-  func publish(_ image: CVPixelBuffer, colorShown: (() -> Void)? = nil) {
+  @MainActor
+  func presented(_ frame: Frame, by view: MobileVideoView, presentedTime: CFTimeInterval = 0) {
+    guard isAttached(view) else { return }
+    let hz = Double(view.window?.windowScene?.screen.maximumFramesPerSecond ?? 60)
+    lock.lock()
+    screenHz = hz
+    if let published = frame.published {
+      recordOutputLocked(published)
+    }
+    if presentedTime > 0 {
+      if lastPresentedTime > 0 {
+        let gapMs = (presentedTime - lastPresentedTime) * 1000.0
+        if gapMs >= 4.0 {
+          if gapMs < 5000.0 { largestRenderGapMs = max(largestRenderGapMs, gapMs) }
+          lastPresentedTime = presentedTime
+          renderCount += 1
+        }
+      } else {
+        lastPresentedTime = presentedTime
+        renderCount += 1
+      }
+    }
+    lock.unlock()
+    frame.shown?()
+  }
+
+  func recordLiveDisplayHz(_ hz: Double) {
+    guard hz.isFinite, hz >= 10, hz <= 500 else { return }
+    lock.lock()
+    liveHzTotal += hz
+    liveHzCount += 1
+    lock.unlock()
+  }
+
+  // Delivery latency includes callback scheduling; never count a resize redraw.
+  private func recordOutputLocked(_ published: DispatchTime) {
+    let now = DispatchTime.now()
+    displayTotal += Double(now.uptimeNanoseconds - published.uptimeNanoseconds) / 1e6
+    if let lastOutput {
+      let gap = now.uptimeNanoseconds - lastOutput.uptimeNanoseconds
+      if gap > 50_000_000 { outputGaps50 += 1 }
+      if gap > 100_000_000 { outputGaps += 1 }
+      largestOutputGapNs = max(largestOutputGapNs, gap)
+    } else {
+      DispatchQueue.main.async { [weak self] in self?.onFirstOutput?() }
+    }
+    lastOutput = now
+    displayCount += 1
+  }
+
+  func publish(_ image: CVPixelBuffer, colorShown: (() -> Void)? = nil, hdrSerial: UInt32 = 0) {
     lock.lock()
     guard active else {
       lock.unlock()
       return
     }
-    // strategy: D3
     if fifo {
-      pending.append((image, colorShown, .now()))
+      pending.append((image, colorShown, .now(), hdrSerial))
       if pending.count > 2 { pending.removeFirst() }
-      if latest == nil { latest = image }  // snapshot / first frame
+      if latest == nil {
+        latest = image  // snapshot / first frame
+        latestHdrSerial = hdrSerial
+      }
     } else {
       latest = image
+      latestHdrSerial = hdrSerial
       self.colorShown = colorShown
       publishedAt = .now()
       counted = false
@@ -122,7 +291,8 @@ final class RemoteVideoTexture: NSObject, FlutterTexture {
         self.announced = size
         self.onSize?(size.0, size.1)
       }
-      self.registry.textureFrameAvailable(self.textureId)
+      if let view = self.nativeView { view.draw() }
+      else { self.registry.textureFrameAvailable(self.textureId) }
       self.onPictureFrame?(image)
     }
   }
@@ -142,6 +312,7 @@ final class RemoteVideoTexture: NSObject, FlutterTexture {
     fifo = on
     if !on, let last = pending.last {
       latest = last.image
+      latestHdrSerial = last.hdrSerial
       colorShown = last.colorShown
       publishedAt = last.at
       counted = false
@@ -162,23 +333,36 @@ final class RemoteVideoTexture: NSObject, FlutterTexture {
     return (png, CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image))
   }
 
-  func takeDisplayStats() -> (count: Int, averageMs: Double?, maxGapMs: Double?, gaps: Int, gaps50: Int) {
+  func takeDisplayStats() -> (count: Int, averageMs: Double?, maxGapMs: Double?, gaps: Int, gaps50: Int, renderCount: Int, renderMaxGapMs: Double?, displayHz: Double, liveDisplayHz: Double?, nativeActive: Bool) {
     lock.lock()
     defer { lock.unlock() }
     let count = displayCount
     let average = count > 0 ? displayTotal / Double(count) : nil
     let maxGap = largestOutputGapNs > 0 ? Double(largestOutputGapNs) / 1e6 : nil
+    let isNative = nativeView != nil
+    let renCount = renderCount > 0 ? renderCount : count
+    let renMaxGap = renderCount > 0 ? (largestRenderGapMs > 0 ? largestRenderGapMs : nil) : maxGap
+    let hz = screenHz
+    let liveHz = liveHzCount > 0
+      ? liveHzTotal / Double(liveHzCount)
+      : OpenRemoteNativePlugin.currentLiveRefreshHz()
     displayTotal = 0
     displayCount = 0
     largestOutputGapNs = 0
+    renderCount = 0
+    largestRenderGapMs = 0
+    liveHzTotal = 0
+    liveHzCount = 0
     defer { outputGaps = 0; outputGaps50 = 0 }
-    return (count, average, maxGap, outputGaps, outputGaps50)
+    return (count, average, maxGap, outputGaps, outputGaps50, renCount, renMaxGap, hz, liveHz, isNative)
   }
 
   func dispose() {
     lock.lock()
     let wasActive = active
     active = false
+    nativeView = nil
+    onNativeDisplay = nil
     latest = nil
     pending.removeAll()
     colorShown = nil
@@ -302,11 +486,13 @@ final class RemoteViewerSession {
   private var decoder: VideoDecoder?
   private var av1Decoder: AV1VideoDecoder?
   private var colorDecoder: VideoDecoder?
+  private var streamTrial: NativeStreamTrial?
   private var decodingHDR = false
   private var decodedColor = false
   private var hdrSerial: UInt32 = 0
   private var decodeTotal = 0.0
   private var decodeCount = 0
+  private var lastRenderLogAt: DispatchTime?
   private let receiveStats = ReceiveIntervalStats()
   private var statsAt = DispatchTime.now()
   private var reportedDecoder = ""
@@ -323,6 +509,14 @@ final class RemoteViewerSession {
   private var retainPicture = false
   private var waitingForRelease = false
   private var pictureKept = false
+  private let videoQueueLock = NSLock()
+  private var pendingVideo: [(kind: UInt8, body: Data, receiveStart: UInt64?, queuedAt: UInt64)] = []
+  private var videoDrainActive = false
+  private var waitingRecoveryKeyframe = false
+  private var lastKeyframeRequestNs: UInt64 = 0
+  private var videoBacklogDrops = 0
+  private var lastLoggedDisplayHz: Double = 0
+  private var lastLoggedLiveHz: Double = 0
   private let onEvent: ([String: Any]) -> Void
 
   init(
@@ -348,11 +542,21 @@ final class RemoteViewerSession {
       pathMonitor?.start(queue: .main)
     }
     callbackToken = SessionCallbackRegistry.shared.register(self)
+    texture.onHDRPresented = { [weak self] serial in self?.hdrPresented(serial) }
+    texture.onHDRUnavailable = { [weak self] in self?.colorUnavailable("h265-hdr") }
     hdrVideo.shown = { [weak self] serial in self?.hdrPresented(serial) }
     hdrVideo.unavailable = { [weak self] in self?.colorUnavailable("h265-hdr") }
+    let diag = Self.localColorDiagnosticsProbe()
+    let p444 = diag.p444
+    let pHdr = diag.pHdr
+    let hasEDR = diag.hasEDR
+    emit([
+      "kind": "local-color-diagnostics",
+      "colorDiagnostics": diag.payload,
+    ])
     let colorCodecs = [
-      VideoDecoder.supportsColor("h265-444") ? ",h265-444" : "",
-      RemoteHDRVideo.supported && VideoDecoder.supportsColor("h265-hdr") ? ",h265-hdr" : "",
+      p444.supported ? ",h265-444" : "",
+      hasEDR && pHdr.supported ? ",h265-hdr" : "",
     ].joined()
     let legacyCodecs = RemoteCodecs.argument(hevc: RemoteCodecs.canDecodeHEVC) + colorCodecs
     let codecs = AV1VideoDecoder.supported ? "av1," + legacyCodecs : legacyCodecs
@@ -391,58 +595,191 @@ final class RemoteViewerSession {
     }
   }
 
+  private static func looksLikeSyncFrame(kind: UInt8, body: Data) -> Bool {
+    guard !body.isEmpty else { return false }
+    if kind == frameKindAV1 {
+      let idx = body.startIndex + (body.count > 8 ? 8 : 0)
+      let obuType = (body[idx] >> 3) & 0x0f
+      return obuType == 1
+    }
+    let limit = min(body.count, 512)
+    return body.withUnsafeBytes { raw in
+      guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+      var i = 0
+      while i + 3 < limit {
+        if base[i] == 0 && base[i + 1] == 0 {
+          let startLen: Int
+          if base[i + 2] == 1 {
+            startLen = 3
+          } else if i + 4 < limit && base[i + 2] == 0 && base[i + 3] == 1 {
+            startLen = 4
+          } else {
+            i += 1
+            continue
+          }
+          let nal = i + startLen
+          if nal < limit {
+            let b0 = base[nal]
+            // H.265 VPS (0x40 0x01) or IRAP (layer-0 NAL types 16..21; even header).
+            if b0 == 0x40 && nal + 1 < limit && base[nal + 1] == 0x01 { return true }
+            if (b0 & 0x81) == 0 {
+              let hevcType = (b0 >> 1) & 0x3f
+              if hevcType >= 16 && hevcType <= 21 { return true }
+            }
+            // H.264 SPS (7) or IDR (5). Layer-0 H.265 headers are always even,
+            // so never match 0x05 or 0x07.
+            let h264Type = b0 & 0x9f
+            if h264Type == 0x07 || h264Type == 0x05 { return true }
+          }
+          i = nal
+          continue
+        }
+        i += 1
+      }
+      return false
+    }
+  }
+
+  private func drainVideoQueue() {
+    while true {
+      videoQueueLock.lock()
+      if closed || pendingVideo.isEmpty {
+        videoDrainActive = false
+        pendingVideo.removeAll(keepingCapacity: false)
+        videoQueueLock.unlock()
+        return
+      }
+      let item = pendingVideo.removeFirst()
+      videoQueueLock.unlock()
+      decodeVideoItem(kind: item.kind, body: item.body, receiveStart: item.receiveStart)
+    }
+  }
+
+  private func decodeVideoItem(kind: UInt8, body: Data, receiveStart: UInt64?) {
+    guard let decoder = self.decoder else { return }
+    let started = DispatchTime.now()
+    let av1 = kind == frameKindAV1
+    var decodedPicture = false
+    let received = {
+      decodedPicture = true
+      self.receiveStats.record(receiveStart)
+    }
+    self.decodedColor = false
+    if let color = self.colorDecoder {
+      color.decode(body, onDecoded: received)
+    } else if av1 {
+      self.av1Decoder?.decode(body, onDecoded: received)
+    } else if let trial = self.streamTrial {
+      decoder.decode(body, onFrame: { [weak self, weak decoder] image in
+        guard let self, let decoder else { return }
+        let shown = trial.presentation(image, decoder: decoder) { [weak self] in self?.send($0) }
+        self.texture.publish(image, colorShown: shown)
+      }, onDecoded: received)
+    } else {
+      decoder.decode(body, onDecoded: received)
+    }
+    if self.colorDecoder == nil, self.decodeWatch.observe(decoded: decodedPicture) {
+      DispatchQueue.main.async { self.emit(["kind": "decode-failed"]) }
+    }
+    let codec = av1 ? "AV1" : decoder.hevc ? "H.265" : "H.264"
+    let name = "\(codec) · VideoToolbox"
+    if self.colorDecoder == nil, name != self.reportedDecoder, av1 ? self.av1Decoder?.ready == true : !decoder.needsKeyframe {
+      self.reportedDecoder = name
+      DispatchQueue.main.async { self.emit(["kind": "decoder", "decoder": name]) }
+    }
+    self.decodeTotal += Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e6
+    self.decodeCount += 1
+    let now = DispatchTime.now()
+    let windowNs = now.uptimeNanoseconds - self.statsAt.uptimeNanoseconds
+    if windowNs >= 1_000_000_000 {
+      self.statsAt = now
+      var event: [String: Any] = [
+        "kind": "local-frame-stats",
+        "decodeMs": self.decodeTotal / Double(max(self.decodeCount, 1)),
+      ]
+      if let receive = self.receiveStats.take() { event["receiveIntervalMs"] = receive }
+      let display = self.texture.takeDisplayStats()
+      let outFps = Double(display.count) * 1e9 / Double(windowNs)
+      let renFps = Double(display.renderCount) * 1e9 / Double(windowNs)
+      event["outputFps"] = outFps
+      event["renderFps"] = renFps
+      event["renderMaxGapMs"] = display.renderMaxGapMs
+      event["displayHz"] = display.displayHz
+      if let liveHz = display.liveDisplayHz { event["liveDisplayHz"] = liveHz }
+      event["nativeActive"] = display.nativeActive
+      event["displayMs"] = display.averageMs
+      event["largestOutputGapMs"] = display.maxGapMs
+      event["outputGapsOver50Ms"] = display.gaps50
+      event["outputGapsOver100Ms"] = display.gaps
+      let logGap = display.renderMaxGapMs ?? 0
+      let hzJump =
+        (self.lastLoggedDisplayHz > 0 && abs(display.displayHz - self.lastLoggedDisplayHz) >= 10) ||
+        (display.liveDisplayHz != nil && self.lastLoggedLiveHz > 0 && abs(display.liveDisplayHz! - self.lastLoggedLiveHz) >= 10)
+      if hzJump || self.lastRenderLogAt == nil || now.uptimeNanoseconds - self.lastRenderLogAt!.uptimeNanoseconds >= 5_000_000_000 {
+        self.lastRenderLogAt = now
+        self.lastLoggedDisplayHz = display.displayHz
+        if let liveHz = display.liveDisplayHz { self.lastLoggedLiveHz = liveHz }
+        NSLog("OpenRemote video-render-stats decode=%.1f render=%.1f maxGapMs=%.1f displayHz=%.1f liveHz=%.1f native=%d%@",
+              outFps, renFps, logGap, display.displayHz, display.liveDisplayHz ?? 0, display.nativeActive ? 1 : 0,
+              hzJump ? " hzJump=true" : "")
+      }
+      self.decodeTotal = 0
+      self.decodeCount = 0
+      DispatchQueue.main.async { self.emit(event) }
+    }
+  }
+
   fileprivate func handleCoreFrame(kind: UInt8, body: Data) {
     switch kind {
     case frameKindVideo, frameKindAV1, frameKindVideoTimed, frameKindAV1Timed:
       let (kind, body, receiveStart) = unpackReceiveTiming(kind, body)
       guard kind != 0 else { return }
-      decodeQueue.async { [weak self] in
-        guard let self, let decoder = self.decoder else { return }
-        let started = DispatchTime.now()
-        let av1 = kind == frameKindAV1
-        var decodedPicture = false
-        let received = {
-          decodedPicture = true
-          self.receiveStats.record(receiveStart)
+      // Keep the async Swift decode queue bounded so a decoder slower than the
+      // incoming stream never builds multi-second latency behind Go's frameQueue.
+      let nowNs = DispatchTime.now().uptimeNanoseconds
+      var requestKeyframe = false
+      var shouldSchedule = false
+      var droppedTotal = 0
+      videoQueueLock.lock()
+      if !closed {
+        if let oldest = pendingVideo.first,
+           (nowNs >= oldest.queuedAt && nowNs - oldest.queuedAt > 180_000_000) || pendingVideo.count >= 16 {
+          videoBacklogDrops += pendingVideo.count
+          droppedTotal = videoBacklogDrops
+          pendingVideo.removeAll(keepingCapacity: true)
+          waitingRecoveryKeyframe = true
+          if nowNs >= lastKeyframeRequestNs + 500_000_000 {
+            lastKeyframeRequestNs = nowNs
+            requestKeyframe = true
+          }
         }
-        self.decodedColor = false
-        if let color = self.colorDecoder {
-          color.decode(body, onDecoded: received)
-        } else if av1 {
-          self.av1Decoder?.decode(body, onDecoded: received)
+        if waitingRecoveryKeyframe {
+          if Self.looksLikeSyncFrame(kind: kind, body: body) {
+            waitingRecoveryKeyframe = false
+            pendingVideo.append((kind, body, receiveStart, nowNs))
+            if !videoDrainActive {
+              videoDrainActive = true
+              shouldSchedule = true
+            }
+          } else if nowNs >= lastKeyframeRequestNs + 500_000_000 {
+            lastKeyframeRequestNs = nowNs
+            requestKeyframe = true
+          }
         } else {
-          decoder.decode(body, onDecoded: received)
+          pendingVideo.append((kind, body, receiveStart, nowNs))
+          if !videoDrainActive {
+            videoDrainActive = true
+            shouldSchedule = true
+          }
         }
-        if self.colorDecoder == nil, self.decodeWatch.observe(decoded: decodedPicture) {
-          DispatchQueue.main.async { self.emit(["kind": "decode-failed"]) }
-        }
-        let codec = av1 ? "AV1" : decoder.hevc ? "H.265" : "H.264"
-        let name = "\(codec) · VideoToolbox"
-        if self.colorDecoder == nil, name != self.reportedDecoder, av1 ? self.av1Decoder?.ready == true : !decoder.needsKeyframe {
-          self.reportedDecoder = name
-          DispatchQueue.main.async { self.emit(["kind": "decoder", "decoder": name]) }
-        }
-        self.decodeTotal += Double(DispatchTime.now().uptimeNanoseconds - started.uptimeNanoseconds) / 1e6
-        self.decodeCount += 1
-        let now = DispatchTime.now()
-        let windowNs = now.uptimeNanoseconds - self.statsAt.uptimeNanoseconds
-        if windowNs >= 1_000_000_000 {
-          self.statsAt = now
-          var event: [String: Any] = [
-            "kind": "local-frame-stats",
-            "decodeMs": self.decodeTotal / Double(max(self.decodeCount, 1)),
-          ]
-          if let receive = self.receiveStats.take() { event["receiveIntervalMs"] = receive }
-          let display = self.texture.takeDisplayStats()
-          event["outputFps"] = Double(display.count) * 1e9 / Double(windowNs)
-          event["displayMs"] = display.averageMs
-          event["largestOutputGapMs"] = display.maxGapMs
-          event["outputGapsOver50Ms"] = display.gaps50
-          event["outputGapsOver100Ms"] = display.gaps
-          self.decodeTotal = 0
-          self.decodeCount = 0
-          DispatchQueue.main.async { self.emit(event) }
-        }
+      }
+      videoQueueLock.unlock()
+      if requestKeyframe {
+        NSLog("OpenRemote iOS video decode backlog dropped=%d, requesting keyframe", droppedTotal)
+        send(["kind": "request-keyframe"])
+      }
+      if shouldSchedule {
+        decodeQueue.async { [weak self] in self?.drainVideoQueue() }
       }
     case frameKindMultiScreen:
       guard body.count > 5, let slot = body.first else { return }
@@ -501,6 +838,17 @@ final class RemoteViewerSession {
           self.configureColor(event)
           DispatchQueue.main.async { self.receive(event) }
         }
+      case "stream-offer":
+        var modes = [[String: Any]]()
+        if #available(iOS 17, *), RemoteCodecs.canDecodeHEVC {
+          modes = event["streamModes"] as? [[String: Any]] ?? []
+        }
+        send(["kind": "stream-answer", "id": event["id"] as? String ?? "", "streamModes": modes])
+      case "stream-track":
+        decodeQueue.async { [weak self] in self?.streamTrial = NativeStreamTrial(event) }
+      case "video-applied", "video-error":
+        decodeQueue.async { [weak self] in self?.streamTrial = nil }
+        DispatchQueue.main.async { [weak self] in self?.receive(event) }
       case "display-frame":
         decodeQueue.async { [weak self] in
           guard let self else { return }
@@ -521,6 +869,41 @@ final class RemoteViewerSession {
     }
   }
 
+  func allowNativeDisplay() {
+    // Decode 8-bit SDR directly to zero-copy NV12 IOSurfaces for Metal (avoids
+    // ~3 GB/s 4K BGRA conversion in VideoToolbox). Flutter cover/fallback frames
+    // convert on demand in RemoteVideoTexture.copyPixelBuffer().
+    decodeQueue.async { [weak self] in
+      self?.decoder?.preferNativeNV12 = true
+      self?.av1Decoder?.preferNativeNV12 = true
+    }
+    texture.onNativeDisplay = { [weak self] generation, ready, why in
+      guard let self, !self.closed, !self.pictureKept else { return }
+      // HDR shares the Metal surface and needs its ready/fallback event.
+      // Only change the regular decoders' pixel format for SDR.
+      if self.colorMode != "h265-hdr" {
+        self.decodeQueue.async { [weak self] in
+          self?.decoder?.preferNativeNV12 = ready
+          self?.av1Decoder?.preferNativeNV12 = ready
+        }
+      }
+      NSLog("OpenRemote native-video state=%@ gen=%lld why=%@",
+            ready ? "ready" : "fallback", generation, why ?? "none")
+      var event: [String: Any] = [
+        "kind": ready ? "native-display-ready" : "native-display-unavailable",
+        "generation": generation,
+      ]
+      if !ready, let why { event["why"] = why }
+      self.emit(event)
+    }
+  }
+
+  @MainActor
+  func setNativeVideoCrop(u0: Float, v0: Float, uw: Float, vh: Float) {
+    guard !closed else { return }
+    texture.setNativeCrop(u0: u0, v0: v0, uw: uw, vh: vh)
+  }
+
   private func configureColor(_ event: [String: Any]) {
     let codec = event["codec"] as? String ?? ""
     let request = event["id"] as? String ?? ""
@@ -534,8 +917,18 @@ final class RemoteViewerSession {
       self.decodedColor = true
       if hdr {
         self.hdrSerial = self.hdrSerial == .max ? 1 : self.hdrSerial + 1
-        let frame = RemoteColorFrame(decodedHDR: image, serial: self.hdrSerial)
-        DispatchQueue.main.async { self.presentHDR(frame, request: request) }
+        let serial = self.hdrSerial
+        let frame = RemoteColorFrame(decodedHDR: image, serial: serial)
+        let useUnifiedMetal = self.texture.onNativeDisplay != nil
+        DispatchQueue.main.async {
+          if useUnifiedMetal {
+            guard !self.closed, self.colorMode == "h265-hdr", self.colorRequest == request else { return }
+            if self.firstHDRSerial == 0 { self.firstHDRSerial = serial }
+            self.texture.publish(image, hdrSerial: serial)
+          } else {
+            self.presentHDR(frame, request: request)
+          }
+        }
       } else {
         self.texture.publish(image, colorShown: { [weak self] in self?.colorShown(codec, request: request) })
       }
@@ -607,8 +1000,13 @@ final class RemoteViewerSession {
     case "microphone-setup", "microphone-ready", "microphone-error":
       guard let epoch = (event["epoch"] as? NSNumber)?.uint32Value, epoch == micEpoch else { return }
       if kind == "microphone-setup", micTimeout != nil {
-        waitForMicrophone(epoch, seconds: 125, error: "virtual-device-install-cancelled")
-        emit(["kind": "microphone-setup"])
+        let stage = event["stage"] as? String ?? ""
+        switch stage {
+        case "download": waitForMicrophone(epoch, seconds: 215, error: "mic-download-timeout")
+        case "install": waitForMicrophone(epoch, seconds: 180, error: "mic-setup-timeout")
+        default: waitForMicrophone(epoch, seconds: 125, error: "virtual-device-install-cancelled")
+        }
+        emit(["kind": "microphone-setup", "stage": stage])
       } else if kind == "microphone-ready" {
         guard micTimeout != nil else { return }
         micTimeout?.cancel()
@@ -768,7 +1166,7 @@ final class RemoteViewerSession {
 
   func quality(_ value: [String: Any]) {
     guard let kind = value["kind"] as? String,
-      ["multiscreen-set", "quality-set", "video-format-set", "video-codec-set", "display-mode-set", "session-set", "cursor-stream", "display-set", "display-add", "display-remove", "display-config", "display-primary", "display-confirm", "display-retry", "unlock-request",
+      ["multiscreen-set", "quality-set", "video-format-set", "video-codec-set", "display-mode-set", "session-set", "cursor-stream", "media-pause", "display-set", "display-add", "display-remove", "display-config", "display-primary", "display-confirm", "display-retry", "unlock-request",
        "window-list-request", "window-open", "window-close", "window-resize", "window-focus", "window-keyframe", "window-main-pause",
        "gamepad-connect", "gamepad-state", "gamepad-disconnect"].contains(kind)
     else { return }
@@ -864,12 +1262,22 @@ final class RemoteViewerSession {
   func screenshot(_ result: @escaping ((Data, Int, Int)?) -> Void) {
     guard !closed else { return result(nil) }
     if colorMode == "h265-hdr" {
-      guard let frame = hdrVideo.frame else { return result(nil) }
-      DispatchQueue.global(qos: .userInitiated).async {
-        let png = frame.snapshotPNG()
-        DispatchQueue.main.async { result(png.map { ($0, frame.width, frame.height) }) }
+      if let frame = hdrVideo.frame {
+        DispatchQueue.global(qos: .userInitiated).async {
+          let png = frame.snapshotPNG()
+          DispatchQueue.main.async { result(png.map { ($0, frame.width, frame.height) }) }
+        }
+        return
       }
-      return
+      if let current = texture.currentPicture() {
+        let frame = RemoteColorFrame(decodedHDR: current, serial: hdrSerial)
+        DispatchQueue.global(qos: .userInitiated).async {
+          let png = frame.snapshotPNG()
+          DispatchQueue.main.async { result(png.map { ($0, frame.width, frame.height) }) }
+        }
+        return
+      }
+      return result(nil)
     }
     let texture = self.texture
     DispatchQueue.global(qos: .userInitiated).async {
@@ -884,6 +1292,10 @@ final class RemoteViewerSession {
     stopMicrophone()
     if let picture = pictureInPicture { DispatchQueue.main.async { picture.stop() } }
     closed = true
+    videoQueueLock.lock()
+    pendingVideo.removeAll(keepingCapacity: false)
+    waitingRecoveryKeyframe = false
+    videoQueueLock.unlock()
     network?.stop()
     network = nil
     audio.stop()
@@ -922,6 +1334,74 @@ final class RemoteViewerSession {
     network = nil
     audio.stop()
     closeCore()
+  }
+
+  static func localColorDiagnosticsProbe(
+    hasEDR: Bool? = nil,
+    edrValue: Double? = nil,
+    fallbackModel: String? = nil
+  ) -> (
+    payload: [String: Any],
+    p444: VideoDecoder.ColorCapDiag,
+    pHdr: VideoDecoder.ColorCapDiag,
+    hasEDR: Bool
+  ) {
+    let p444 = VideoDecoder.probeColor("h265-444")
+    let pHdr = VideoDecoder.probeColor("h265-hdr")
+    let resolvedHasEDR = hasEDR ?? RemoteHDRVideo.supported
+    let resolvedEdrValue: Double = edrValue ?? {
+      if #available(iOS 16.0, *) {
+        return Double(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+          .map { $0.screen.potentialEDRHeadroom }.max() ?? 1.0)
+      }
+      return 1.0
+    }()
+    let osVer = ProcessInfo.processInfo.operatingSystemVersion
+    let osVersion = "iOS \(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion)"
+    let chip: String = {
+      var size = 0
+      if sysctlbyname("hw.machine", nil, &size, nil, 0) == 0, size > 1 {
+        var buffer = [CChar](repeating: 0, count: size)
+        if sysctlbyname("hw.machine", &buffer, &size, nil, 0) == 0 {
+          return String(cString: buffer)
+        }
+      }
+      return fallbackModel ?? UIDevice.current.model
+    }()
+    let hdrCapDiag: [String: Any]
+    #if targetEnvironment(simulator)
+    hdrCapDiag = ["supported": false, "reason": "platform_unsupported", "detail": "iOS simulator cannot verify EDR presentation"]
+    #else
+    if !resolvedHasEDR {
+      if #available(iOS 16.0, *) {
+        hdrCapDiag = ["supported": false, "reason": "display_no_edr", "detail": String(format: "potentialEDR=%.2fx", resolvedEdrValue)]
+      } else {
+        hdrCapDiag = ["supported": false, "reason": "os_too_old", "detail": osVersion]
+      }
+    } else {
+      hdrCapDiag = ["supported": pHdr.supported, "reason": pHdr.reason, "detail": pHdr.detail]
+    }
+    #endif
+    let hwH265 = RemoteCodecs.canDecodeHEVC
+    let hwAv1 = AV1VideoDecoder.supported
+    let payload: [String: Any] = [
+      "h264": ["supported": true, "reason": "ok", "detail": "VideoToolbox H.264 (HW)"],
+      "h265": ["supported": hwH265, "reason": hwH265 ? "ok" : "hw_decode_unsupported", "detail": hwH265 ? "VideoToolbox H.265 (HW)" : "HEVC hardware decode unavailable"],
+      "av1": ["supported": hwAv1, "reason": hwAv1 ? "ok" : "hw_decode_unsupported", "detail": hwAv1 ? "VideoToolbox AV1 (HW)" : "AV1 hardware decode requires A17 Pro / M3 or newer"],
+      "hevc444": ["supported": p444.supported, "reason": p444.reason, "detail": p444.detail],
+      "hevcHdr": hdrCapDiag,
+      "env": [
+        "role": "viewer",
+        "os": "ios",
+        "osVersion": osVersion,
+        "chip": chip,
+        "displayHdrState": resolvedHasEDR ? "enabled" : "unsupported",
+        "displayHdrDetail": String(format: "potentialEDR=%.2fx", resolvedEdrValue),
+        "softwareDecode": false,
+        "nativeVideo": MobileVideoFactory.available,
+      ],
+    ]
+    return (payload, p444, pHdr, resolvedHasEDR)
   }
 
   fileprivate func finish() {

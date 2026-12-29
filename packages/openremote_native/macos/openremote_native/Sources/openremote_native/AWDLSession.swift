@@ -146,7 +146,6 @@ final class MacAWDL {
   }
 
   private func updateLease(wanted: Bool, canAcquire: Bool) {
-    // strategy: S4
     guard wanted else {
       lease = nil
       retryAt = 0

@@ -15,8 +15,8 @@ package winsvc
 // disables it afterwards. Installing asks the user once to trust the
 // driver's publisher (SignPath Foundation), so the app does it in the
 // foreground (`open-remote service vdd-install`, elevated), never the service.
-// Another program's MttVDD device (Sunshine) is left alone: two devices of
-// the same driver share one settings file.
+// Leave other applications' MttVDD devices alone. All instances of the
+// driver share one settings file.
 
 import (
 	"errors"
@@ -39,6 +39,7 @@ const (
 	vddDriverKey = `SOFTWARE\MikeTheTech\VirtualDisplayDriver`
 	// Where OpenRemote records that the device is its own.
 	vddRecordKey = `SOFTWARE\OpenRemote\VirtualDisplay`
+	vddRebootKey = `SOFTWARE\OpenRemote\VDDPendingRestart`
 )
 
 var errForeignVDD = errors.New("another program already owns the Virtual Display Driver (MttVDD)")
@@ -54,10 +55,7 @@ var (
 	procSetupDiCallClassInstaller         = setupapi.NewProc("SetupDiCallClassInstaller")
 	procSetupDiSetClassInstallParamsW     = setupapi.NewProc("SetupDiSetClassInstallParamsW")
 	procSetupDiDestroyDeviceInfoList      = setupapi.NewProc("SetupDiDestroyDeviceInfoList")
-	procSetupDiGetClassDevsW              = setupapi.NewProc("SetupDiGetClassDevsW")
-	procSetupDiEnumDeviceInfo             = setupapi.NewProc("SetupDiEnumDeviceInfo")
-	procSetupDiGetDeviceRegistryPropertyW = setupapi.NewProc("SetupDiGetDeviceRegistryPropertyW")
-	procSetupDiGetDeviceInstanceIdW       = setupapi.NewProc("SetupDiGetDeviceInstanceIdW")
+
 	procUpdateDriverForPlugAndPlayDevices = newdev.NewProc("UpdateDriverForPlugAndPlayDevicesW")
 	procCMLocateDevNodeW                  = cfgmgr.NewProc("CM_Locate_DevNodeW")
 	procCMGetDevNodeStatus                = cfgmgr.NewProc("CM_Get_DevNode_Status")
@@ -105,16 +103,80 @@ func multiSz(s string) []byte {
 	return unsafe.Slice((*byte)(unsafe.Pointer(&u[0])), len(u)*2)
 }
 
-// VirtualDisplayInstalled: OpenRemote's device exists.
-func VirtualDisplayInstalled() bool {
-	if k, err := registry.OpenKey(registry.LOCAL_MACHINE, vddRecordKey, registry.QUERY_VALUE); err == nil {
-		defer k.Close()
-		if v, _, err := k.GetStringValue("Instance"); err == nil && strings.EqualFold(v, vddInstance) {
-			_, ok := devnode()
-			return ok
-		}
+func vddRecord() bool {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, vddRecordKey, registry.QUERY_VALUE)
+	if err != nil {
+		return false
 	}
-	return false
+	defer k.Close()
+	v, _, err := k.GetStringValue("Instance")
+	return err == nil && strings.EqualFold(v, vddInstance)
+}
+
+func pendingVDDReboot() bool {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, vddRebootKey, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	k.Close()
+	return true
+}
+
+func markVDDReboot() error {
+	// REG_OPTION_VOLATILE survives application restarts, not a Windows restart.
+	var k windows.Handle
+	r, _, _ := windows.NewLazySystemDLL("advapi32.dll").NewProc("RegCreateKeyExW").Call(
+		uintptr(registry.LOCAL_MACHINE), uintptr(unsafe.Pointer(wide(vddRebootKey))), 0, 0, 1, registry.SET_VALUE, 0, uintptr(unsafe.Pointer(&k)), 0)
+	if r != 0 {
+		return windows.Errno(r)
+	}
+	return windows.RegCloseKey(k)
+}
+
+func vddBindingReady() bool {
+	if _, ok := devnode(); !ok {
+		return false
+	}
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Enum\`+vddInstance, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer k.Close()
+	driver, _, _ := k.GetStringValue("Driver")
+	ids, _, _ := k.GetStringsValue("HardwareID")
+	return driver != "" && isVDDHardware(ids)
+}
+
+func vddHealth() (int, uint32) {
+	recorded := vddRecord()
+	node, present := devnode()
+	bound := false
+	var status, problem uint32
+	if present {
+		if err := windows.CM_Get_DevNode_Status(&status, &problem, windows.DEVINST(node), 0); err != nil {
+			return vddCheckFailed, 0
+		}
+		if status&dnHasProblem == 0 {
+			problem = 0
+		}
+		bound = vddBindingReady()
+	}
+	return displayHealth(recorded, present, bound, status&windows.DN_STARTED != 0, problem, pendingVDDReboot()), problem
+}
+
+func vddPathReady() bool {
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE, vddDriverKey, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer k.Close()
+	dir, _, err := k.GetStringValue("VDDPATH")
+	return err == nil && strings.EqualFold(filepath.Clean(dir), vddSettingsDir())
+}
+
+func VirtualDisplayInstalled() bool {
+	code, _ := vddHealth()
+	return code == 0 && vddPathReady()
 }
 
 func devnode() (uint32, bool) {
@@ -131,7 +193,7 @@ func VirtualDisplayEnabled() bool {
 	}
 	var status, problem uint32
 	r, _, _ := procCMGetDevNodeStatus.Call(uintptr(unsafe.Pointer(&status)), uintptr(unsafe.Pointer(&problem)), uintptr(node), 0)
-	return r == 0 && !(status&dnHasProblem != 0 && problem == cmProbDisabled)
+	return r == 0 && status&dnHasProblem == 0 && status&windows.DN_STARTED != 0
 }
 
 func openDevice() (uintptr, *spDevinfoData, error) {
@@ -151,10 +213,10 @@ func openDevice() (uintptr, *spDevinfoData, error) {
 // administrator). [width]×[height] goes first in the settings it reads on
 // enabling (its preferred mode).
 func SetVirtualDisplay(on bool, width, height int) error {
-	return setVirtualDisplay(on, width, height, 1, nil)
+	return setVirtualDisplay(on, width, height, 1, nil, "")
 }
 
-func setVirtualDisplay(on bool, width, height, count int, extraModes [][2]int) error {
+func setVirtualDisplay(on bool, width, height, count int, extraModes [][2]int, gpu string) error {
 	if !on {
 		// SetupAPI can report a successful property change that only takes
 		// effect after reboot (e.g. a DWM veto). Ask PnP directly and verify.
@@ -170,7 +232,7 @@ func setVirtualDisplay(on bool, width, height, count int, extraModes [][2]int) e
 		// Keep the class installer as a fallback on older systems.
 	}
 	if on {
-		if err := writeVDDSettings(width, height, count, extraModes); err != nil {
+		if err := writeVDDSettings(width, height, count, extraModes, gpu); err != nil {
 			return err
 		}
 	}
@@ -203,7 +265,10 @@ func vddSettingsDir() string {
 	return filepath.Join(dir, "OpenRemote", "VirtualDisplay")
 }
 
-func writeVDDSettings(width, height, count int, extraModes [][2]int) error {
+func writeVDDSettings(width, height, count int, extraModes [][2]int, gpu string) error {
+	if err := checkVDDOwnership(); err != nil {
+		return err
+	}
 	dir := vddSettingsDir()
 	if _, err := os.Stat(dir); err != nil {
 		if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
@@ -220,56 +285,111 @@ func writeVDDSettings(width, height, count int, extraModes [][2]int) error {
 			return fmt.Errorf("create %s: %w", dir, err)
 		}
 	}
-	return os.WriteFile(filepath.Join(dir, "vdd_settings.xml"), []byte(vddSettingsXML(width, height, count, extraModes)), 0o644)
+	return os.WriteFile(filepath.Join(dir, "vdd_settings.xml"), []byte(vddSettingsXMLWithGPU(width, height, count, extraModes, gpu)), 0o644)
 }
 
-// foreignVDD: another program's MttVDD device is present.
-func foreignVDD() bool {
-	set, _, _ := procSetupDiGetClassDevsW.Call(uintptr(unsafe.Pointer(&guidDisplayClass)), 0, 0, digcfPresent)
-	if set == invalidHandle {
-		return false
+// Protect all matching adapters, including disabled devices. Enumeration
+// errors must not give permission to rewrite a shared VDD configuration.
+func checkVDDOwnership() error {
+	set, err := windows.SetupDiGetClassDevsEx(&guidDisplayClass, "", 0, windows.DIGCF_PRESENT, 0, "")
+	if err != nil {
+		return componentFailure(vddCheckFailed, err)
 	}
-	defer procSetupDiDestroyDeviceInfoList.Call(set)
-	for i := uintptr(0); ; i++ {
-		data := spDevinfoData{Size: uint32(unsafe.Sizeof(spDevinfoData{}))}
-		if r, _, _ := procSetupDiEnumDeviceInfo.Call(set, i, uintptr(unsafe.Pointer(&data))); r == 0 {
-			return false
+	defer set.Close()
+	for i := 0; ; i++ {
+		dev, err := set.EnumDeviceInfo(i)
+		if errors.Is(err, windows.ERROR_NO_MORE_ITEMS) {
+			return nil
 		}
-		buffer := make([]uint16, 512)
-		var needed uint32
-		if r, _, _ := procSetupDiGetDeviceRegistryPropertyW.Call(set, uintptr(unsafe.Pointer(&data)), spdrpHardwareID, 0,
-			uintptr(unsafe.Pointer(&buffer[0])), uintptr(len(buffer)*2), uintptr(unsafe.Pointer(&needed))); r == 0 {
+		if err != nil {
+			return componentFailure(vddCheckFailed, err)
+		}
+		prop, err := set.DeviceRegistryProperty(dev, windows.SPDRP_HARDWAREID)
+		if errors.Is(err, windows.ERROR_INVALID_DATA) {
 			continue
 		}
-		if !strings.EqualFold(windows.UTF16ToString(buffer), vddHardwareID) {
+		if err != nil {
+			return componentFailure(vddCheckFailed, err)
+		}
+		ids, ok := prop.([]string)
+		if !ok {
+			return componentFailure(vddCheckFailed, errors.New("unexpected hardware ID property"))
+		}
+		if !isVDDHardware(ids) {
 			continue
 		}
-		id := make([]uint16, 512)
-		procSetupDiGetDeviceInstanceIdW.Call(set, uintptr(unsafe.Pointer(&data)), uintptr(unsafe.Pointer(&id[0])), uintptr(len(id)), 0)
-		if !strings.EqualFold(windows.UTF16ToString(id), vddInstance) {
-			return true
+		instance, err := set.DeviceInstanceID(dev)
+		if err != nil {
+			return componentFailure(vddCheckFailed, err)
+		}
+		if !strings.EqualFold(instance, vddInstance) {
+			return errForeignVDD
 		}
 	}
+}
+
+func checkVDD(inf string) error {
+	var process, native uint16
+	if windows.IsWow64Process2(windows.CurrentProcess(), &process, &native) == nil && native != 0x8664 {
+		return componentFailure(componentArch, errors.New("MttVDD requires x64 Windows"))
+	}
+	if err := checkVDDOwnership(); err != nil {
+		return err
+	}
+	code, problem := vddHealth()
+	if code == componentRestart || code == vddCheckFailed {
+		return componentFailure(code, fmt.Errorf("display status %d", problem))
+	}
+	if code == 0 {
+		if vddPathReady() {
+			return nil
+		}
+		code = vddRepair
+	}
+	if err := verifyDisplayFiles(filepath.Dir(inf)); err != nil {
+		return err
+	}
+	if problem != 0 && problem != cmProbDisabled && problem < 256 {
+		code = 1000 + int(problem)
+	}
+	return componentFailure(code, fmt.Errorf("virtual display not ready (PnP %d)", problem))
 }
 
 // installVDD creates the device and installs the driver from inf
 // (administrator). The device ends up disabled.
 func installVDD(inf string) error {
-	if _, err := os.Stat(inf); err != nil {
-		return fmt.Errorf("%s is missing: %w", inf, err)
+	pre := checkVDD(inf)
+	// Repeated installation must not disturb a live desktop.
+	if pre == nil {
+		return nil
 	}
-	if foreignVDD() {
-		return errForeignVDD
+	code := componentCode(pre)
+	if code != vddMissing && code != vddRepair && (code <= 1000 || code > 1255) {
+		return pre
 	}
-	if err := writeVDDSettings(1920, 1080, 1, nil); err != nil {
-		return err
+	if VirtualDisplayEnabled() {
+		return componentFailure(vddBusy, errors.New("virtual display in use"))
+	}
+	// Keep each verified file open without write/delete sharing until SetupAPI has consumed it.
+	for name, digest := range vddPackage {
+		file, err := lockVerified(filepath.Join(filepath.Dir(inf), name), digest)
+		if err != nil {
+			return componentFailure(componentCorrupt, err)
+		}
+		defer file.Close()
+	}
+	if err := writeVDDSettings(1920, 1080, 1, nil, ""); err != nil {
+		return componentFailure(vddConfigFailed, err)
 	}
 	k, _, err := registry.CreateKey(registry.LOCAL_MACHINE, vddDriverKey, registry.SET_VALUE)
 	if err != nil {
-		return fmt.Errorf("需要管理员权限：%w", err)
+		return componentFailure(vddConfigFailed, err)
 	}
-	k.SetStringValue("VDDPATH", vddSettingsDir())
+	err = k.SetStringValue("VDDPATH", vddSettingsDir())
 	k.Close()
+	if err != nil {
+		return componentFailure(vddConfigFailed, fmt.Errorf("set VDDPATH: %w", err))
+	}
 
 	created := false
 	if _, ok := devnode(); !ok {
@@ -293,10 +413,16 @@ func installVDD(inf string) error {
 	}
 	var reboot int32
 	if r, _, err := procUpdateDriverForPlugAndPlayDevices.Call(0, uintptr(unsafe.Pointer(wide(vddHardwareID))), uintptr(unsafe.Pointer(wide(inf))), 0, uintptr(unsafe.Pointer(&reboot))); r == 0 {
-		if created {
-			removeVDDDevice()
+		// Windows may already have the same or a newer driver. Never force
+		// downgrade it. Only accept a verified binding on our own node.
+		health, _ := vddHealth()
+		alreadyBound := errors.Is(err, windows.ERROR_NO_MORE_ITEMS) && vddBindingReady()
+		if !alreadyBound {
+			if created {
+				err = errors.Join(err, removeVDDDevice())
+			}
+			return componentFailure(vddDriverFailed, fmt.Errorf("install display driver (state %d): %w", health, err))
 		}
-		return fmt.Errorf("install the driver (declined?): %w", err)
 	}
 	rk, _, err := registry.CreateKey(registry.LOCAL_MACHINE, vddRecordKey, registry.SET_VALUE)
 	if err == nil {
@@ -304,10 +430,19 @@ func installVDD(inf string) error {
 		rk.Close()
 	}
 	if err != nil {
-		err = fmt.Errorf("record virtual display instance: %w", err)
+		err = componentFailure(vddConfigFailed, fmt.Errorf("record virtual display instance: %w", err))
 	}
-	// Still turn the new display off if recording its instance failed.
-	return errors.Join(err, SetVirtualDisplay(false, 0, 0))
+	if reboot != 0 {
+		err = errors.Join(err, componentFailure(componentRestart, errors.Join(errors.New("restart Windows to complete display installation"), markVDDReboot())))
+	}
+	// Even if recording the instance failed, do not leave a new display active.
+	if off := SetVirtualDisplay(false, 0, 0); off != nil {
+		return errors.Join(err, componentFailure(vddDisableFailed, off))
+	}
+	if err != nil {
+		return err
+	}
+	return checkVDD(inf)
 }
 
 func removeVDDDevice() error {
@@ -325,10 +460,14 @@ func removeVDDDevice() error {
 // uninstallVDD removes OpenRemote's device (the driver package stays in the
 // driver store, as Windows keeps it for other devices).
 func uninstallVDD() error {
-	if !VirtualDisplayInstalled() {
+	if !vddRecord() {
 		return nil
 	}
-	err := removeVDDDevice()
-	registry.DeleteKey(registry.LOCAL_MACHINE, vddRecordKey)
-	return err
+	if _, ok := devnode(); ok {
+		if err := removeVDDDevice(); err != nil {
+			return err
+		}
+	}
+	_ = registry.DeleteKey(registry.LOCAL_MACHINE, vddRebootKey)
+	return registry.DeleteKey(registry.LOCAL_MACHINE, vddRecordKey)
 }

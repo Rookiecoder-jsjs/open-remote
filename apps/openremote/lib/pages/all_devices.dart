@@ -165,7 +165,7 @@ class AllDevicesPage extends StatelessWidget {
     }
 
     return ColoredBox(
-      color: c.surface,
+      color: context.or.pageBackground,
       child: Column(children: [bar, Expanded(child: list)]),
     );
   }

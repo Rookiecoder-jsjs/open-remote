@@ -8,6 +8,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'color_diagnostics.dart';
 import 'remote_models.dart';
 import 'session_multiscreen.dart';
 import 'session_security.dart';
@@ -147,6 +148,8 @@ class WindowStreamStats {
       maxBitrate: shared.maxBitrate,
       formatReady: shared.formatReady,
       extendedSizes: shared.extendedSizes,
+      streamModes: shared.streamModes,
+      streamBlocks: shared.streamBlocks,
       pending: shared.pending,
       modes: shared.modes,
       mode: shared.mode,
@@ -156,6 +159,8 @@ class WindowStreamStats {
       codecEncoders: shared.codecEncoders,
       codecPending: shared.codecPending,
       sdrColor: shared.sdrColor,
+      hostColorDiagnostics: shared.hostColorDiagnostics,
+      viewerColorDiagnostics: shared.viewerColorDiagnostics,
       fps: (outputFps != null && outputFps! > 0) ? outputFps : (fps ?? shared.fps),
       kbps: kbps ?? shared.kbps,
       size: size ?? shared.size,
@@ -259,11 +264,14 @@ Map<String, Object?> remoteStatsToJson(RemoteStats st) => {
   'maxBitrate': st.maxBitrate,
   'formatReady': st.formatReady,
   'extendedSizes': st.extendedSizes,
+  if (st.streamModes != null) 'streamModes': writeStreamModes(st.streamModes),
+  if (st.streamBlocks.isNotEmpty) 'streamBlocks': writeStreamBlocks(st.streamBlocks),
   'pending': st.pending,
   'mode': ?st.mode,
   'encoder': ?st.encoder,
   'capture': ?st.capture,
   'decoder': ?st.decoder,
+  'displayMode': ?st.displayMode?.name,
   'codec': ?st.codec,
   'codecPreference': st.codecPreference,
   'codecOptions': st.codecOptions,
@@ -271,6 +279,10 @@ Map<String, Object?> remoteStatsToJson(RemoteStats st) => {
   if (st.codecEncoders.isNotEmpty) 'codecEncoders': st.codecEncoders,
   'codecPending': st.codecPending,
   'sdrColor': st.sdrColor,
+  if (st.hostColorDiagnostics != null)
+    'hostColorDiagnostics': st.hostColorDiagnostics!.toJson(),
+  if (st.viewerColorDiagnostics != null)
+    'viewerColorDiagnostics': st.viewerColorDiagnostics!.toJson(),
   'captureMs': ?st.captureMs,
   'captureSource': ?st.captureSource,
   'encodeMs': ?st.encodeMs,
@@ -284,6 +296,8 @@ Map<String, Object?> remoteStatsToJson(RemoteStats st) => {
   'frameLatencyErrorMs': ?st.frameLatencyErrorMs,
   'frameLatencySource': ?st.frameLatencySource,
   'frameLatencyEndpoint': ?st.frameLatencyEndpoint,
+  'displayHz': ?st.displayHz,
+  'liveDisplayHz': ?st.liveDisplayHz,
 };
 
 RemoteStats remoteStatsFromJson(Object? raw) {
@@ -320,11 +334,18 @@ RemoteStats remoteStatsFromJson(Object? raw) {
     maxBitrate: (raw['maxBitrate'] as num?)?.toInt() ?? defaultSessionBitrate,
     formatReady: raw['formatReady'] == true,
     extendedSizes: raw['extendedSizes'] == true,
+    streamModes: readStreamModes(raw['streamModes']),
+    streamBlocks: readStreamBlocks(raw['streamBlocks']),
     pending: raw['pending'] == true,
     mode: raw['mode'] as String?,
     encoder: raw['encoder'] as String?,
     capture: raw['capture'] as String?,
     decoder: raw['decoder'] as String?,
+    displayMode: switch (raw['displayMode']) {
+      'native' => DisplayRenderMode.native,
+      'compatibilityFallback' => DisplayRenderMode.compatibilityFallback,
+      _ => null,
+    },
     codec: raw['codec'] as String?,
     codecPreference: raw['codecPreference'] as String? ?? 'auto',
     codecOptions: Map.unmodifiable(codecOptions),
@@ -338,6 +359,8 @@ RemoteStats remoteStatsFromJson(Object? raw) {
     },
     codecPending: raw['codecPending'] == true,
     sdrColor: raw['sdrColor'] as String? ?? 'normal',
+    hostColorDiagnostics: ColorDiagnostics.fromJson(raw['hostColorDiagnostics']),
+    viewerColorDiagnostics: ColorDiagnostics.fromJson(raw['viewerColorDiagnostics']),
     captureMs: (raw['captureMs'] as num?)?.toDouble(),
     captureSource: raw['captureSource'] as String?,
     encodeMs: (raw['encodeMs'] as num?)?.toDouble(),
@@ -351,6 +374,8 @@ RemoteStats remoteStatsFromJson(Object? raw) {
     frameLatencyErrorMs: (raw['frameLatencyErrorMs'] as num?)?.toDouble(),
     frameLatencySource: raw['frameLatencySource'] as String?,
     frameLatencyEndpoint: raw['frameLatencyEndpoint'] as String?,
+    displayHz: (raw['displayHz'] as num?)?.toDouble(),
+    liveDisplayHz: (raw['liveDisplayHz'] as num?)?.toDouble(),
   );
 }
 
@@ -631,14 +656,18 @@ class SessionSharedState {
     this.micInputUid,
     this.micInputs = const [],
     this.localCursor = true,
+    this.hostNativeTouch = false,
+    this.nativeTouch = false,
     this.actualSize = false,
     this.sendShortcuts = false,
     this.nextDisplayShortcut = '',
     this.viewModeShortcut = '⌥⇧V',
     this.fullScreenShortcut = 'fn F',
+    this.pointerLockShortcut = '⌃⌥↩',
     this.preferredBitrate,
     this.preferredStreamLimit,
     this.smooth = true,
+    this.softwareDecode = false,
     this.remoteWindowsAvailable = false,
     this.openWindowCount = 0,
     this.canOpenFiles = false,
@@ -694,6 +723,8 @@ class SessionSharedState {
 
   // Input / shortcuts / quality / remote windows / files
   final bool localCursor;
+  final bool hostNativeTouch;
+  final bool nativeTouch;
 
   /// One remote pixel on one of this screen's, instead of fitting the window.
   final bool actualSize;
@@ -701,9 +732,11 @@ class SessionSharedState {
   final String nextDisplayShortcut;
   final String viewModeShortcut;
   final String fullScreenShortcut;
+  final String pointerLockShortcut;
   final int? preferredBitrate;
   final Size? preferredStreamLimit;
   final bool smooth;
+  final bool softwareDecode;
   final bool remoteWindowsAvailable;
   final int openWindowCount;
   final bool canOpenFiles;
@@ -758,16 +791,20 @@ class SessionSharedState {
     bool clearMicInputUid = false,
     List<MicInputItem>? micInputs,
     bool? localCursor,
+    bool? hostNativeTouch,
+    bool? nativeTouch,
     bool? actualSize,
     bool? sendShortcuts,
     String? nextDisplayShortcut,
     String? viewModeShortcut,
     String? fullScreenShortcut,
+    String? pointerLockShortcut,
     int? preferredBitrate,
     bool clearPreferredBitrate = false,
     Size? preferredStreamLimit,
     bool clearPreferredStreamLimit = false,
     bool? smooth,
+    bool? softwareDecode,
     bool? remoteWindowsAvailable,
     int? openWindowCount,
     bool? canOpenFiles,
@@ -811,16 +848,20 @@ class SessionSharedState {
     micInputUid: clearMicInputUid ? null : (micInputUid ?? this.micInputUid),
     micInputs: micInputs ?? this.micInputs,
     localCursor: localCursor ?? this.localCursor,
+    hostNativeTouch: hostNativeTouch ?? this.hostNativeTouch,
+    nativeTouch: nativeTouch ?? this.nativeTouch,
     actualSize: actualSize ?? this.actualSize,
     sendShortcuts: sendShortcuts ?? this.sendShortcuts,
     nextDisplayShortcut: nextDisplayShortcut ?? this.nextDisplayShortcut,
     viewModeShortcut: viewModeShortcut ?? this.viewModeShortcut,
     fullScreenShortcut: fullScreenShortcut ?? this.fullScreenShortcut,
+    pointerLockShortcut: pointerLockShortcut ?? this.pointerLockShortcut,
     preferredBitrate: clearPreferredBitrate ? null : (preferredBitrate ?? this.preferredBitrate),
     preferredStreamLimit: clearPreferredStreamLimit
         ? null
         : (preferredStreamLimit ?? this.preferredStreamLimit),
     smooth: smooth ?? this.smooth,
+    softwareDecode: softwareDecode ?? this.softwareDecode,
     remoteWindowsAvailable: remoteWindowsAvailable ?? this.remoteWindowsAvailable,
     openWindowCount: openWindowCount ?? this.openWindowCount,
     canOpenFiles: canOpenFiles ?? this.canOpenFiles,
@@ -866,15 +907,19 @@ class SessionSharedState {
     'micInputUid': ?micInputUid,
     'micInputs': [for (final m in micInputs) m.toJson()],
     'localCursor': localCursor,
+    'hostNativeTouch': hostNativeTouch,
+    'nativeTouch': nativeTouch,
     'actualSize': actualSize,
     'sendShortcuts': sendShortcuts,
     'nextDisplayShortcut': nextDisplayShortcut,
     'viewModeShortcut': viewModeShortcut,
     'fullScreenShortcut': fullScreenShortcut,
+    'pointerLockShortcut': pointerLockShortcut,
     'preferredBitrate': ?preferredBitrate,
     if (preferredStreamLimit != null) 'preferredStreamLimitW': preferredStreamLimit!.width,
     if (preferredStreamLimit != null) 'preferredStreamLimitH': preferredStreamLimit!.height,
     'smooth': smooth,
+    'softwareDecode': softwareDecode,
     'remoteWindowsAvailable': remoteWindowsAvailable,
     'openWindowCount': openWindowCount,
     'canOpenFiles': canOpenFiles,
@@ -950,15 +995,19 @@ class SessionSharedState {
             ])
           : const [],
       localCursor: raw['localCursor'] != false,
+      hostNativeTouch: raw['hostNativeTouch'] == true,
+      nativeTouch: raw['nativeTouch'] == true,
       actualSize: raw['actualSize'] == true,
       sendShortcuts: raw['sendShortcuts'] == true,
       nextDisplayShortcut: raw['nextDisplayShortcut'] as String? ?? '',
       viewModeShortcut: raw['viewModeShortcut'] as String? ?? '⌥⇧V',
       fullScreenShortcut: raw['fullScreenShortcut'] as String? ?? 'fn F',
+      pointerLockShortcut: raw['pointerLockShortcut'] as String? ?? '⌃⌥↩',
       preferredBitrate: (raw['preferredBitrate'] as num?)?.toInt(),
       preferredStreamLimit:
           limW != null && limH != null && limW > 0 && limH > 0 ? Size(limW, limH) : null,
       smooth: raw['smooth'] != false,
+      softwareDecode: raw['softwareDecode'] == true,
       remoteWindowsAvailable: raw['remoteWindowsAvailable'] == true,
       openWindowCount: (raw['openWindowCount'] as num?)?.toInt() ?? 0,
       canOpenFiles: raw['canOpenFiles'] == true,
@@ -1007,17 +1056,34 @@ class SessionSharedState {
       other.micInputUid == micInputUid &&
       listEquals(other.micInputs, micInputs) &&
       other.localCursor == localCursor &&
+      other.hostNativeTouch == hostNativeTouch &&
+      other.nativeTouch == nativeTouch &&
       other.actualSize == actualSize &&
       other.sendShortcuts == sendShortcuts &&
       other.nextDisplayShortcut == nextDisplayShortcut &&
       other.viewModeShortcut == viewModeShortcut &&
       other.fullScreenShortcut == fullScreenShortcut &&
+      other.pointerLockShortcut == pointerLockShortcut &&
       other.preferredBitrate == preferredBitrate &&
       other.preferredStreamLimit == preferredStreamLimit &&
       other.smooth == smooth &&
+      other.softwareDecode == softwareDecode &&
       other.remoteWindowsAvailable == remoteWindowsAvailable &&
       other.openWindowCount == openWindowCount &&
       other.canOpenFiles == canOpenFiles &&
+      other.sharedStats.formatReady == sharedStats.formatReady &&
+      other.sharedStats.extendedSizes == sharedStats.extendedSizes &&
+      other.sharedStats.pending == sharedStats.pending &&
+      other.sharedStats.bitrate == sharedStats.bitrate &&
+      other.sharedStats.maxBitrate == sharedStats.maxBitrate &&
+      other.sharedStats.codec == sharedStats.codec &&
+      other.sharedStats.codecPreference == sharedStats.codecPreference &&
+      other.sharedStats.codecPending == sharedStats.codecPending &&
+      other.sharedStats.sdrColor == sharedStats.sdrColor &&
+      mapEquals(other.sharedStats.codecOptions, sharedStats.codecOptions) &&
+      setEquals(other.sharedStats.softwareCodecs, sharedStats.softwareCodecs) &&
+      other.sharedStats.hostColorDiagnostics == sharedStats.hostColorDiagnostics &&
+      other.sharedStats.viewerColorDiagnostics == sharedStats.viewerColorDiagnostics &&
       other.since == since;
 
   @override
@@ -1059,17 +1125,36 @@ class SessionSharedState {
     micInputUid,
     Object.hashAll(micInputs),
     localCursor,
+    hostNativeTouch,
+    nativeTouch,
     actualSize,
     sendShortcuts,
     nextDisplayShortcut,
     viewModeShortcut,
     fullScreenShortcut,
+    pointerLockShortcut,
     preferredBitrate,
     preferredStreamLimit,
     smooth,
+    softwareDecode,
     remoteWindowsAvailable,
     openWindowCount,
     canOpenFiles,
+    sharedStats.formatReady,
+    sharedStats.extendedSizes,
+    sharedStats.pending,
+    sharedStats.bitrate,
+    sharedStats.maxBitrate,
+    sharedStats.codec,
+    sharedStats.codecPreference,
+    sharedStats.codecPending,
+    sharedStats.sdrColor,
+    Object.hashAllUnordered(
+      sharedStats.codecOptions.entries.map((e) => Object.hash(e.key, e.value)),
+    ),
+    Object.hashAllUnordered(sharedStats.softwareCodecs),
+    sharedStats.hostColorDiagnostics,
+    sharedStats.viewerColorDiagnostics,
     since,
   ]);
 }
@@ -1253,6 +1338,9 @@ class SessionCommand {
   factory SessionCommand.setLocalCursor(bool local) =>
       SessionCommand('cmd.setLocalCursor', {'local': local});
 
+  factory SessionCommand.setNativeTouch(bool enabled) =>
+      SessionCommand('cmd.setNativeTouch', {'enabled': enabled});
+
   factory SessionCommand.setActualSize(bool on) =>
       SessionCommand('cmd.setActualSize', {'on': on});
 
@@ -1308,6 +1396,9 @@ class SessionCommand {
 
   factory SessionCommand.setSmooth(bool on) =>
       SessionCommand('cmd.quality.smooth', {'on': on});
+
+  factory SessionCommand.setSoftwareDecode(bool on) =>
+      SessionCommand('cmd.quality.softwareDecode', {'on': on});
 
   factory SessionCommand.selectDisplay(String displayId) =>
       SessionCommand('cmd.display.select', {'displayId': displayId});

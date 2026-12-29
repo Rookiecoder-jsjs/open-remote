@@ -27,6 +27,8 @@ struct ID3D11Texture2D;
 struct IDXGIAdapter;
 struct IMFSample;
 
+#include "remote_color_diagnostics.h"
+
 namespace openremote_native {
 
 struct DecodedPicture;
@@ -47,7 +49,7 @@ class VideoSurfaces {
   bool supports_concurrent_presentation() const;
   // Converts [picture] for Flutter (one thread). Returns false when the GPU
   // could not, which for HDR is up to the driver.
-  bool Present(const DecodedPicture& picture);
+  bool Present(const DecodedPicture& picture, bool backup = false);
   // Copies NV12 in memory ([stride] bytes a row, [rows] luma rows, the picture
   // within [right, bottom]) to a texture that the next call reuses (one thread,
   // not necessarily Present's). Null when the GPU could not take it.
@@ -81,8 +83,10 @@ struct GpuAdapterInfo {
   std::string name;
   std::string driver_version;
   uint32_t vendor_id = 0;
+  uint64_t adapter_luid = 0;
 };
 GpuAdapterInfo QueryGpuAdapterInfo(ID3D11Device* device = nullptr);
+GpuAdapterInfo QueryGpuAdapterInfoForAdapter(IDXGIAdapter* adapter);
 
 // Active encoder identity, backend classification, fallback status and GPU info.
 struct EncoderTelemetry {
@@ -92,8 +96,23 @@ struct EncoderTelemetry {
   std::string fallback_reason;  // e.g. "amf:watchdog_timeout->ffmpeg-amf"
   std::string gpu_name;
   std::string gpu_driver;
+  uint64_t adapter_luid = 0;  // Local to the process doing the capture.
 
   bool operator==(const EncoderTelemetry& other) const = default;
+};
+
+// One cancellable job per local or SYSTEM-hosted capture session.
+class StreamEncoderProbe {
+ public:
+  using Reply = std::function<void(const flutter::EncodableMap&)>;
+  ~StreamEncoderProbe() { Cancel(); }
+  void Start(const flutter::EncodableMap& request, const EncoderTelemetry& active, Reply reply);
+  void Cancel() {
+    if (cancel_) cancel_->store(true);
+  }
+
+ private:
+  std::shared_ptr<std::atomic<bool>> cancel_;
 };
 
 // Video codecs the session may negotiate (hostio.CompatibleVideoCodecs); call from
@@ -113,6 +132,8 @@ bool ListsGpuEncoder(bool hevc);
 bool CanEncodeHevc();
 void NoteDeskHevc(bool supported);  // The desk helper's own probe (desk-codecs).
 bool CanEncodeHevcColor(uint8_t color);
+ColorCapReport ProbeHevcColorEncode(uint8_t color, bool service_helper = false, IDXGIAdapter* adapter = nullptr);
+bool CanAnyGpuEncodeHevcColor(uint8_t color, bool service_helper = false);
 // What a user may pick, as "codec:backend" ("h264:software"), best first.
 // [hevc]: this PC encodes H.265, here or in the desk helper.
 std::vector<std::string> ListEncoders(bool hevc);
@@ -142,6 +163,8 @@ class VideoDecoder {
   void SetReceiveInterval(std::function<void(double)> callback);
   // True when the GPU decodes (DXVA), not the CPU.
   bool hardware() const;
+  bool HevcSurfaceAccelerated() const;
+  void ResetHevc();
   // The stream is H.265.
   bool hevc() const;
   // Whether a picture came out since the last call, shown or not.
@@ -151,6 +174,7 @@ class VideoDecoder {
   static bool CanDecodeHevc(VideoSurfaces* surfaces);
   // CanDecodeHevc also accepts CPU decoding; this asks for the GPU.
   static bool HardwareHevc(VideoSurfaces* surfaces);
+  static int HevcStreamRate(VideoSurfaces* surfaces, int width, int height, int limit);
   // "codec:hardware" and "codec:software" for each way this PC decodes.
   static std::vector<std::string> ListDecoders(VideoSurfaces* surfaces);
   // The user's "software decoding" setting, for decoders opened from now on.
@@ -158,6 +182,8 @@ class VideoDecoder {
   static void SetSoftware(bool on);
   static bool software();
   static bool CanDecodeHevcColor(VideoSurfaces* surfaces, uint8_t color);
+  // software_override: -1 uses software(), 0 probes hardware regardless, 1 reports software_decode_enabled.
+  static ColorCapReport ProbeHevcColorDecode(VideoSurfaces* surfaces, uint8_t color, int software_override = -1);
 
  private:
   struct Impl;
@@ -184,6 +210,7 @@ struct CaptureFormat {
   uint8_t color = 0;  // 1 = HEVC 4:4:4, 2 = HEVC Main 10 HDR.
   bool av1 = false;  // What the session negotiated.
   std::string encoder;  // Backend picked by hand (EncoderTelemetry::backend); empty is automatic.
+  bool native_pixels = false;
   bool prefer_dxgi = false;
   bool require_extended_display = false;  // A dedicated extension cannot become the primary screen.
   std::wstring display;  // Empty means the primary monitor.

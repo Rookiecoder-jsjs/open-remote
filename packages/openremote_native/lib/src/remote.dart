@@ -9,6 +9,14 @@ import 'linux_stub.dart' if (dart.library.io) 'linux_remote.dart' as desktop;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+/// Hardware GPU entry reported by Windows for MttVDD virtual display binding.
+typedef VirtualDisplayGpuInfo = ({
+  String name,
+  String vendor,
+  bool discrete,
+  int vramMb,
+});
+
 /// Remote sessions (macOS, Windows). The bundled `open-remote` helper does the WebRTC
 /// transport; the plugin decodes the remote screen into a texture (viewer)
 /// or captures this screen and replays input (host).
@@ -42,13 +50,32 @@ abstract final class ORRemote {
     try {
       return await _channel.invokeMethod<String>('hostMicrophoneSetupIssue');
     } on MissingPluginException {
+      return defaultTargetPlatform == TargetPlatform.windows ? 'mic-enumeration-failed' : null;
+    } on PlatformException {
+      return 'mic-enumeration-failed';
+    }
+  }
+
+  static Future<T?> _component<T>(String method) async {
+    try {
+      return await _channel.invokeMethod<T>(method);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
       return null;
     }
   }
 
-  static Future<String?> installHostMicrophone() async {
+  static Future<int?> checkVirtualDisplay() => _component<int>('checkVirtualDisplay');
+  static Future<String?> hostMicrophoneProgress() => _component<String>('hostMicrophoneProgress');
+  static Future<bool?> openSoundSettings() => _component<bool>('openSoundSettings');
+
+  static Future<String?> installHostMicrophone({String? zip, bool repair = false}) async {
     try {
-      await _channel.invokeMethod<void>('installHostMicrophone');
+      await _channel.invokeMethod<void>('installHostMicrophone', {
+        'zip': ?zip,
+        if (repair) 'repair': true,
+      });
       return null;
     } on PlatformException catch (error) {
       return error.code;
@@ -58,7 +85,23 @@ abstract final class ORRemote {
   }
 
   static final _channel = desktop.remoteChannel();
+
+  /// Normalized crop of a native platform view. No image leaves the renderer.
+  static Future<int?> viewerRegionLuma(String id, Rect crop) async {
+    try {
+      return await _channel.invokeMethod<int>('viewerRegionLuma', {
+        'id': id,
+        'crop': [crop.left, crop.top, crop.right, crop.bottom],
+      });
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
   static final _viewers = <String, StreamController<Map<String, Object?>>>{};
+  static final _pendingViewerEvents = <String, List<Map<String, Object?>>>{};
+  static int _startingViewers = 0;
   static final _hosts = <String, StreamController<Map<String, Object?>>>{};
   static bool _listening = false;
 
@@ -96,6 +139,75 @@ abstract final class ORRemote {
     return (encoders: list('encoders'), decoders: list('decoders'));
   }
 
+  /// Probes this device's local viewer (decode) and, on desktops, host (encode)
+  /// codec & colour diagnostics without starting a remote session.
+  static Future<({Map<String, Object?>? viewer, Map<String, Object?>? host})>
+  localColorDiagnostics({bool? softwareDecode}) async {
+    if (kIsWeb) return (viewer: null, host: null);
+    try {
+      final raw = await _channel.invokeMapMethod<String, Object?>(
+        'localColorDiagnostics',
+        softwareDecode == null ? null : {'softwareDecode': softwareDecode},
+      );
+      Map<String, Object?>? toMap(Object? v) {
+        if (v is! Map) return null;
+        return {
+          for (final e in v.entries) e.key.toString(): e.value,
+        };
+      }
+      return (viewer: toMap(raw?['viewer']), host: toMap(raw?['host']));
+    } on MissingPluginException {
+      return (viewer: null, host: null);
+    } on PlatformException {
+      return (viewer: null, host: null);
+    }
+  }
+
+  /// Hardware GPUs available on Windows for MttVDD virtual display binding.
+  /// Empty on other platforms or when unavailable.
+  static Future<({List<VirtualDisplayGpuInfo> gpus, String? recommended})>
+  virtualDisplayGpus() async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.windows) {
+      return (gpus: const <VirtualDisplayGpuInfo>[], recommended: null);
+    }
+    try {
+      final found = await _channel.invokeMapMethod<String, Object?>(
+        'virtualDisplayGpus',
+      );
+      final raw = found?['gpus'];
+      final gpus = <VirtualDisplayGpuInfo>[];
+      if (raw is List) {
+        for (final item in raw) {
+          if (item is! Map) continue;
+          final name = item['name'];
+          if (name is! String || name.trim().isEmpty) continue;
+          gpus.add((
+            name: name.trim(),
+            vendor: item['vendor'] is String ? item['vendor'] as String : 'other',
+            discrete: item['discrete'] == true,
+            vramMb: item['vramMb'] is num ? (item['vramMb'] as num).toInt() : 0,
+          ));
+        }
+      }
+      final rec = found?['recommended'];
+      final recommended =
+          rec is String && rec.trim().isNotEmpty ? rec.trim() : null;
+      return (gpus: gpus, recommended: recommended);
+    } on MissingPluginException {
+      return (gpus: const <VirtualDisplayGpuInfo>[], recommended: null);
+    }
+  }
+
+  /// Sets the preferred MttVDD render GPU on Windows ("auto" or exact GPU name).
+  static Future<void> setVirtualDisplayGpu(String gpu) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.windows) return;
+    try {
+      await _channel.invokeMethod<void>('setVirtualDisplayGpu', {'gpu': gpu});
+    } on MissingPluginException {
+      // Unsupported host.
+    }
+  }
+
   static void _listen() {
     if (_listening) return;
     _listening = true;
@@ -111,7 +223,13 @@ abstract final class ORRemote {
         _ => null,
       };
       final controller = target?[id];
-      if (controller == null) return;
+      if (controller == null) {
+        if (identical(target, _viewers) && _startingViewers > 0) {
+          final queue = _pendingViewerEvents.putIfAbsent(id, () => []);
+          if (queue.length < 32) queue.add(event);
+        }
+        return;
+      }
       controller.add(event);
       if (event['kind'] == 'ended') {
         target!.remove(id);
@@ -375,8 +493,8 @@ class ORRemoteViewer {
   final String id;
   final int textureId;
 
-  /// macOS: show the `openremote_native/native-video` platform view instead of
-  /// the texture, until `native-display-unavailable`.
+  /// The platform accepts a native main display. Mobile waits for the matching
+  /// native-display-ready generation; keep textureId for fallback on failure.
   final bool nativeVideo;
 
   /// macOS: true when detached displays and remote application windows render
@@ -422,32 +540,55 @@ class ORRemoteViewer {
     bool? unifiedDetachedWindows,
   }) async {
     ORRemote._listen();
-    final m = await ORRemote._channel.invokeMapMethod<String, Object?>(
-      'viewerStart',
-      {
-        'server': server,
-        'token': token,
-        'source': source,
-        'target': target,
-        'assistTarget': ?assistTarget,
-        'displayId': ?displayId,
-        'verifyCode': ?verifyCode,
-        'useFavoriteCode': useFavoriteCode,
-        if (saveFavoriteCode) 'saveFavoriteCode': true,
-        'mode': mode,
-        'profile': profile,
-        if (relayOnly) 'relayOnly': true,
-        if (observeStartup) 'observeStartup': true,
-        if (observeStreamHealth) 'observeStreamHealth': true,
-        if (recovering) 'recovering': true,
-        if (allowNativeVideo) 'allowNativeVideo': true,
-        if (softwareDecode) 'softwareDecode': true,
-        'unifiedDetachedWindows': ?unifiedDetachedWindows,
-      },
-    );
+    ORRemote._startingViewers++;
+    Map<String, Object?>? m;
+    try {
+      m = await ORRemote._channel.invokeMapMethod<String, Object?>(
+        'viewerStart',
+        {
+          'server': server,
+          'token': token,
+          'source': source,
+          'target': target,
+          'assistTarget': ?assistTarget,
+          'displayId': ?displayId,
+          'verifyCode': ?verifyCode,
+          'useFavoriteCode': useFavoriteCode,
+          if (saveFavoriteCode) 'saveFavoriteCode': true,
+          'mode': mode,
+          'profile': profile,
+          if (relayOnly) 'relayOnly': true,
+          if (observeStartup) 'observeStartup': true,
+          if (observeStreamHealth) 'observeStreamHealth': true,
+          if (recovering) 'recovering': true,
+          if (allowNativeVideo) 'allowNativeVideo': true,
+          if (softwareDecode) 'softwareDecode': true,
+          'unifiedDetachedWindows': ?unifiedDetachedWindows,
+        },
+      );
+    } catch (_) {
+      ORRemote._startingViewers--;
+      if (ORRemote._startingViewers == 0) ORRemote._pendingViewerEvents.clear();
+      rethrow;
+    }
+    ORRemote._startingViewers--;
     final id = m!['id'] as String;
     final controller = StreamController<Map<String, Object?>>();
     ORRemote._viewers[id] = controller;
+    final pending = ORRemote._pendingViewerEvents.remove(id);
+    if (ORRemote._startingViewers == 0) {
+      ORRemote._pendingViewerEvents.clear();
+    }
+    if (pending != null) {
+      for (final event in pending) {
+        controller.add(event);
+        if (event['kind'] == 'ended') {
+          ORRemote._viewers.remove(id);
+          unawaited(controller.close());
+          break;
+        }
+      }
+    }
     return ORRemoteViewer._(
       id,
       (m['textureId'] as num).toInt(),
@@ -552,10 +693,14 @@ class ORRemoteViewer {
   static Future<String?> localClipboardWrite(Map<String, Object?> item) =>
       ORRemote._channel.invokeMethod<String>('localClipboardWrite', item);
 
-  /// Caps the bitrate (bits/s: 0.5, 1, 2, 3.5, 5, 8, 10, 15, 20 or 30 M);
-  /// answered by `quality-applied` / `quality-error`.
-  void setBitrate(String id, int bitrate) =>
-      _quality({'kind': 'quality-set', 'id': id, 'bitrate': bitrate});
+  /// The numeric fallback also works with hosts predating automatic mode.
+  void setBitrate(String id, int bitrate, {bool automatic = false}) =>
+      _quality({
+        'kind': 'quality-set',
+        'id': id,
+        'bitrate': bitrate,
+        if (automatic) 'autoBitrate': true,
+      });
 
   /// Fits the picture in [limitWidth]×[limitHeight] (1280×720, 1920×1080,
   /// 1280×800, 1920×1200, 2560×1600, 3840×2400, 7680×4320 = original) at
@@ -569,6 +714,7 @@ class ORRemoteViewer {
         'limitHeight': limitHeight,
         'fps': fps,
         if (fixedSize) 'fixedSize': true,
+        if (fixedSize && (limitWidth > 3840 || limitHeight > 3840)) 'nativePixels': true,
       });
 
   /// Switches the session's encoding preference. Answered by
@@ -584,6 +730,11 @@ class ORRemoteViewer {
   void displayCommand(Map<String, Object> command) => _quality(command);
 
   void windowCommand(Map<String, Object?> command) => _quality(command);
+
+  /// Suspends or resumes remote media transmission (video + audio) while the
+  /// viewer is off-screen or backgrounded, without disconnecting the session.
+  void setMediaPaused(bool paused) =>
+      _quality({'kind': 'media-pause', 'paused': paused});
 
   /// Changes the host's session settings: [privacy] 'off', 'black' or
   /// 'blur'; [lockOnEnd]; [muted] (the host's speakers, not ours);
@@ -683,6 +834,83 @@ class ORRemoteViewer {
       return const [];
     } on PlatformException {
       return const [];
+    }
+  }
+
+  /// Android: attaches or updates the Activity-level underlay SurfaceView
+  /// bounds (in physical pixels) without using Flutter Hybrid Composition.
+  Future<void> setNativeVideoUnderlay({
+    required int generation,
+    required int left,
+    required int top,
+    required int width,
+    required int height,
+    required int clipLeft,
+    required int clipTop,
+    required int clipWidth,
+    required int clipHeight,
+  }) async {
+    try {
+      await ORRemote._channel.invokeMethod<void>('viewerNativeVideoAttach', {
+        'id': id,
+        'generation': generation,
+        'left': left,
+        'top': top,
+        'width': width,
+        'height': height,
+        'clipLeft': clipLeft,
+        'clipTop': clipTop,
+        'clipWidth': clipWidth,
+        'clipHeight': clipHeight,
+      });
+    } on MissingPluginException {
+      // Older plugin or test stub without underlay support.
+    }
+  }
+
+  /// iOS: updates the normalized UV crop rectangle sampled by the fixed-size
+  /// native Metal video view when the user zooms or pans past the screen edges.
+  void setNativeVideoCrop({
+    required double u0,
+    required double v0,
+    required double uw,
+    required double vh,
+  }) {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.iOS) return;
+    _fire('viewerNativeVideoCrop', {
+      'id': id,
+      'u0': u0,
+      'v0': v0,
+      'uw': uw,
+      'vh': vh,
+    });
+  }
+
+  /// Android: detaches and hides the Activity-level underlay SurfaceView.
+  Future<void> detachNativeVideoUnderlay() async {
+    try {
+      await ORRemote._channel.invokeMethod<void>('viewerNativeVideoDetach', {
+        'id': id,
+      });
+    } on MissingPluginException {
+      // Older plugin or test stub.
+    }
+  }
+
+  /// Android: pauses or resumes MediaCodec surface rendering while keeping
+  /// decoding alive. When pausing, returns a dedicated snapshot texture ID so
+  /// Flutter overlays (e.g. BackdropFilter blur) render over the live frame.
+  Future<int?> setNativeVideoOverlayPaused(bool paused) async {
+    try {
+      final res = await ORRemote._channel.invokeMethod<Object?>(
+        'viewerNativeVideoPause',
+        {'id': id, 'paused': paused},
+      );
+      return res is num ? res.toInt() : null;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
     }
   }
 

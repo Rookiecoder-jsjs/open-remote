@@ -28,13 +28,18 @@ type adaptation struct {
 	drops, attempts                   int
 	initial, notified                 bool
 	lastAge                           time.Duration
+	encoderBusyUntil                  time.Time
+	provenAt                          time.Time
+	cleanWindows                      int
 }
 
 type pressureSample struct {
-	budget, target, encoded, loss    int
-	age                              time.Duration
-	slow, cuts, congested, atCeiling bool
-	userCapped                       bool
+	budget, target, encoded, loss     int
+	cappedFPS                         int
+	age                               time.Duration
+	slow, cuts, congested, atCeiling  bool
+	userCapped, burstLimited, drained bool
+	cleanMotion                       bool
 }
 
 // Compare the wire estimate and the video allocation in their own units.
@@ -55,12 +60,14 @@ func (a *adaptation) reset(base hostio.QualityMessage, now time.Time) {
 			a.levels = append(a.levels, f)
 		}
 	}
-	// strategy: T10b
-	for _, box := range [][2]int{{2560, 1440}, {1920, 1080}, {1280, 720}} {
+	for _, box := range [][2]int{{3840, 2160}, {2560, 1440}, {1920, 1080}} {
 		// Only the automatic setting may trade pixels. A size the user picked
 		// stays put, and a poor path costs frame rate and bitrate instead.
 		if base.FixedSize {
 			break
+		}
+		if box[0] == 3840 && max(base.Width, base.Height) <= 3840 {
+			continue
 		}
 		w, h := box[0], box[1]
 		if base.Height > base.Width {
@@ -68,6 +75,13 @@ func (a *adaptation) reset(base hostio.QualityMessage, now time.Time) {
 		}
 		if w > f.width || h > f.height || (base.Width <= w && base.Height <= h) {
 			continue
+		}
+		// Capture aspect-fits inside the box. A wide desktop in a 1920x1080
+		// box can produce far fewer than 1080 lines. Keep its last fitting
+		// size and reduce cadence instead. A smaller source is never upscaled.
+		short := min(base.Width, base.Height)
+		if short < 1080 || short*w < 1080*base.Width || short*h < 1080*base.Height {
+			break
 		}
 		f.width, f.height = w, h
 		a.levels = append(a.levels, f)
@@ -83,6 +97,8 @@ func (a *adaptation) resetEvidence(now time.Time) {
 	a.frames, a.bytes, a.attempts, a.drops, a.bad, a.good, a.cuts = 0, 0, 0, 0, 0, 0, 0
 	a.relayInterCuts, a.relayKeyCuts = 0, 0
 	a.initial = true
+	a.encoderBusyUntil = time.Time{}
+	a.provenAt, a.cleanWindows = time.Time{}, 0
 	a.lastAge = 0
 	a.recoverAfter = now.Add(4 * time.Second)
 }
@@ -98,11 +114,27 @@ func (a *adaptation) demand(i int, codec string) int {
 }
 
 func (a *adaptation) decide(now time.Time, codec string, x pressureSample) (senderFormat, bool) {
-	// strategy: T10a
 	if len(a.levels) == 0 || x.budget <= 0 || now.Before(a.retry) {
 		return senderFormat{}, false
 	}
+	// A clean network alone cannot justify extra load on an encoder
+	// dropping callbacks. Reuse the existing one-second production sample.
+	if x.slow {
+		a.encoderBusyUntil = now.Add(2 * time.Second)
+	}
+	// Two clean windows establish both the original operating point and
+	// its return. Never infer the top rate from the quiet-desktop floor.
 	current := a.index
+	if x.cleanMotion && !x.congested && !x.slow && !x.cuts && x.loss == 0 &&
+		x.age < 50*time.Millisecond && x.encoded > 0 && x.encoded <= x.budget*12/10 &&
+		x.budget >= a.demand(0, codec)*13/10 && !now.Before(a.encoderBusyUntil) {
+		a.cleanWindows++
+		if current == 0 && a.cleanWindows >= 2 {
+			a.provenAt = now
+		}
+	} else {
+		a.cleanWindows = 0
+	}
 	need := a.demand(current, codec)
 	// A codec missing callbacks or briefly overshooting its own target
 	// doesn't prove the path is short of capacity. Require a persistent
@@ -124,6 +156,19 @@ func (a *adaptation) decide(now time.Time, codec string, x pressureSample) (send
 	if backlog || x.cuts || x.loss >= 30 || (x.budget < need/3 && !servingCap) {
 		windows = 2
 	}
+	// A large picture may take a full window to drain after the burst guard
+	// reduces the wire rate. Receiver loss can describe that
+	// same burst in the next window. If this cadence fits the new budget,
+	// require one more observation before cutting it. Sustained pressure
+	// still steps down, and real stalls keep their emergency path.
+	servingBurst := x.burstLimited && !x.slow && !x.cuts && x.age < 80*time.Millisecond &&
+		x.budget >= need/4 && x.encoded > 0 && x.encoded <= x.budget*11/10
+	// A local limit can create two separate bursts in consecutive
+	// samples. A queue that emptied between them is not a sustained
+	// backlog. Still react immediately to cuts or falling path capacity.
+	if servingBurst || (backlog && servingCap && x.drained && !x.congested && !x.cuts && x.loss == 0 && x.age < 2*senderVideoDeadline) {
+		windows = max(windows, 3)
+	}
 	if bad {
 		a.bad++
 		a.good = 0
@@ -144,20 +189,33 @@ func (a *adaptation) decide(now time.Time, codec string, x pressureSample) (send
 	rollback := bad && !a.upAt.IsZero() && now.Sub(a.upAt) <= 4*time.Second
 	next := current
 	switch {
-	case a.bad >= windows && emergency:
+	case a.bad >= windows && emergency && !servingBurst:
 		budget := x.budget
 		if x.age >= 2*time.Second {
 			// Reserve drainage room before admitting the next key picture.
 			budget = budget * 10 / 13
 		}
+		// A manual cap can force encoder drops at 60 fps even though
+		// the last window delivered enough frames for 30. Stop at a
+		// proven intermediate cadence, never below its starvation floor.
+		// A single head sample can cross the capture-pause threshold
+		// even on a queue that drained repeatedly during this window.
+		useOutput := starved && x.cappedFPS > 0 && !x.congested && !x.cuts && x.loss == 0 &&
+			!backlog && (x.age < 80*time.Millisecond || x.drained) && x.encoded > 0 && x.encoded <= x.budget*12/10
 		for next+1 < len(a.levels) && a.demand(next, codec) > budget {
 			next++
+			if useOutput && a.levels[next].fps <= x.cappedFPS && budget >= a.demand(next, codec)/2 {
+				break
+			}
 		}
 		if next == current && x.age >= 2*time.Second {
 			next++
 		}
 	case a.bad >= windows:
 		next++
+	case current > 0 && a.cleanWindows >= 2 && !a.provenAt.IsZero() && now.Sub(a.provenAt) <= 3*time.Minute &&
+		a.cooldown <= 4*time.Second && !now.Before(a.recoverAfter):
+		next = 0
 	case a.good >= 4 && current > 0 && !now.Before(a.recoverAfter):
 		next--
 	}
@@ -172,7 +230,7 @@ func (a *adaptation) decide(now time.Time, codec string, x pressureSample) (send
 }
 
 func (a *adaptation) applied(now time.Time, ok bool) bool {
-	a.bad, a.good, a.bytes, a.frames = 0, 0, 0, 0
+	a.bad, a.good, a.bytes, a.frames, a.cleanWindows = 0, 0, 0, 0, 0
 	a.window = now
 	a.lastAge = 0
 	if !ok {
@@ -199,14 +257,15 @@ func (a *adaptation) applied(now time.Time, ok bool) bool {
 
 // minRelayStepRate guards relay step-ups against prematurely entering higher
 // resolutions before the path can carry their IDR without GOP cuts, and keeps
-// 2.4 Mbps capped relays at 720p30 until the cap releases.
+// 2.4 Mbps capped relays at 1080p15 until the cap releases.
 func minRelayStepRate(f senderFormat) int {
+	long := max(f.width, f.height)
 	switch {
-	case f.width >= 3840:
+	case long >= 3840:
 		return 2_700_000
-	case f.width >= 2560:
+	case long >= 2560:
 		return 2_600_000
-	case f.width >= 1920:
+	case long >= 1920:
 		return 2_500_000
 	case f.fps >= 30:
 		return 1_200_000
@@ -241,9 +300,11 @@ func (s *hostSession) adaptSender(now time.Time, target, ceiling int, age time.D
 	}
 	first, last, rise, proof := q.firstMediaAck, q.lastMediaAck, q.queueRise, q.relayProof
 	pressure, clean := q.lastPressure.After(a.window), now.Before(q.cleanUntil)
+	burstLimited := q.burstLimited
+	drained := q.videoLimit.lastEmpty.After(a.window)
+	noLoss := q.lossBP == 0
 	q.mu.Unlock()
 	fresh := !first.IsZero() && now.Sub(last) <= 1500*time.Millisecond && !s.estimateStale
-	// strategy: T10c
 	if relay && fresh && !now.Before(a.retry) {
 		// This runs on the 250 ms sender tick, including during startup.
 		// An IDR emitted after a format switch drains at the paced rate; do not
@@ -252,7 +313,7 @@ func (s *hostSession) adaptSender(now time.Time, target, ceiling int, age time.D
 		var growing, budgetDown bool
 		if a.upAt.IsZero() {
 			// Initial top rung or active downgrade: react quickly to delta backlog,
-			// and step down toward 720p30 if the relay video budget cannot meet the
+			// and step down toward 1080p30 if the relay video budget cannot meet the
 			// current format's demand even when the encoder stalls below full rate.
 			growing = headDelta && (age >= 50*time.Millisecond && age > a.lastAge+20*time.Millisecond || age >= 90*time.Millisecond)
 			if a.index+1 < len(a.levels) && a.levels[a.index+1].fps >= 30 && target < a.demand(a.index, s.videoCodec) {
@@ -311,7 +372,7 @@ func (s *hostSession) adaptSender(now time.Time, target, ceiling int, age time.D
 		return
 	}
 	if measured.refreshPath != nil && (!fresh || now.Sub(first) < senderStartup) {
-		a.bad, a.good = 0, 0
+		a.bad, a.good, a.cleanWindows = 0, 0, 0
 		return
 	}
 	if limit := int(measured.relayBudget.Load()); limit > 0 {
@@ -335,10 +396,19 @@ func (s *hostSession) adaptSender(now time.Time, target, ceiling int, age time.D
 		slow = slow || float64(a.frames)/elapsed.Seconds() < min(a.capture, float64(s.videoState.FPS))*.65
 	}
 	x := pressureSample{congested: pressure, budget: target, target: s.rateBaseline, age: age, loss: peerLoss(s.activePeer.Load()), slow: slow, cuts: cuts > a.cuts}
+	x.cleanMotion = fresh && clean && noLoss && !burstLimited && !s.customBitrate && s.pathName == "direct" &&
+		s.estimateReceived && !s.multiScreen.started && !s.windowRemote.hasActive() &&
+		float64(a.frames)/elapsed.Seconds() >= .85*float64(a.levels[a.index].fps)
 	x.userCapped = s.atUserVideoCap(ceiling, target)
+	x.drained = s.customBitrate && fresh && drained
+	x.burstLimited = burstLimited && fresh && !s.customBitrate && s.pathName == "direct"
 	x.atCeiling = clean && s.pathName == "direct" && s.estimateReceived && !s.estimateStale &&
 		ceiling >= hostio.DefaultVideoBitrate && s.lastEstimate >= ceiling && target >= videoBitrate(ceiling, ceiling)
 	x.encoded = int(float64(a.bytes) * 8 / elapsed.Seconds())
+	if slow && fresh && s.customBitrate && x.userCapped && a.base.FixedSize &&
+		!s.multiScreen.started && !s.windowRemote.hasActive() {
+		x.cappedFPS = int(float64(a.frames) / elapsed.Seconds())
+	}
 	// A quiet desktop can cost far less than the motion floor. Do not
 	// mistake a startup GCC estimate for a hard cap while it ramps up.
 	if !a.initial && !x.slow && x.encoded > 0 && x.encoded < x.budget/4 && x.loss == 0 && age < 100*time.Millisecond && !x.cuts {

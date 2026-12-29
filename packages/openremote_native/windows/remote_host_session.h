@@ -39,6 +39,9 @@ class SystemAudioCapture;
 
 // ListEncoders for this PC, counting the desk helper's encoders. Any thread.
 std::vector<std::string> HostEncoders();
+// Probes this PC's local host (encode) codec & colour diagnostics. Any thread.
+flutter::EncodableMap LocalHostColorDiagnostics(const std::wstring& display = {},
+                                                const std::vector<std::string>* encoders = nullptr);
 
 // One native session per request. Only the agent and ordered pipe survive
 // a successful drain. Platform thread except for readers and capture.
@@ -132,6 +135,7 @@ class HostSession : public std::enable_shared_from_this<HostSession> {
   std::shared_future<void> capture_stop_;
   std::shared_ptr<InputLane> lane_;
   std::shared_ptr<GamepadLane> gamepad_;
+  StreamEncoderProbe stream_probe_;
   CaptureFormat format_;
   flutter::EncodableMap second_display_;
   // Protected by virtual_topology, including while provisioning off-thread.

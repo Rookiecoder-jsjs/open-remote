@@ -17,10 +17,21 @@ class ORBlurPanel {
     required this.rect,
     required this.radius,
     this.opacity = 1.0,
-  });
+    double? topLeft,
+    double? topRight,
+    double? bottomRight,
+    double? bottomLeft,
+  }) : topLeft = topLeft ?? radius,
+       topRight = topRight ?? radius,
+       bottomRight = bottomRight ?? radius,
+       bottomLeft = bottomLeft ?? radius;
 
   final Rect rect;
   final double radius;
+  final double topLeft;
+  final double topRight;
+  final double bottomRight;
+  final double bottomLeft;
   final double opacity;
 
   Map<String, double> toMap() => {
@@ -29,15 +40,21 @@ class ORBlurPanel {
         'width': rect.width,
         'height': rect.height,
         'radius': radius,
+        'radiusTL': topLeft,
+        'radiusTR': topRight,
+        'radiusBR': bottomRight,
+        'radiusBL': bottomLeft,
         'opacity': opacity,
       };
 
+  // A quarter of a logical pixel can move a native window by a full pixel.
   bool closeTo(ORBlurPanel other) =>
-      (rect.left - other.rect.left).abs() < 0.25 &&
-      (rect.top - other.rect.top).abs() < 0.25 &&
-      (rect.right - other.rect.right).abs() < 0.25 &&
-      (rect.bottom - other.rect.bottom).abs() < 0.25 &&
-      (radius - other.radius).abs() < 0.25 &&
+      rect == other.rect &&
+      radius == other.radius &&
+      topLeft == other.topLeft &&
+      topRight == other.topRight &&
+      bottomRight == other.bottomRight &&
+      bottomLeft == other.bottomLeft &&
       (opacity - other.opacity).abs() < 0.005;
 }
 
@@ -208,14 +225,6 @@ class _ORNativeBlurRegionState extends State<ORNativeBlurRegion> {
   ORNativeBlurController? _controller;
   double _effectiveOpacity = 1.0;
 
-  double get _cornerRadius => math.max(
-        math.max(widget.borderRadius.topLeft.x, widget.borderRadius.topRight.x),
-        math.max(
-          widget.borderRadius.bottomLeft.x,
-          widget.borderRadius.bottomRight.x,
-        ),
-      );
-
   ORBlurPanel? _measure() {
     if (!mounted) return null;
     final box = _boxKey.currentContext?.findRenderObject();
@@ -227,12 +236,46 @@ class _ORNativeBlurRegionState extends State<ORNativeBlurRegion> {
     final transform = box.getTransformTo(null);
     final rect = MatrixUtils.transformRect(transform, local);
     if (!rect.isFinite || rect.isEmpty) return null;
-    final scaleX = local.width > 0 ? rect.width / local.width : 1.0;
-    final scaleY = local.height > 0 ? rect.height / local.height : 1.0;
-    final scale = (scaleX + scaleY) * 0.5;
+    // AnimatedSlide moves the panel behind a stationary ClipRect. A native
+    // window doesn't inherit that clip and would otherwise cover the dock.
+    var visible = rect;
+    for (var parent = box.parent; parent != null; parent = parent.parent) {
+      if (parent is! RenderClipRect || parent.clipBehavior == Clip.none) {
+        continue;
+      }
+      final clip =
+          parent.clipper?.getClip(parent.size) ?? Offset.zero & parent.size;
+      visible = visible.intersect(
+        MatrixUtils.transformRect(parent.getTransformTo(null), clip),
+      );
+      if (visible.isEmpty) return null;
+    }
+    // Match ClipRRect's normalization before applying the reveal transform.
+    // In particular, a pill's nominal 999 is never its painted radius.
+    final corners = widget.borderRadius.toRRect(local).scaleRadii();
+    final scale = math.min(
+      rect.width / local.width,
+      rect.height / local.height,
+    );
+    final tl = visible.topLeft == rect.topLeft
+        ? corners.tlRadiusX * scale
+        : 0.0;
+    final tr = visible.topRight == rect.topRight
+        ? corners.trRadiusX * scale
+        : 0.0;
+    final br = visible.bottomRight == rect.bottomRight
+        ? corners.brRadiusX * scale
+        : 0.0;
+    final bl = visible.bottomLeft == rect.bottomLeft
+        ? corners.blRadiusX * scale
+        : 0.0;
     return ORBlurPanel(
-      rect: rect,
-      radius: _cornerRadius * scale,
+      rect: visible,
+      radius: math.max(math.max(tl, tr), math.max(bl, br)),
+      topLeft: tl,
+      topRight: tr,
+      bottomRight: br,
+      bottomLeft: bl,
       opacity: _effectiveOpacity.clamp(0.0, 1.0),
     );
   }
@@ -310,6 +353,7 @@ class _RenderORBlurPaintObserver extends RenderProxyBox {
   _RenderORBlurPaintObserver(this.onPaint);
 
   VoidCallback onPaint;
+  VoidCallback? _removeObserver;
 
   @override
   void performLayout() {
@@ -319,7 +363,16 @@ class _RenderORBlurPaintObserver extends RenderProxyBox {
 
   @override
   void paint(PaintingContext context, Offset offset) {
+    // An ancestor can move a retained layer without repainting this subtree.
+    _removeObserver?.call();
+    _removeObserver = context.addCompositionCallback((_) => onPaint());
     super.paint(context, offset);
-    onPaint();
+  }
+
+  @override
+  void detach() {
+    _removeObserver?.call();
+    _removeObserver = null;
+    super.detach();
   }
 }

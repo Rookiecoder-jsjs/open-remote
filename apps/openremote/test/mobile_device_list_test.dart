@@ -32,6 +32,7 @@ import 'package:openremote_app/pages/notifications.dart';
 import 'package:openremote_app/pages/settings.dart';
 import 'package:openremote_app/pages/phone_session.dart';
 import 'package:openremote_app/pages/session/remote_models.dart';
+import 'package:openremote_app/pages/session/session_preferences.dart';
 import 'package:openremote_app/state.dart';
 import 'package:openremote_client/openremote_client.dart';
 import 'package:openremote_ui/openremote_ui.dart';
@@ -1008,6 +1009,472 @@ void main() {
       expect(find.byType(ORDeviceHeroCard), findsOneWidget);
     });
   }
+
+  for (final platform in [TargetPlatform.iOS, TargetPlatform.android]) {
+    testWidgets(
+      '${platform.name} phone switches to portrait for file transfer and restores landscape on return',
+      (tester) async {
+        debugDefaultTargetPlatformOverride = platform;
+        addTearDown(() => debugDefaultTargetPlatformOverride = null);
+        SharedPreferences.setMockInitialValues({});
+        tester.view.display.size = _landscapePhone;
+        tester.view.physicalSize = _landscapePhone;
+        tester.view.devicePixelRatio = 1;
+        addTearDown(() {
+          tester.view.display.resetSize();
+          tester.view.reset();
+        });
+
+        final messenger = tester.binding.defaultBinaryMessenger;
+        const window = MethodChannel('openremote/session_window');
+        final orientations = <Object?>[];
+        final statusBarHidden = <bool>[];
+        final immersive = <bool>[];
+        messenger.setMockMethodCallHandler(window, (call) async {
+          switch (call.method) {
+            case 'setSessionOrientation':
+              orientations.add(call.arguments);
+            case 'hideStatusBar':
+              statusBarHidden.add(call.arguments == true);
+            case 'immersive':
+              immersive.add(call.arguments == true);
+          }
+          return null;
+        });
+        messenger.setMockMethodCallHandler(SystemChannels.platform, (
+          call,
+        ) async {
+          switch (call.method) {
+            case 'SystemChrome.setPreferredOrientations':
+              orientations.add(call.arguments);
+            case 'SystemChrome.setEnabledSystemUIOverlays':
+              final overlays = (call.arguments as List<Object?>?) ?? const [];
+              statusBarHidden.add(!overlays.contains('SystemUiOverlay.top'));
+          }
+          return null;
+        });
+        addTearDown(() {
+          messenger.setMockMethodCallHandler(window, null);
+          messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+        });
+
+        await tester.pumpWidget(
+          MaterialApp(
+            locale: const Locale('zh'),
+            theme: ORTheme.build(brightness: Brightness.dark),
+            home: PhoneSessionPage(
+              deviceName: 'Mac Mini',
+              landscape: true,
+              preferenceHost: const SessionPreferenceHost.device(
+                'https://example.test',
+                'mac-1',
+              ),
+              onFiles: (ctx, _) async {
+                expect(ctx.mounted, isTrue);
+                await Navigator.of(ctx).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => const Scaffold(
+                      body: Center(child: Text('MockFilesPage')),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final expectedLandscape = platform == TargetPlatform.android
+            ? true
+            : [
+                'DeviceOrientation.landscapeLeft',
+                'DeviceOrientation.landscapeRight',
+              ];
+        final expectedPortrait = platform == TargetPlatform.android
+            ? false
+            : ['DeviceOrientation.portraitUp'];
+
+        expect(orientations.last, expectedLandscape);
+        expect(statusBarHidden.last, isTrue);
+        if (platform == TargetPlatform.android) {
+          expect(immersive.last, isTrue);
+        }
+
+        final s = S.of(tester.element(find.byType(PhoneSessionPage)));
+        final dock = find.byType(ORSessionDock);
+        await tester.tap(
+          find.descendant(of: dock, matching: find.text(s.operations)),
+        );
+        await tester.pumpAndSettle();
+        final panel = find.byKey(const ValueKey('session-panel-controls'));
+        final more = find.descendant(of: panel, matching: find.text(s.more));
+        await tester.scrollUntilVisible(
+          more,
+          80,
+          scrollable: find
+              .descendant(
+                of: panel,
+                matching: find.byWidgetPredicate(
+                  (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+                ),
+              )
+              .first,
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(more);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(s.fileTransfer));
+        await tester.pumpAndSettle();
+
+        expect(find.text('MockFilesPage'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('session-panel-more')).hitTestable(),
+          findsNothing,
+        );
+        expect(orientations.last, expectedPortrait);
+        expect(statusBarHidden.last, isFalse);
+        if (platform == TargetPlatform.android) {
+          expect(immersive.last, isFalse);
+        }
+
+        Navigator.of(tester.element(find.text('MockFilesPage'))).pop();
+        await tester.pumpAndSettle();
+
+        expect(find.text('MockFilesPage'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('session-panel-more')).hitTestable(),
+          findsNothing,
+        );
+        expect(orientations.last, expectedLandscape);
+        expect(statusBarHidden.last, isTrue);
+        if (platform == TargetPlatform.android) {
+          expect(immersive.last, isTrue);
+        }
+      },
+    );
+  }
+
+  testWidgets('portrait phone closes bottom sheet before pushing file transfer', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    SharedPreferences.setMockInitialValues({});
+    tester.view.display.size = _phone;
+    tester.view.physicalSize = _phone;
+    tester.view.devicePixelRatio = 1;
+    addTearDown(() {
+      tester.view.display.resetSize();
+      tester.view.reset();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ORTheme.build(brightness: Brightness.dark),
+        home: PhoneSessionPage(
+          deviceName: 'Mac Mini',
+          landscape: false,
+          preferenceHost: const SessionPreferenceHost.device(
+            'https://example.test',
+            'mac-1',
+          ),
+          onFiles: (ctx, _) async {
+            expect(ctx.mounted, isTrue);
+            await Navigator.of(ctx).push(
+              MaterialPageRoute<void>(
+                builder: (_) => const Scaffold(
+                  body: Center(child: Text('PortraitFilesPage')),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final s = S.of(tester.element(find.byType(PhoneSessionPage)));
+    final dock = find.byType(ORSessionDock);
+    await tester.tap(
+      find.descendant(of: dock, matching: find.text(s.operations)),
+    );
+    await tester.pumpAndSettle();
+    final panel = find.byKey(const ValueKey('session-panel-controls'));
+    final more = find.descendant(of: panel, matching: find.text(s.more));
+    await tester.scrollUntilVisible(
+      more,
+      80,
+      scrollable: find
+          .descendant(
+            of: panel,
+            matching: find.byWidgetPredicate(
+              (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+            ),
+          )
+          .first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(more);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(s.fileTransfer));
+    await tester.pumpAndSettle();
+
+    expect(find.text('PortraitFilesPage'), findsOneWidget);
+    Navigator.of(tester.element(find.text('PortraitFilesPage'))).pop();
+    await tester.pumpAndSettle();
+
+    expect(find.text('PortraitFilesPage'), findsNothing);
+    expect(find.byKey(const ValueKey('session-panel-more')), findsNothing);
+  });
+
+  testWidgets('tablet does not force portrait orientation for file transfer', (
+    tester,
+  ) async {
+    debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+    addTearDown(() => debugDefaultTargetPlatformOverride = null);
+    SharedPreferences.setMockInitialValues({});
+    const tablet = Size(900, 600);
+    tester.view.display.size = tablet;
+    tester.view.physicalSize = tablet;
+    tester.view.devicePixelRatio = 1;
+    addTearDown(() {
+      tester.view.display.resetSize();
+      tester.view.reset();
+    });
+
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final orientations = <Object?>[];
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'SystemChrome.setPreferredOrientations') {
+        orientations.add(call.arguments);
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ORTheme.build(brightness: Brightness.dark),
+        home: PhoneSessionPage(
+          deviceName: 'Mac Mini',
+          landscape: true,
+          preferenceHost: const SessionPreferenceHost.device(
+            'https://example.test',
+            'mac-1',
+          ),
+          onFiles: (ctx, _) async {
+            await Navigator.of(ctx).push(
+              MaterialPageRoute<void>(
+                builder: (_) => const Scaffold(
+                  body: Center(child: Text('TabletFilesPage')),
+                ),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final s = S.of(tester.element(find.byType(PhoneSessionPage)));
+    final dock = find.byType(ORSessionDock);
+    await tester.tap(
+      find.descendant(of: dock, matching: find.text(s.operations)),
+    );
+    await tester.pumpAndSettle();
+    final more = find.descendant(
+      of: find.byKey(const ValueKey('session-panel-controls')),
+      matching: find.text(s.more),
+    );
+    await tester.ensureVisible(more);
+    await tester.tap(more);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(s.fileTransfer));
+    await tester.pumpAndSettle();
+
+    expect(find.text('TabletFilesPage'), findsOneWidget);
+    expect(orientations, isEmpty);
+  });
+
+  testWidgets(
+    'mobile session pauses video and audio during file transfer and background, but not PiP',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.iOS;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      SharedPreferences.setMockInitialValues({});
+      tester.view.display.size = _landscapePhone;
+      tester.view.physicalSize = _landscapePhone;
+      tester.view.devicePixelRatio = 1;
+      addTearDown(() {
+        tester.view.display.resetSize();
+        tester.view.reset();
+      });
+
+      final messenger = tester.binding.defaultBinaryMessenger;
+      const remoteChannel = MethodChannel('openremote_native/remote');
+      const windowChannel = MethodChannel('openremote/session_window');
+      final mediaPauses = <bool>[];
+      final mutes = <bool>[];
+      messenger.setMockMethodCallHandler(remoteChannel, (call) async {
+        switch (call.method) {
+          case 'viewerStart':
+            return {'id': 'pause-v1', 'textureId': 7, 'nativeVideo': false};
+          case 'viewerQuality':
+            final cmd = (call.arguments as Map)['command'] as Map;
+            if (cmd['kind'] == 'media-pause') {
+              mediaPauses.add(cmd['paused'] == true);
+            }
+          case 'viewerMute':
+            mutes.add((call.arguments as Map)['muted'] == true);
+          case 'viewerStop':
+            return null;
+        }
+        return null;
+      });
+      messenger.setMockMethodCallHandler(windowChannel, (call) async => null);
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(remoteChannel, null);
+        messenger.setMockMethodCallHandler(windowChannel, null);
+      });
+
+      Future<void> emitViewer(Map<String, Object?> event) async {
+        final data = const StandardMethodCodec().encodeMethodCall(
+          MethodCall('viewerEvent', {'id': 'pause-v1', 'event': event}),
+        );
+        await messenger.handlePlatformMessage(
+          remoteChannel.name,
+          data,
+          (_) {},
+        );
+      }
+
+      Future<void> emitPiP(bool inPip) async {
+        final data = const StandardMethodCodec().encodeMethodCall(
+          MethodCall('pictureInPictureChanged', inPip),
+        );
+        await messenger.handlePlatformMessage(
+          windowChannel.name,
+          data,
+          (_) {},
+        );
+      }
+
+      final filesCompleter = Completer<void>();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ORTheme.build(brightness: Brightness.dark),
+          home: PhoneSessionPage(
+            deviceName: 'Mac Mini',
+            landscape: true,
+            remote: const RemoteTarget(
+              server: 'https://example.test',
+              token: 'tok',
+              source: 'phone',
+              target: 'mac-1',
+              mode: 'control',
+              platform: 'macos',
+            ),
+            onFiles: (ctx, _) => filesCompleter.future,
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump();
+      await emitViewer({'kind': 'accepted', 'mode': 'control'});
+      await emitViewer({'kind': 'video-size', 'width': 1920, 'height': 1080});
+      await tester.pumpAndSettle();
+
+      expect(mediaPauses, isEmpty);
+      expect(mutes.last, isFalse);
+
+      // Open file transfer -> pauses media + mutes audio.
+      final s = S.of(tester.element(find.byType(PhoneSessionPage)));
+      final dock = find.byType(ORSessionDock);
+      await tester.tap(
+        find.descendant(of: dock, matching: find.text(s.operations)),
+      );
+      await tester.pumpAndSettle();
+      final panel = find.byKey(const ValueKey('session-panel-controls'));
+      final more = find.descendant(of: panel, matching: find.text(s.more));
+      await tester.scrollUntilVisible(
+        more,
+        80,
+        scrollable: find
+            .descendant(
+              of: panel,
+              matching: find.byWidgetPredicate(
+                (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+              ),
+            )
+            .first,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(more);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(s.fileTransfer));
+      await tester.pump();
+
+      expect(mediaPauses, [true]);
+      expect(mutes.last, isTrue);
+
+      // The host may lose system sound while the file page covers the session.
+      await emitViewer({'kind': 'system-audio-unavailable'});
+      await tester.pumpAndSettle();
+      expect(find.text(s.remoteSoundRetrying), findsNothing);
+
+      // Return from file transfer -> resumes media + unmutes audio.
+      filesCompleter.complete();
+      await tester.pumpAndSettle();
+      expect(mediaPauses, [true, false]);
+      expect(mutes.last, isFalse);
+      expect(find.text(s.remoteSoundRetrying), findsOneWidget);
+      await emitViewer({'kind': 'system-audio-restored'});
+      await tester.pumpAndSettle();
+      expect(find.text(s.remoteSoundRestored), findsOneWidget);
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpAndSettle();
+
+      // Transient inactive (e.g. Control Center / Share Sheet) does not pause.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      expect(mediaPauses, [true, false]);
+      expect(mutes.last, isFalse);
+
+      // OS background (hidden -> paused) pauses media + mutes audio.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+      await tester.pump();
+      expect(mediaPauses, [true, false, true]);
+      expect(mutes.last, isTrue);
+
+      // Entering PiP while backgrounded -> resumes media + unmutes audio.
+      await emitPiP(true);
+      await tester.pump();
+      expect(mediaPauses, [true, false, true, false]);
+      expect(mutes.last, isFalse);
+
+      // Leaving PiP while still backgrounded -> pauses media + mutes audio again.
+      await emitPiP(false);
+      await tester.pump();
+      expect(mediaPauses, [true, false, true, false, true]);
+      expect(mutes.last, isTrue);
+
+      // Returning to foreground (hidden -> inactive -> resumed) resumes media + audio.
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      expect(mediaPauses, [true, false, true, false, true, false]);
+      expect(mutes.last, isFalse);
+
+      await tester.pumpWidget(const SizedBox.shrink());
+    },
+  );
 
   testWidgets('phone AllDevicesPage and DeviceDetailPage place ORTopBar in Scaffold.appBar', (
     tester,

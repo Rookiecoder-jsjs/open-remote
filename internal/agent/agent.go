@@ -47,15 +47,19 @@ type Config struct {
 }
 
 type Registration struct {
-	Token          string          `json:"token"`
-	Device         sigproto.Device `json:"device"`
-	DisplayTarget  string          `json:"displayTarget,omitempty"`
-	DisplayProfile string          `json:"displayProfile,omitempty"`
+	TakeoverApproval bool            `json:"takeoverApproval,omitempty"`
+	Token            string          `json:"token"`
+	Device           sigproto.Device `json:"device"`
+	DisplayTarget    string          `json:"displayTarget,omitempty"`
+	DisplayProfile   string          `json:"displayProfile,omitempty"`
 }
 
 type Event struct {
-	DesktopLease string `json:"desktopLease,omitempty"`
-	AWDLRisk     *bool  `json:"awdlRisk,omitempty"`
+	StreamModes   []hostio.StreamMode `json:"streamModes,omitempty"`
+	NativePixels  bool                `json:"nativePixels,omitempty"`
+	KeyframeBytes int                 `json:"keyframeBytes,omitempty"`
+	DesktopLease  string              `json:"desktopLease,omitempty"`
+	AWDLRisk      *bool               `json:"awdlRisk,omitempty"`
 	// Slot identifies the native auxiliary capture stream.
 	ScreenSlot uint8  `json:"slot,omitempty"`
 	WindowID   uint64 `json:"windowId,omitempty"`
@@ -76,8 +80,10 @@ type Event struct {
 	Kind            string                   `json:"kind"`
 	Code            string                   `json:"code,omitempty"`
 	Account         bool                     `json:"account,omitempty"`
+	LAN             bool                     `json:"lan,omitempty"`
 	Assist          bool                     `json:"assist,omitempty"`
 	Verified        bool                     `json:"verified,omitempty"`
+	TakeoverID      string                   `json:"takeoverId,omitempty"`
 	Requester       *sigproto.DeviceLabel    `json:"requester,omitempty"`
 	RequesterUser   string                   `json:"requesterUser,omitempty"`
 	Expires         int64                    `json:"expires,omitempty"`
@@ -110,6 +116,7 @@ type Event struct {
 }
 
 type hostSession struct {
+	stream     streamNegotiation
 	desktop    winsvc.DesktopLink
 	diag       hostDiagnostics
 	heartbeat  <-chan time.Time
@@ -141,6 +148,7 @@ type hostSession struct {
 	encoders               []string
 	hostCodec, hostBackend string
 	codecOptions           []hostio.VideoCodecOption
+	negotiatedColorCodecs  map[string]bool
 	softDecodeH265         bool // The viewer decodes H.265 on the CPU: only by request.
 	videoTracks            map[string]*webrtc.TrackLocalStaticSample
 	codecChange            *videoCodecChange
@@ -196,6 +204,8 @@ type hostSession struct {
 	sendCount           int
 	videoSent           bool
 	qualityCeiling      int
+	customBitrate       bool
+	rateHeadroomSince   time.Time
 	workerMaxBitrate    int
 	rateAfterRejection  int
 	rejectedTarget      int
@@ -204,6 +214,7 @@ type hostSession struct {
 	qualityOpen         bool
 	qualityReady        bool
 	videoFormatReady    bool
+	nativeTouch         bool
 	videoState          hostio.QualityMessage
 	activeFPS           int
 	pendingVideo        *hostio.QualityMessage
@@ -220,6 +231,7 @@ type hostSession struct {
 	videoTimeout        <-chan time.Time
 	videoTimer          *time.Timer
 	captureFlow         captureFlow
+	mediaPaused         bool
 	flowWake            <-chan time.Time
 
 	streamHealthRequested bool
@@ -244,6 +256,7 @@ type hostSession struct {
 	// a later viewer request with the same ID.
 	automaticNonce    [16]byte
 	automaticSequence uint64
+	systemAudioState  string
 	// The host's latest session-state, repeated to a viewer that opens the
 	// quality channel late.
 	sessionState *hostio.QualityMessage
@@ -446,7 +459,8 @@ func (w *hostWorker) serve(parent context.Context, role, token string, backoff *
 		return sigclient.Write(deadline, ws, msg)
 	}
 	if config.Account {
-		if err := writeSignal(sigproto.Message{Kind: "register", Resident: config.Resident, Device: &registration.Device, Target: registration.DisplayTarget, Profile: registration.DisplayProfile}); err != nil {
+		approval := registration.DisplayTarget == "" && registration.TakeoverApproval
+		if err := writeSignal(sigproto.Message{Kind: "register", Resident: config.Resident, TakeoverApproval: approval, Device: &registration.Device, Target: registration.DisplayTarget, Profile: registration.DisplayProfile}); err != nil {
 			return err
 		}
 	}
@@ -631,8 +645,10 @@ func (w *hostWorker) runRequest(parent context.Context, request sigproto.Message
 		Mode:          request.Mode,
 		Profile:       request.Profile,
 		Account:       request.Account,
+		LAN:           request.LAN,
 		Assist:        request.Assist,
 		Verified:      request.Verified,
+		TakeoverID:    request.RequestID,
 		Requester:     request.Requester,
 		RequesterUser: request.RequesterUser,
 	})
@@ -702,7 +718,6 @@ func (w *hostWorker) runRequest(parent context.Context, request sigproto.Message
 		displayWait = 12 * time.Second
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	// strategy: T6
 	s := &hostSession{
 		heartbeat:      w.heartbeat,
 		ctx:            ctx,
@@ -936,7 +951,7 @@ func (s *hostSession) setupPeer(receiver *filetransfer.Receiver, writeSignal fun
 			}
 		}
 	}
-	s.connectTimeout = time.NewTimer(22 * time.Second)
+	s.connectTimeout = time.NewTimer(rtc.InitialPeerTimeout(s.approved, 22*time.Second))
 	s.diagnosticsTick = time.NewTicker(time.Second)
 	// A bandwidth callback only occurs when the estimate changes. Revisit the
 	// latest estimate after throttling even if GCC is
@@ -965,10 +980,12 @@ func (s *hostSession) handlePeerState(state peerState) (bool, error) {
 				s.gamepad.fence(false)
 			}
 			s.events.send(Event{Kind: "recovered", Route: route(s.pc)})
-			if !s.windowRemote.mainPaused {
+			if !s.mainVideoPaused() {
 				s.events.send(Event{Kind: "keyframe"})
 			}
-			s.requestAllWindowKeyframes()
+			if !s.mediaPaused {
+				s.requestAllWindowKeyframes()
+			}
 		}
 		if !s.connected {
 			s.connected = true
@@ -1243,9 +1260,10 @@ func (s *hostSession) dispatchWorkerCommand(data []byte) error {
 		return nil
 	case "display-list", "display-applied", "display-rejected":
 		return s.handleDisplayCommand(data)
-	case hostio.AWDLRisk, hostio.SecondDisplayViewOnly, "native-input-diagnostics", "frame-stats", "quality-ready",
+	case hostio.AWDLRisk, hostio.SecondDisplayViewOnly, hostio.SystemAudioUnavailable, hostio.SystemAudioRestored,
+		"native-input-diagnostics", "frame-stats", "quality-ready",
 		"capture-state", "session-state", "mode-applied", "mode-error",
-		"video-format-applied", "quality-applied":
+		"video-format-applied", "quality-applied", "color-diagnostics", "stream-probe-result":
 		return s.handleQualityCommand(data)
 	default:
 		return nil

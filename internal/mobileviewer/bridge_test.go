@@ -91,3 +91,20 @@ func TestLineReaderAppendsNewlineAndClosesCleanly(t *testing.T) {
 		t.Fatalf("got %q, want %q", string(all), want)
 	}
 }
+
+func TestParseMobileCodecSpec(t *testing.T) {
+	codecs, soft := parseMobileCodecSpec("av1,h265,h264")
+	if len(codecs) != 3 || codecs[0] != "av1" || codecs[1] != "h265" || codecs[2] != "h264" {
+		t.Fatalf("codecs = %v", codecs)
+	}
+	if len(soft) != 0 {
+		t.Fatalf("soft = %v, want empty", soft)
+	}
+	codecs, soft = parseMobileCodecSpec("h265,h264;soft=h265,h264")
+	if len(codecs) != 2 || codecs[0] != "h265" || codecs[1] != "h264" {
+		t.Fatalf("codecs = %v", codecs)
+	}
+	if len(soft) != 2 || soft[0] != "h265" || soft[1] != "h264" {
+		t.Fatalf("soft = %v", soft)
+	}
+}

@@ -14,6 +14,7 @@
 #include <string>
 
 #include "keyboard_hook.h"
+#include "pointer_lock.h"
 #include "remote_channel.h"
 #include "remote_cursor_win.h"
 
@@ -85,6 +86,8 @@ class OpenRemoteNativePlugin : public flutter::Plugin {
   std::unique_ptr<RemoteChannel> remote_;
   // openremote_native/keyboard: system shortcuts for a controlled remote.
   std::unique_ptr<KeyboardHook> keyboard_;
+  // openremote_native/pointer_lock: relative mouse capture for 被控端鼠标 mode.
+  std::unique_ptr<PointerLock> pointer_lock_;
 };
 
 }  // namespace openremote_native

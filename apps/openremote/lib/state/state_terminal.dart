@@ -24,7 +24,7 @@ extension TerminalHost on AppState {
         source == client.device?.id) {
       return Future.value(false);
     }
-    if (HostService.terminal.canAccept(event, local: local)) {
+    if (HostService.terminal.canAccept(event, local: local, requireApproval: _requireApproval)) {
       return Future.value(true);
     }
     // Older helpers do not report a binding. Keep approval scoped to the

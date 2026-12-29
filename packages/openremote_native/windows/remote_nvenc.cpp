@@ -56,6 +56,16 @@ void ApplyBt709LimitedVui(NV_ENC_CONFIG_H264_VUI_PARAMETERS& vui) {
   vui.colourMatrix = 1;  // BT.709
 }
 
+void ApplyBt2020PqLimitedVui(NV_ENC_CONFIG_H264_VUI_PARAMETERS& vui) {
+  vui.videoSignalTypePresentFlag = 1;
+  vui.videoFormat = 5;  // Unspecified
+  vui.videoFullRangeFlag = 0;  // Studio / limited range
+  vui.colourDescriptionPresentFlag = 1;
+  vui.colourPrimaries = 9;  // BT.2020
+  vui.transferCharacteristics = 16;  // SMPTE ST 2084 PQ
+  vui.colourMatrix = 9;  // BT.2020 non-constant luminance
+}
+
 }  // namespace
 
 struct NvencEncoder::Impl {
@@ -82,6 +92,7 @@ struct NvencEncoder::Impl {
   int fps = 0;
   int bitrate = 0;
   bool hevc = false;
+  uint8_t color = 0;  // 0 = NV12 4:2:0, 1 = AYUV 4:4:4, 2 = P010 HDR10
   bool supports_dyn_bitrate = false;
   bool supports_ref_invalidation = false;
   FILE* log = nullptr;
@@ -183,13 +194,16 @@ struct NvencEncoder::Impl {
     return false;
   }
 
-  bool Open(ID3D11Device* d3d_device, int w, int h, int frame_rate, int rate, bool use_hevc, FILE* log_file) {
+  bool Open(ID3D11Device* d3d_device, int w, int h, int frame_rate, int rate, bool use_hevc, FILE* log_file, uint8_t color_mode) {
     if (!IsNvidiaAdapter(d3d_device) || w <= 0 || h <= 0 || frame_rate <= 0 || rate <= 0) return false;
+    if (color_mode != 0 && !use_hevc) return false;
+    if (color_mode > 2) return false;
     width = w;
     height = h;
     fps = frame_rate;
     bitrate = rate;
     hevc = use_hevc;
+    color = color_mode;
     log = log_file;
     codec_guid = hevc ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
 
@@ -217,6 +231,16 @@ struct NvencEncoder::Impl {
     if (QueryCap(NV_ENC_CAPS_WIDTH_MAX, max_w) && max_w > 0 && width > max_w) return false;
     if (QueryCap(NV_ENC_CAPS_HEIGHT_MAX, max_h) && max_h > 0 && height > max_h) return false;
     int cap_val = 0;
+    if (color == 1 && (!QueryCap(NV_ENC_CAPS_SUPPORT_YUV444_ENCODE, cap_val) || cap_val == 0)) {
+      Log("yuv444_unsupported", NV_ENC_ERR_UNSUPPORTED_DEVICE);
+      return false;
+    }
+    cap_val = 0;
+    if (color == 2 && (!QueryCap(NV_ENC_CAPS_SUPPORT_10BIT_ENCODE, cap_val) || cap_val == 0)) {
+      Log("10bit_unsupported", NV_ENC_ERR_UNSUPPORTED_DEVICE);
+      return false;
+    }
+    cap_val = 0;
     supports_dyn_bitrate = QueryCap(NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE, cap_val) && cap_val != 0;
     cap_val = 0;
     supports_ref_invalidation = QueryCap(NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION, cap_val) && cap_val != 0;
@@ -233,7 +257,10 @@ struct NvencEncoder::Impl {
 
     encode_config = preset_config.presetCfg;
     encode_config.version = NV_ENC_CONFIG_VER;
-    encode_config.profileGUID = hevc ? NV_ENC_HEVC_PROFILE_MAIN_GUID : NV_ENC_H264_PROFILE_HIGH_GUID;
+    encode_config.profileGUID = hevc
+        ? (color == 1 ? NV_ENC_HEVC_PROFILE_FREXT_GUID
+                      : color == 2 ? NV_ENC_HEVC_PROFILE_MAIN10_GUID : NV_ENC_HEVC_PROFILE_MAIN_GUID)
+        : NV_ENC_H264_PROFILE_HIGH_GUID;
     encode_config.gopLength = NVENC_INFINITE_GOPLENGTH;
     encode_config.frameIntervalP = 1;  // No B-frames (IPP)
     encode_config.frameFieldMode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
@@ -260,10 +287,11 @@ struct NvencEncoder::Impl {
       cfg.outputBufferingPeriodSEI = 0;
       cfg.outputAUD = 0;
       cfg.enableFillerDataInsertion = 0;
-      cfg.chromaFormatIDC = 1;
-      cfg.pixelBitDepthMinus8 = 0;
+      cfg.chromaFormatIDC = color == 1 ? 3 : 1;
+      cfg.pixelBitDepthMinus8 = color == 2 ? 2 : 0;
       cfg.maxNumRefFramesInDPB = supports_ref_invalidation ? 4 : 1;
-      ApplyBt709LimitedVui(cfg.hevcVUIParameters);
+      if (color == 2) ApplyBt2020PqLimitedVui(cfg.hevcVUIParameters);
+      else ApplyBt709LimitedVui(cfg.hevcVUIParameters);
     } else {
       auto& cfg = encode_config.encodeCodecConfig.h264Config;
       cfg.idrPeriod = NVENC_INFINITE_GOPLENGTH;
@@ -328,7 +356,8 @@ struct NvencEncoder::Impl {
     reg.pitch = 0;
     reg.subResourceIndex = 0;
     reg.resourceToRegister = texture;
-    reg.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+    reg.bufferFormat = color == 1 ? NV_ENC_BUFFER_FORMAT_AYUV
+                                  : color == 2 ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT : NV_ENC_BUFFER_FORMAT_NV12;
     reg.bufferUsage = NV_ENC_INPUT_IMAGE;
     const NVENCSTATUS st = fn.nvEncRegisterResource(encoder, &reg);
     if (st != NV_ENC_SUCCESS || !reg.registeredResource) {
@@ -366,7 +395,7 @@ struct NvencEncoder::Impl {
     pic.version = NV_ENC_PIC_PARAMS_VER;
     pic.inputWidth = static_cast<uint32_t>(width);
     pic.inputHeight = static_cast<uint32_t>(height);
-    pic.inputPitch = static_cast<uint32_t>(width);
+    pic.inputPitch = static_cast<uint32_t>(width * (color == 1 ? 4 : color == 2 ? 2 : 1));
     pic.inputBuffer = map.mappedResource;
     pic.outputBitstream = bitstream;
     pic.bufferFmt = map.mappedBufferFmt;
@@ -444,9 +473,9 @@ struct NvencEncoder::Impl {
 };
 
 std::unique_ptr<NvencEncoder> NvencEncoder::Open(ID3D11Device* device, int width, int height, int fps, int bitrate,
-                                                 bool hevc, FILE* log) {
+                                                 bool hevc, FILE* log, uint8_t color) {
   auto state = std::make_unique<Impl>();
-  if (!state->Open(device, width, height, fps, bitrate, hevc, log)) return nullptr;
+  if (!state->Open(device, width, height, fps, bitrate, hevc, log, color)) return nullptr;
   return std::unique_ptr<NvencEncoder>(new NvencEncoder(std::move(state)));
 }
 

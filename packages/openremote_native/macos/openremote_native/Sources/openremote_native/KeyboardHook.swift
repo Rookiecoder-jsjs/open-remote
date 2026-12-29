@@ -213,7 +213,9 @@ final class KeyboardHookChannel: NSObject {
       passed.insert(code)
       return false
     }
-    channel.invokeMethod("event", arguments: ["kind": "key", "code": name, "down": down, "repeat": repeating])
+    channel.invokeMethod("event", arguments: [
+      "kind": "key", "code": name, "down": down, "repeat": repeating, "mods": mods,
+    ])
     return true
   }
 
