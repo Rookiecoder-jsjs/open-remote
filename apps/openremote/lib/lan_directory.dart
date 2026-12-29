@@ -186,6 +186,30 @@ class LanDirectory with WidgetsBindingObserver {
   static const _type = '_openremote._tcp';
   late final LanIdentity _identity;
   bool identityUnavailable = false;
+  bool serviceSupported = false;
+  bool pairingServiceEnabled = false;
+  bool changingPairingService = false;
+  String? _localPin, _activeServicePin;
+  bool get usingPairingService => _activeServicePin != null && ready;
+
+  Future<bool> setPairingService(bool enable, String prompt) async {
+    if (changingPairingService || _closed || !Platform.isMacOS) return false;
+    if (enable && (!ready || paired.isEmpty)) return false;
+    final pin = enable ? _localPin : _identity.servicePin;
+    if (pin == null) return false;
+    changingPairingService = true;
+    changed();
+    try {
+      if (!await _identity.setService(enable, pin, prompt)) return false;
+      pairingServiceEnabled = enable;
+      if (!active && !_closed) await _launch();
+      return true;
+    } finally {
+      changingPairingService = false;
+      if (!_closed) changed();
+    }
+  }
+
   static const _store = 'lan.pairs.v1', _share = 'lan.visible.v1';
   static const _recentStore = 'lan.recent.v1', _publicStore = 'lan.public.v1';
   static const maxRecent = 5;
@@ -264,6 +288,8 @@ class LanDirectory with WidgetsBindingObserver {
   nsd.Discovery? _search;
   nsd.Registration? _ad;
   Timer? _poll, _retry, _searchFeedback;
+  static const _serviceRetrySeconds = [1, 2, 4, 8, 16, 30];
+  int _serviceRetryIndex = 0;
   StreamSubscription<bool>? _path;
   late SharedPreferences _prefs;
   late LocalDevice _device;
@@ -296,6 +322,14 @@ class LanDirectory with WidgetsBindingObserver {
     _prefs = prefs;
     _device = d;
     _identity = LanIdentity(prefs, d.id, macOS: Platform.isMacOS);
+    pairingServiceEnabled = _identity.servicePin != null;
+    if (Platform.isMacOS) {
+      unawaited(_identity.serviceSupported().then((supported) {
+        if (_closed) return;
+        serviceSupported = supported;
+        changed();
+      }));
+    }
     visible = ORRemote.supported && (prefs.getBool(_share) ?? true);
     allowPublic = ORRemote.supported && (prefs.getBool(_publicStore) ?? false);
     for (final raw in prefs.getStringList(_store) ?? const <String>[]) {
@@ -322,14 +356,21 @@ class LanDirectory with WidgetsBindingObserver {
   Future<void> _launch() async {
     if (_closed || _starting || active) return;
     _starting = true;
+    _retry?.cancel();
     try {
+      // Keep the unavailable state stable during a retry, until we actually
+      // have the certificate from the user's selected service.
+      final pin = _identity.servicePin;
+      final cert = pin == null ? null : await _identity.certificate(pin);
+      if (_closed) return;
+      _serviceRetryIndex = 0;
       identityUnavailable = false;
       if (failed) {
         failed = discoverFailed = false;
         changed();
       }
       // Linux keeps its per-installation key inside the native helper.
-      final seed = Platform.isLinux
+      final seed = Platform.isLinux || pin != null
           ? ''
           : await _identity.load(hasPairs: paired.isNotEmpty);
       final name = await resolveLocalDeviceName().timeout(
@@ -345,10 +386,12 @@ class LanDirectory with WidgetsBindingObserver {
         bridge.stop();
         return;
       }
+      _activeServicePin = pin;
       _bridge = bridge;
       void end() {
         if (_bridge != bridge) return;
         _bridge = null;
+        _activeServicePin = _localPin = null;
         bridge.stop();
         origin = '';
         hostToken = '';
@@ -378,9 +421,10 @@ class LanDirectory with WidgetsBindingObserver {
         'kind': 'init',
         'device': {
           ..._device.toJson(),
+          'pin': ?pin,
           'name': name.isEmpty ? _device.name : name,
         },
-        'seed': seed,
+        if (cert != null) 'certificate': cert else 'seed': seed,
         'host': ORRemote.supported,
         'visible': visible,
         'public': allowPublic,
@@ -388,8 +432,19 @@ class LanDirectory with WidgetsBindingObserver {
       });
     } on LanIdentityUnavailable {
       // A rejected system prompt must not be reopened by the retry timer.
+      // A service may still be starting at login. Only retry that silent path.
       if (!_closed) {
         identityUnavailable = failed = true;
+        final pin = _identity.servicePin;
+        if (pin != null) {
+          final seconds = _serviceRetrySeconds[_serviceRetryIndex];
+          if (_serviceRetryIndex < _serviceRetrySeconds.length - 1) {
+            _serviceRetryIndex++;
+          }
+          _retry = Timer(Duration(seconds: seconds), () {
+            if (!_closed && pin == _identity.servicePin) unawaited(_launch());
+          });
+        }
         changed();
       }
     } on MissingPluginException {
@@ -422,7 +477,6 @@ class LanDirectory with WidgetsBindingObserver {
   int _serial = 0;
   final _pending = <String, Completer<LanJson?>>{};
   Future<LanJson?> Function(LanPeer peer, String op, String ref)? serve;
-  Future<bool> Function(String name)? approveCatalog;
 
   void _cancelPending() {
     for (final call in _pending.values) {
@@ -521,9 +575,27 @@ class LanDirectory with WidgetsBindingObserver {
     return QuickLaunchList('', p.apps);
   }
 
+  Future<void> _sign(String pin, String ref, String data) async {
+    final bridge = _bridge;
+    String? signature;
+    try {
+      signature = await _identity.sign(pin, data);
+    } catch (_) {
+      // Fail the handshake, without opening a fallback credential prompt.
+    }
+    if (!_closed && bridge == _bridge) {
+      bridge?.send({'kind': 'reply', 'ref': ref, 'data': signature});
+    }
+  }
+
   void _receive(LanJson e) {
     final id = e['id'] as String?;
     switch (e['kind']) {
+      case 'pairing-sign':
+        if (_activeServicePin case final pin?) {
+          unawaited(_sign(pin, e['ref'] as String, e['data'] as String));
+        }
+        return;
       case 'result':
         final pending = _pending.remove(e['ref']);
         pending?.complete(e['data'] is LanJson ? e : null);
@@ -541,7 +613,11 @@ class LanDirectory with WidgetsBindingObserver {
           unawaited(_respond(id, e['operation'] as String, e['ref'] as String));
         }
         return;
+      case 'origin':
+        final next = e['origin'] as String?;
+        if (next != null && next.isNotEmpty) origin = next;
       case 'ready':
+        _localPin = e['localPin'] as String?;
         failed = false;
         origin = e['origin'] as String;
         hostToken = e['token'] as String;
@@ -757,11 +833,20 @@ class LanDirectory with WidgetsBindingObserver {
     changed();
   }
 
+  bool _requireApproval = false;
+  set requireApproval(bool value) {
+    if (_requireApproval == value) return;
+    _requireApproval = value;
+    for (final peer in paired.values) {
+      _authorizePair(peer);
+    }
+  }
+
   // A binding is issued by the local helper for a saved or newly confirmed
   // pair. A discovery result alone must never grant access.
   void _authorizePair(LanPeer peer) {
     if (peer.token == null || paired[peer.id] != peer) return;
-    _bridge?.send({'kind': 'auto', 'id': peer.id, 'allow': true});
+    _bridge?.send({'kind': 'auto', 'id': peer.id, 'allow': !_requireApproval});
   }
 
   Future<void> _save() async {
@@ -1047,6 +1132,7 @@ class LanDirectory with WidgetsBindingObserver {
     }
     if (state == AppLifecycleState.resumed) {
       _foreground = true;
+      _bridge?.send(const {'kind': 'resume'});
       refresh();
     }
   }

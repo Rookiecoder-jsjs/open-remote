@@ -5,14 +5,181 @@
 
 part of 'remote_screen.dart';
 
+const _mouseButtons = [
+  (kPrimaryButton, 0),
+  (kMiddleMouseButton, 1),
+  (kSecondaryButton, 2),
+  (kBackMouseButton, 3),
+  (kForwardMouseButton, 4),
+];
+
 /// Desktop keyboard hook, pointer, trackpad, clipboard chord, and SAS input
 /// handling for [RemoteScreenState].
 extension _RemoteScreenInput on RemoteScreenState {
+  int _hardwareMods() {
+    final k = HardwareKeyboard.instance;
+    return (k.isControlPressed ? KeyMods.ctrl : 0) |
+        (k.isAltPressed ? KeyMods.alt : 0) |
+        (k.isShiftPressed ? KeyMods.shift : 0) |
+        (k.isMetaPressed ? KeyMods.meta : 0);
+  }
+
+  String _pointerLockShortcutLabel() {
+    final mac = defaultTargetPlatform == TargetPlatform.macOS;
+    final combo =
+        _keyboard.local[LocalShortcut.togglePointerLock] ??
+        LocalShortcut.togglePointerLock.byDefault;
+    return combo.caps(mac: mac).join(mac ? '' : '+');
+  }
+
+  int? _currentViewId() => View.maybeOf(context)?.viewId;
+
+  Rect? _pointerLockRect() {
+    final box = _area.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null || !box.hasSize || box.size.isEmpty) return null;
+    final origin = box.localToGlobal(Offset.zero);
+    return origin & box.size;
+  }
+
+  bool get _canLockPointer =>
+      mounted &&
+      _pointerLock.supported &&
+      !widget.localCursor &&
+      canControl &&
+      _video != null &&
+      !widget.pointerLockBlocked &&
+      _routeCurrent &&
+      !_scrollbarDragging &&
+      widget.displays?.busy != true &&
+      widget.remoteWindows?.mainPaused != true &&
+      (WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed) ==
+          AppLifecycleState.resumed;
+
+  void _syncPointerLockGuard() {
+    if (!_pointerLock.locked && !_pointerLock.pending) return;
+    if (widget.localCursor) {
+      _pointerLock.unlock(reason: PointerLockReason.modeChanged);
+    } else if (!_control) {
+      _pointerLock.unlock(reason: PointerLockReason.viewOnly);
+    } else if (_phase != RemotePhase.streaming || _video == null) {
+      _pointerLock.unlock(reason: PointerLockReason.disconnected);
+    } else if (widget.pointerLockBlocked ||
+        !_routeCurrent ||
+        _scrollbarDragging ||
+        widget.displays?.busy == true ||
+        widget.remoteWindows?.mainPaused == true) {
+      _pointerLock.unlock(reason: PointerLockReason.overlay);
+    }
+  }
+
+  void _showPointerLockNotice(PointerLockNotice notice) {
+    _pointerLockNoticeTimer?.cancel();
+    _setState(() => _pointerLockNotice = notice);
+    _pointerLockNoticeTimer = Timer(const Duration(milliseconds: 2600), () {
+      if (mounted) _setState(() => _pointerLockNotice = null);
+    });
+  }
+
+  void _clearPointerLockNotice() {
+    _pointerLockNoticeTimer?.cancel();
+    _pointerLockNoticeTimer = null;
+    if (_pointerLockNotice != null && mounted) {
+      _setState(() => _pointerLockNotice = null);
+    }
+  }
+
+  void _onLocalCursorChanged(bool local) {
+    if (local) {
+      _pointerLock.unlock(reason: PointerLockReason.modeChanged);
+      _pointerLock.clearManualUnlock();
+      _clearPointerLockNotice();
+    } else {
+      _pointerLock.clearManualUnlock();
+      if (_canLockPointer) {
+        _showPointerLockNotice(PointerLockNotice.ready);
+      }
+    }
+  }
+
+  void _releasePointerButtons() {
+    if (_buttons == 0) return;
+    final viewer = _viewer;
+    final held = _buttons;
+    _buttons = 0;
+    if (viewer == null || !_control) return;
+    for (final (flag, button) in _mouseButtons) {
+      if (held & flag != 0) {
+        viewer.click(0, 0, button, false, atPointer: true);
+      }
+    }
+  }
+
+  void _onPointerLockTransition(bool locked, PointerLockReason reason) {
+    if (!mounted) return;
+    if (locked) {
+      _showPointerLockNotice(PointerLockNotice.locked);
+    } else {
+      _releasePointerButtons();
+      if (reason == PointerLockReason.manual) {
+        _showPointerLockNotice(PointerLockNotice.unlocked);
+      } else {
+        _clearPointerLockNotice();
+      }
+    }
+  }
+
+  Future<bool> _acquirePointerLock({int swallowButtons = 0}) {
+    if (!_canLockPointer) return Future.value(false);
+    return _pointerLock.lock(
+      viewId: _currentViewId(),
+      rect: _pointerLockRect(),
+      swallowButtons: swallowButtons,
+    );
+  }
+
+  void _togglePointerLock() {
+    if (!_pointerLock.supported || widget.localCursor) return;
+    if (_pointerLock.locked || _pointerLock.pending) {
+      _pointerLock.unlock(reason: PointerLockReason.manual);
+    } else if (_canLockPointer) {
+      _initialFocusDone = true;
+      if (!_focus.hasFocus) _focus.requestFocus();
+      unawaited(_acquirePointerLock());
+    }
+  }
+
   void _releaseKeys() {
     _keys.reset();
     _buttons = 0;
     _clipboardKeys.clear();
+    _pointerLock.clearSwallowedButtons();
+    _nativeTouch.cancelAll();
     _viewer?.releaseAll();
+  }
+
+  void _setHostNativeTouch(bool supported) {
+    if (_hostNativeTouch == supported) return;
+    _hostNativeTouch = supported;
+    if (!supported) _nativeTouch.cancelAll();
+    widget.onHostNativeTouchChanged?.call(supported);
+  }
+
+  bool get _nativeTouchActive =>
+      defaultTargetPlatform == TargetPlatform.windows &&
+      widget.nativeTouch &&
+      _hostNativeTouch &&
+      _canUsePointer &&
+      !widget.pointerLockBlocked &&
+      _routeCurrent &&
+      !_scrollbarDragging &&
+      widget.remoteWindows?.mainPaused != true &&
+      (WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed) ==
+          AppLifecycleState.resumed;
+
+  void _syncNativeTouchGuard() {
+    if (!_nativeTouchActive && _nativeTouch.hasActive) {
+      _nativeTouch.cancelAll();
+    }
   }
 
   bool get _clipboardActive =>
@@ -88,10 +255,18 @@ extension _RemoteScreenInput on RemoteScreenState {
       case 'key':
         final code = e['code'];
         if (_wantsHook && code is String) {
-          _onKey(code, down: e['down'] == true, repeat: e['repeat'] == true);
+          _onKey(
+            code,
+            down: e['down'] == true,
+            repeat: e['repeat'] == true,
+            systemMods: (e['mods'] as num?)?.toInt() ?? 0,
+          );
         }
       case 'active':
-        if (e['active'] != true) _releaseKeys();
+        if (e['active'] != true) {
+          _pointerLock.unlock(reason: PointerLockReason.focusLost);
+          _releaseKeys();
+        }
     }
   }
 
@@ -145,6 +320,10 @@ extension _RemoteScreenInput on RemoteScreenState {
 
   void _setScrollbarDragging(bool dragging) {
     if (!mounted || _scrollbarDragging == dragging) return;
+    if (dragging) {
+      _pointerLock.unlock(reason: PointerLockReason.overlay);
+      _nativeTouch.cancelAll();
+    }
     _setState(() => _scrollbarDragging = dragging);
   }
 
@@ -157,10 +336,8 @@ extension _RemoteScreenInput on RemoteScreenState {
         : box.height / v.height;
     final size = Size(v.width * scale, v.height * scale);
     final rect = Alignment.center.inscribe(size, Offset.zero & box);
-    if (defaultTargetPlatform != TargetPlatform.macOS ||
-        !(_held?.nativeVideo ?? (_viewer?.nativeVideo == true && !_nativeVideoUnavailable)) ||
-        _screens != null ||
-        (_held == null ? widget.multiScreen?.split == true : _tile != null)) {
+    if (!_usesMacNativeVideo(_held?.viewer ?? _viewer) ||
+        (_held == null && widget.multiScreen?.split == true)) {
       return rect;
     }
     // Flutter clips the platform view to this rect. Share the pixel-aligned
@@ -207,22 +384,156 @@ extension _RemoteScreenInput on RemoteScreenState {
       widget.displays?.busy != true &&
       _video != null;
 
+  (Offset, NativeTouchTarget)? _desktopTouchDownPoint(Offset local) {
+    final picture = _picture(_box);
+    if (picture.isEmpty) return null;
+    final layout = widget.multiScreen?.merged;
+    if (layout != null) {
+      final pos = layout.pointer(local, picture, release: false);
+      if (pos == null) return null;
+      return (
+        Offset((pos['x'] as num).toDouble(), (pos['y'] as num).toDouble()),
+        NativeTouchTarget(
+          targetDisplay: pos['targetDisplay'] as String?,
+          multiScreenEpoch: (pos['multiScreenEpoch'] as num?)?.toInt() ?? 0,
+        ),
+      );
+    }
+    if (!picture.contains(local)) return null;
+    final (x, y) = _normalized(local, _box);
+    final tile = widget.multiScreen?.mainTile;
+    return (
+      Offset(x, y),
+      tile != null
+          ? NativeTouchTarget(
+              targetDisplay: tile.id,
+              multiScreenEpoch: widget.multiScreen!.epoch,
+            )
+          : const NativeTouchTarget(),
+    );
+  }
+
+  Offset _desktopTouchActivePoint(Offset local) {
+    final picture = _picture(_box);
+    final layout = widget.multiScreen?.merged;
+    if (layout != null && !picture.isEmpty) {
+      final targetDisplay = _nativeTouch.activeTarget.targetDisplay;
+      if (targetDisplay != null && targetDisplay.isNotEmpty) {
+        for (final tile in layout.tiles) {
+          if (tile.id == targetDisplay) {
+            final rect = layout.rectFor(tile, picture);
+            if (!rect.isEmpty) {
+              return Offset(
+                ((local.dx - rect.left) / rect.width).clamp(0.0, 1.0),
+                ((local.dy - rect.top) / rect.height).clamp(0.0, 1.0),
+              );
+            }
+            break;
+          }
+        }
+      }
+      final pos = layout.pointer(local, picture, release: true);
+      if (pos != null) {
+        return Offset(
+          (pos['x'] as num).toDouble(),
+          (pos['y'] as num).toDouble(),
+        );
+      }
+    }
+    final (x, y) = _normalized(local, _box);
+    return Offset(x, y);
+  }
+
+  void _handleDesktopTouch(PointerEvent e) {
+    if (e is PointerHoverEvent) return;
+    if (e is PointerDownEvent) {
+      if (!_nativeTouchActive) {
+        _nativeTouch.cancelAll();
+        return;
+      }
+      if (_pointerLock.locked || _pointerLock.pending) {
+        _pointerLock.unlock(reason: PointerLockReason.modeChanged);
+      }
+      final hit = _desktopTouchDownPoint(e.localPosition);
+      if (hit == null) return;
+      _initialFocusDone = true;
+      if (!_focus.hasFocus) _focus.requestFocus();
+      _nativeTouch.handleDown(
+        pointer: e.pointer,
+        normalized: hit.$1,
+        target: hit.$2,
+      );
+      return;
+    }
+    if (!_nativeTouch.tracksPointer(e.pointer)) return;
+    if (!_nativeTouchActive) {
+      _nativeTouch.cancelAll();
+      return;
+    }
+    final pt = _desktopTouchActivePoint(e.localPosition);
+    if (e is PointerMoveEvent) {
+      _nativeTouch.handleMove(pointer: e.pointer, normalized: pt);
+    } else if (e is PointerUpEvent || e is PointerCancelEvent) {
+      _nativeTouch.handleUp(
+        pointer: e.pointer,
+        normalized: pt,
+        cancel: e is PointerCancelEvent,
+      );
+    }
+  }
+
   void _pointer(PointerEvent e) {
+    if (e.kind == PointerDeviceKind.touch &&
+        (_nativeTouchActive || _nativeTouch.tracksPointer(e.pointer))) {
+      _handleDesktopTouch(e);
+      return;
+    }
     if (_scrollbarDragging && _buttons == 0) return;
     final viewer = _viewer;
     if (viewer == null || !_canUsePointer) return;
     _last = e.localPosition;
+    // Desktop 被控端鼠标: capture the pointer into the viewport and stream
+    // native relative deltas; clicks/wheels happen at the host's live cursor.
+    if (!widget.localCursor && _pointerLock.supported) {
+      final now = e is PointerUpEvent || e is PointerCancelEvent ? 0 : e.buttons;
+      if (!_pointerLock.locked) {
+        if (e is PointerDownEvent) {
+          if (_canLockPointer && !_pointerLock.pending) {
+            _initialFocusDone = true;
+            if (!_focus.hasFocus) _focus.requestFocus();
+            unawaited(_acquirePointerLock(swallowButtons: e.buttons));
+          }
+          return;
+        }
+        if (e is PointerUpEvent || e is PointerCancelEvent) {
+          for (final (flag, button) in _mouseButtons) {
+            if (_pointerLock.consumeSwallowedButton(flag, down: false)) continue;
+            if (_buttons & flag != 0) {
+              viewer.click(0, 0, button, false, atPointer: true);
+              _buttons &= ~flag;
+            }
+          }
+        }
+        return;
+      }
+      final changed = now ^ _buttons;
+      for (final (flag, button) in _mouseButtons) {
+        final down = now & flag != 0;
+        if (_pointerLock.consumeSwallowedButton(flag, down: down)) continue;
+        if (changed & flag == 0) continue;
+        if (down && e is! PointerDownEvent) continue;
+        viewer.click(0, 0, button, down, atPointer: true);
+        _buttons ^= flag;
+      }
+      return;
+    }
     if (e is PointerMoveEvent || e is PointerHoverEvent) {
       final position = _pointerCoordinates(_last);
       if (position != null) viewer.input({'kind': 'move', ...position});
     }
     final now = e is PointerUpEvent || e is PointerCancelEvent ? 0 : e.buttons;
     final changed = now ^ _buttons;
-    for (final (flag, button) in const [
-      (kPrimaryButton, 0),
-      (kMiddleMouseButton, 1),
-      (kSecondaryButton, 2),
-    ]) {
+    for (final (flag, button) in _mouseButtons) {
       if (changed & flag == 0) continue;
       final down = now & flag != 0;
       // A move into a tile after a press in a gap must remain a hover.
@@ -256,6 +567,17 @@ extension _RemoteScreenInput on RemoteScreenState {
 
   void _wheelAt(Offset point, int dx, int dy) {
     if (dx == 0 && dy == 0) return;
+    if (!widget.localCursor && _pointerLock.supported) {
+      if (!_pointerLock.locked) return;
+      _viewer?.wheel(
+        0,
+        0,
+        dx.clamp(-1200, 1200),
+        dy.clamp(-1200, 1200),
+        atPointer: true,
+      );
+      return;
+    }
     final position = _pointerCoordinates(point);
     if (position == null) return;
     _viewer?.input({
@@ -278,14 +600,24 @@ extension _RemoteScreenInput on RemoteScreenState {
           ? KeyEventResult.handled
           : KeyEventResult.ignored;
     }
-    return _onKey(code, down: e is! KeyUpEvent, repeat: e is KeyRepeatEvent)
+    return _onKey(
+          code,
+          down: e is! KeyUpEvent,
+          repeat: e is KeyRepeatEvent,
+          systemMods: _hardwareMods(),
+        )
         ? KeyEventResult.handled
         : KeyEventResult.ignored;
   }
 
   /// A key from Flutter or the native hook: this side's shortcut, an
   /// exception, or mapped and sent. Returns false to leave it to this side.
-  bool _onKey(String code, {required bool down, bool repeat = false}) {
+  bool _onKey(
+    String code, {
+    required bool down,
+    bool repeat = false,
+    int systemMods = 0,
+  }) {
     final viewer = _viewer;
     _keys.hostOs = widget.target.platform;
     final action = _keys.handle(
@@ -293,9 +625,14 @@ extension _RemoteScreenInput on RemoteScreenState {
       down: down,
       repeat: repeat,
       passthrough: _hooked,
+      systemMods: systemMods,
     );
     switch (action) {
       case RunLocal(:final shortcut):
+        if (shortcut == LocalShortcut.togglePointerLock) {
+          _togglePointerLock();
+          return true;
+        }
         widget.onLocalShortcut?.call(shortcut);
         return true;
       case DropKey():

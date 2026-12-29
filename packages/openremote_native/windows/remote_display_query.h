@@ -5,12 +5,42 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <cwctype>
 #include <set>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
 namespace openremote_native::virtual_display {
+
+// Only this exact PnP instance belongs to OpenRemote. The device description
+// and hardware IDs are shared with other MttVDD installations.
+inline constexpr wchar_t kDisplayInstance[] = L"ROOT\\OPENREMOTEVIRTUALDISPLAY\\0000";
+
+inline bool IsDisplayInstance(std::wstring_view instance) {
+  constexpr std::wstring_view expected(kDisplayInstance);
+  if (instance.size() != expected.size()) return false;
+  for (std::size_t i = 0; i < expected.size(); ++i) {
+    if (std::towupper(instance[i]) != static_cast<wint_t>(expected[i])) return false;
+  }
+  return true;
+}
+
+// A GDI source can be cloned to multiple targets. Operations by source
+// name are safe only if every target for that source belongs to us.
+template <class Path, class Owns>
+bool OwnsDisplaySource(const Path& path, const std::vector<Path>& active, Owns owns) {
+  if (!owns(path)) return false;
+  const auto& source = path.sourceInfo;
+  for (const auto& candidate : active) {
+    const auto& other = candidate.sourceInfo;
+    if (other.id == source.id && other.adapterId.LowPart == source.adapterId.LowPart &&
+        other.adapterId.HighPart == source.adapterId.HighPart && !owns(candidate)) return false;
+  }
+  return true;
+}
 
 // QDC_ALL_PATHS can list the same connector with several source IDs.
 // Count targets by adapter LUID and target ID, independently of the source.

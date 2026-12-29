@@ -138,15 +138,28 @@ extension LanState on AppState {
           'wallpaper': base64Encode(image),
       };
     }
-    if (_askingLan) return null;
-    _askingLan = true;
+    // The LAN bridge authenticated this peer. Its binding can still be
+    // revoked while the platform is scanning apps or locating the helper.
+    final binding = peer.token;
+    bool stillPaired() => current() && binding != null && peer.token == binding;
+    if (_servingLanTool || !stillPaired()) return null;
+    final tool = switch (op) {
+      'catalog' => HostTool.catalog,
+      'shutdown' => HostTool.shutdown,
+      'restart' => HostTool.restart,
+      _ => null,
+    };
+    if (tool == null) return null;
+    final deadline = DateTime.now().add(const Duration(seconds: 32));
+    _servingLanTool = true;
     try {
-      final name = peer.alias ?? peer.name;
-      if (op == 'catalog') {
-        if (await lan.approveCatalog?.call(name) != true || !current()) {
-          return null;
-        }
+      if (!await _confirmHostTool(tool, peer.alias ?? peer.name, deadline, peer: peer) ||
+          !stillPaired()) {
+        return null;
+      }
+      if (tool == HostTool.catalog) {
         final apps = await (_appScan ??= _scanInstalledApps());
+        if (!stillPaired() || !deadline.isAfter(DateTime.now())) return null;
         return {
           'apps': [
             for (final app in apps.take(1024))
@@ -154,23 +167,13 @@ extension LanState on AppState {
           ],
         };
       }
-      if (op != 'shutdown' && op != 'restart') return null;
-      final request = IncomingDeviceTool.fromJson({
-        'id': ref,
-        'operation': op,
-        'from': {'name': name},
-        'expires': DateTime.now().millisecondsSinceEpoch ~/ 1000 + 32,
-      });
-      if (request == null ||
-          await approveDeviceTool?.call(request) != true ||
-          !current() ||
-          request.expires! <= DateTime.now().millisecondsSinceEpoch ~/ 1000) {
-        return null;
-      }
-      await deviceTools.localPower(op, current);
+      await deviceTools.localPower(
+        op,
+        () => stillPaired() && DateTime.now().isBefore(deadline),
+      );
       return {};
     } finally {
-      _askingLan = false;
+      _servingLanTool = false;
     }
   }
 
@@ -265,7 +268,8 @@ extension LanState on AppState {
               process.stop();
               return;
             }
-            if (role == 'files' && HostService.files.canAccept(e, local: true)) {
+            if (role == 'files' &&
+                HostService.files.canAccept(e, local: true, requireApproval: _requireApproval)) {
               process.send({'kind': 'approval', 'mode': 'files'});
               return;
             }
@@ -330,12 +334,14 @@ extension LanState on AppState {
   }
 
   void forgetLan(String id) {
+    if (_toolRequest?.lanId == id) _answerHostTool(incomingTool, false);
     if (_handoff?.id == id) _answerHandoff('deny');
     lan.forget(id);
     _lanWorkers['terminal:$id']?.stop();
   }
 
   void _stopLanWorkers() {
+    if (_toolRequest?.lanId != null) _answerHostTool(incomingTool, false);
     _answerHandoff('deny');
     final h = _lanHost;
     if (h != null) {

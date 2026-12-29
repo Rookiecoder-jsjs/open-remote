@@ -214,6 +214,9 @@ void DeskLink::Read(std::weak_ptr<DeskLink> weak, HANDLE pipe) {
         {
           self->supports_multiscreen_ = json::Bool(*event, "multiScreen");
           self->supports_window_target_ = json::Bool(*event, "windowTarget");
+          self->supports_stream_modes_ = json::Num(*event, "streamCapsVersion") == 1 &&
+                                         json::Bool(*event, "streamEncoderProbe");
+          self->supports_native_touch_ = json::Bool(*event, "nativeTouch");
           self->supports_capture_drain_ = json::Bool(*event, "captureDrain");
           self->supports_color_ = json::Bool(*event, "hevcColor");
           self->supports_av1_ = json::Bool(*event, "av1");
@@ -231,7 +234,7 @@ void DeskLink::Read(std::weak_ptr<DeskLink> weak, HANDLE pipe) {
         self->drain_ready_.notify_all();
         continue;
       }
-      if (kind == "multiscreen-worker") {
+      if (kind == "multiscreen-worker" || kind == "stream-probe-result") {
         self->video_(header[0], body.data(), size);
         continue;
       }
@@ -409,6 +412,7 @@ DeskCapture::DeskCapture(std::shared_ptr<DeskLink> link, const CaptureFormat& fo
     }
   });
   link_->Send({{V("kind"), V("start")},
+               {V("nativePixels"), EncodableValue(format.native_pixels)},
                {V("limitWidth"), EncodableValue(format.limit_width)},
                {V("limitHeight"), EncodableValue(format.limit_height)},
                {V("fps"), EncodableValue(format.fps)},

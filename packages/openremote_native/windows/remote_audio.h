@@ -20,7 +20,8 @@
 namespace openremote_native {
 bool MicrophoneConsentDenied();
 
-bool HasVirtualMicrophone();
+const char* VirtualMicrophoneIssue();
+void MarkCableRestart();
 
 struct MicrophoneInputDevice {
   std::string uid;

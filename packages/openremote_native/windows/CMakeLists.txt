@@ -26,6 +26,8 @@ list(APPEND PLUGIN_SOURCES
   "openremote_native_plugin.cpp"
   "openremote_native_plugin.h"
   "keyboard_hook.h"
+  "pointer_lock.h"
+  "pointer_lock_policy.h"
   "remote_sas.h"
   "remote_channel.cpp"
   "remote_clipboard.cpp"
@@ -48,8 +50,10 @@ list(APPEND PLUGIN_SOURCES
   "remote_apps.h"
   "remote_host_session.cpp"
   "remote_host_media.cpp"
+  "remote_cursor_codec.h"
   "remote_host_session.h"
   "remote_input.h"
+  "remote_touch.h"
   "virtual_gamepad.cpp"
   "virtual_gamepad.h"
   "remote_json.h"
@@ -125,7 +129,7 @@ target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL)
 # dependencies here.
 target_include_directories(${PLUGIN_NAME} INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/include")
-target_link_libraries(${PLUGIN_NAME} PRIVATE flutter flutter_wrapper_plugin wlanapi dbghelp psapi advapi32 bcrypt comctl32 crypt32 shell32 dwmapi imm32 pdh windowscodecs ole32 oleaut32
+target_link_libraries(${PLUGIN_NAME} PRIVATE flutter flutter_wrapper_plugin user32 wlanapi dbghelp psapi advapi32 bcrypt comctl32 crypt32 shell32 dwmapi imm32 pdh windowscodecs ole32 oleaut32
   mfplat mfuuid wmcodecdspuuid strmiids d3d11 dxgi iphlpapi windowsapp winmm wtsapi32 version setupapi opus)
 # SYSTEM: the driver interface headers do not pass our warning level.
 target_include_directories(${PLUGIN_NAME} SYSTEM PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/vigem")

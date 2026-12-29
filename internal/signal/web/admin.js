@@ -17,6 +17,8 @@ let tab = "overview";
 let accountOffset = 0;
 let deviceOffset = 0;
 let eventOffset = 0;
+let latestServerUpdate = null;
+let relaySearchRequest = 0;
 const pageLimit = 50;
 const eventLimit = 50;
 
@@ -31,7 +33,14 @@ const eventNames = {
   admin_disable: "管理员禁用账号", admin_enable: "管理员启用账号", admin_unlock: "管理员解除锁定", admin_logout: "管理员强制下线",
   admin_reset_2fa: "管理员重置两步验证", admin_kick_device: "管理员踢设备下线", admin_remove_device: "管理员解绑设备", admin_end_session: "管理员断开会话",
   admin_push_notification: "管理员发送消息推送", admin_delete_notification: "管理员删除消息推送",
-  admin_registration: "管理员调整新用户注册", admin_wallpaper_upload: "管理员调整壁纸上传"
+  admin_registration: "管理员调整新用户注册", admin_wallpaper_upload: "管理员调整壁纸上传", admin_relay_policy: "管理员调整中继策略"
+};
+const relayModeNames = {
+  auto: "全员可用",
+  whitelist: "仅白名单可用",
+  blacklist: "除黑名单外可用",
+  disabled: "全员禁用",
+  hard_disabled: "已禁用（启动参数）"
 };
 const failureNames = {password: "密码错误", two_factor: "验证码错误", locked: "账号锁定中", disabled: "账号已禁用"};
 const modeNames = {control: "远程控制", view: "远程查看", files: "文件传输", terminal: "远程终端"};
@@ -120,19 +129,26 @@ function emptyRow(tbody, columns, message) {
 function showSignIn(message = "") {
   $("#create-account").close();
   $("#manage-account").close();
+  $("#server-update-dialog").close();
   $("#app").hidden = true;
   // A signed-out page must not retain IP rows or filters in the DOM.
   accountRequest++;
   deviceRequest++;
   sessionRequest++;
   eventRequest++;
+  relaySearchRequest++;
   sessionIP = "";
   pendingRows = null;
+  latestServerUpdate = null;
   accountOffset = 0;
   deviceOffset = 0;
   eventOffset = 0;
   for (const name of Object.keys(columns)) $("#" + name).replaceChildren();
+  $("#config").replaceChildren();
   $("#client-versions").replaceChildren();
+  $("#server-update").replaceChildren();
+  $("#server-update").hidden = true;
+  $("#overview-update-dot").hidden = true;
   for (const input of document.querySelectorAll(".filters input")) input.value = "";
   for (const select of document.querySelectorAll(".filters select")) select.value = "";
   for (const id of ["#accounts-page", "#devices-page", "#page"]) $(id).textContent = "";
@@ -395,6 +411,7 @@ async function show(next, automatic = false) {
   for (const panel of document.querySelectorAll("[data-panel]")) panel.hidden = panel.dataset.panel !== tab;
   $("#title").textContent = titles[tab];
   $("#new-account").hidden = tab !== "accounts";
+  syncUpdateNavDot();
   setStatus("");
   try {
     await loaders[tab](automatic);
@@ -488,13 +505,266 @@ function stat(label, value, small = false) {
   return el("div", {class: "stat"}, el("div", {class: "label"}, label), el("div", {class: small ? "value small" : "value"}, value));
 }
 
+function onlineUsersStat(count) {
+  return el("button", {
+    type: "button", class: "stat", id: "online-users",
+    title: "同一账号有多台设备在线时只计一次。点击查看在线账号",
+    onclick: () => {
+      const form = $("#account-filter");
+      form.elements.q.value = "";
+      form.elements.status.value = "online";
+      accountOffset = 0;
+      show("accounts");
+    }
+  }, el("span", {class: "label"}, "在线用户数"), el("span", {class: "value"}, count ?? "—"));
+}
+
 const smtpNames = {smtp: "已配置", log: "未配置（验证码写入日志）", none: "未配置"};
 
-function renderClientVersions(versions, serverVersion) {
+function safeHttpsUrl(raw) {
+  if (!raw) return "";
+  try {
+    const parsed = new URL(String(raw).trim());
+    return parsed.protocol === "https:" && parsed.hostname ? parsed.toString() : "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function appendInlineMarkdown(parent, text) {
+  const tokenRe = /`([^`]+)`|!\[([^\]]*)\]\(([^)\n]+)\)|\[([^\]]+)\]\(([^)\n]+)\)|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*|~~([^~\n]+)~~|(https:\/\/[^\s<>)\]]+)/g;
+  let cursor = 0;
+  for (const m of text.matchAll(tokenRe)) {
+    if (m.index > cursor) parent.append(document.createTextNode(text.slice(cursor, m.index)));
+    if (m[1] !== undefined) {
+      parent.append(el("code", {}, m[1]));
+    } else if (m[2] !== undefined) {
+      if (m[2]) parent.append(document.createTextNode(m[2]));
+    } else if (m[4] !== undefined) {
+      const href = safeHttpsUrl(m[5]);
+      if (href) {
+        const a = el("a", {href, target: "_blank", rel: "noreferrer"});
+        appendInlineMarkdown(a, m[4]);
+        parent.append(a);
+      } else {
+        appendInlineMarkdown(parent, m[4]);
+      }
+    } else if (m[6] !== undefined) {
+      const strong = el("strong");
+      appendInlineMarkdown(strong, m[6]);
+      parent.append(strong);
+    } else if (m[7] !== undefined) {
+      const em = el("em");
+      appendInlineMarkdown(em, m[7]);
+      parent.append(em);
+    } else if (m[8] !== undefined) {
+      const del = el("del");
+      appendInlineMarkdown(del, m[8]);
+      parent.append(del);
+    } else if (m[9] !== undefined) {
+      let rawUrl = m[9];
+      let suffix = "";
+      while (/[.,;:!?。，；！？）)】》]$/.test(rawUrl)) {
+        suffix = rawUrl.slice(-1) + suffix;
+        rawUrl = rawUrl.slice(0, -1);
+      }
+      const href = safeHttpsUrl(rawUrl);
+      if (href) parent.append(el("a", {href, target: "_blank", rel: "noreferrer"}, rawUrl));
+      else parent.append(document.createTextNode(rawUrl));
+      if (suffix) parent.append(document.createTextNode(suffix));
+    }
+    cursor = m.index + m[0].length;
+  }
+  if (cursor < text.length) parent.append(document.createTextNode(text.slice(cursor)));
+}
+
+function renderMarkdown(container, raw) {
+  container.replaceChildren();
+  const lines = String(raw || "").replace(/\r\n?/g, "\n").split("\n");
+  const isBlockStart = (line) =>
+    /^ {0,3}(`{3,}|~{3,})/.test(line) ||
+    /^ {0,3}<!--.*-->\s*$/.test(line) ||
+    /^ {0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(line) ||
+    /^ {0,3}#{1,6}\s+/.test(line) ||
+    /^ {0,3}>\s?/.test(line) ||
+    /^ *[-*+]\s+/.test(line) ||
+    /^ *\d+[.)]\s+/.test(line);
+
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim() || /^ {0,3}<!--.*-->\s*$/.test(line)) { i++; continue; }
+    const fence = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (fence) {
+      const closeRe = new RegExp(`^ {0,3}${fence[1][0]}{${fence[1].length},}\\s*$`);
+      i++;
+      const codeLines = [];
+      while (i < lines.length && !closeRe.test(lines[i])) { codeLines.push(lines[i]); i++; }
+      if (i < lines.length) i++;
+      container.append(el("pre", {}, el("code", {}, codeLines.join("\n"))));
+      continue;
+    }
+    if (/^ {0,3}(?:(?:-\s*){3,}|(?:\*\s*){3,}|(?:_\s*){3,})$/.test(line)) {
+      container.append(el("hr"));
+      i++;
+      continue;
+    }
+    const heading = line.match(/^ {0,3}#{1,6}\s+(.+?)\s*#*\s*$/);
+    if (heading) {
+      const h = el("h3");
+      appendInlineMarkdown(h, heading[1]);
+      container.append(h);
+      i++;
+      continue;
+    }
+    if (/^ {0,3}>\s?/.test(line)) {
+      const qLines = [];
+      while (i < lines.length && /^ {0,3}>\s?/.test(lines[i])) {
+        qLines.push(lines[i].replace(/^ {0,3}>\s?/, ""));
+        i++;
+      }
+      const bq = el("blockquote");
+      appendInlineMarkdown(bq, qLines.join("\n").trim());
+      container.append(bq);
+      continue;
+    }
+    if (/^ *[-*+]\s+/.test(line)) {
+      const ul = el("ul");
+      while (i < lines.length && /^ *[-*+]\s+/.test(lines[i])) {
+        const li = el("li");
+        appendInlineMarkdown(li, lines[i].replace(/^ *[-*+]\s+/, "").trim());
+        ul.append(li);
+        i++;
+      }
+      container.append(ul);
+      continue;
+    }
+    if (/^ *\d+[.)]\s+/.test(line)) {
+      const ol = el("ol");
+      while (i < lines.length && /^ *\d+[.)]\s+/.test(lines[i])) {
+        const li = el("li");
+        appendInlineMarkdown(li, lines[i].replace(/^ *\d+[.)]\s+/, "").trim());
+        ol.append(li);
+        i++;
+      }
+      container.append(ol);
+      continue;
+    }
+    const paraLines = [];
+    while (i < lines.length && lines[i].trim() && !isBlockStart(lines[i])) {
+      paraLines.push(lines[i].trimRight());
+      i++;
+    }
+    if (paraLines.length) {
+      const joined = paraLines.join("\n");
+      const standaloneBold = joined.match(/^\*\*([^*\n]+)\*\*$/);
+      if (standaloneBold) {
+        container.append(el("p", {class: "md-section"}, standaloneBold[1]));
+      } else {
+        const p = el("p");
+        paraLines.forEach((part, idx) => {
+          if (idx > 0) p.append(el("br"));
+          appendInlineMarkdown(p, part);
+        });
+        container.append(p);
+      }
+    }
+  }
+}
+
+function summaryFromNotes(notes) {
+  const lines = String(notes || "").replace(/\r\n?/g, "\n").split("\n");
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || /^<!--.*-->$/.test(line) || /^(`{3,}|~{3,})/.test(line)) continue;
+    const plain = line
+      .replace(/^#{1,6}\s+/, "")
+      .replace(/^[-*+]\s+/, "")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/[*_`~]/g, "")
+      .trim();
+    if (plain) return plain.length > 140 ? plain.slice(0, 140) + "…" : plain;
+  }
+  return "";
+}
+
+function displayVersion(ver) {
+  if (!ver) return "";
+  return /^[0-9]+\.[0-9]+\.[0-9]+$/.test(ver) ? "v" + ver : ver;
+}
+
+function syncUpdateNavDot() {
+  const dot = $("#overview-update-dot");
+  if (!dot) return;
+  dot.hidden = !(latestServerUpdate && latestServerUpdate.updateAvailable && tab !== "overview");
+}
+
+function openServerUpdateDialog(info) {
+  if (!info || !info.latestVersion) return;
+  const dialog = $("#server-update-dialog");
+  $("#update-dialog-title").textContent = "发现服务端新版本 " + displayVersion(info.latestVersion);
+  const parts = [];
+  if (info.currentVersion) parts.push("当前运行 " + displayVersion(info.currentVersion));
+  if (info.checkedAt) parts.push("检查于 " + formatTime(info.checkedAt));
+  $("#update-dialog-sub").textContent = parts.join(" · ");
+  const notesBox = $("#update-dialog-notes");
+  if (info.notes && info.notes.trim()) renderMarkdown(notesBox, info.notes);
+  else notesBox.replaceChildren(el("p", {}, "暂无更新说明。"));
+  const link = $("#update-dialog-link");
+  const href = safeHttpsUrl(info.releaseUrl);
+  link.hidden = !href;
+  if (href) link.setAttribute("href", href);
+  dialog.showModal();
+}
+
+$("#close-update-x").addEventListener("click", () => $("#server-update-dialog").close());
+$("#close-update-dialog").addEventListener("click", () => $("#server-update-dialog").close());
+$("#server-update-dialog").addEventListener("click", (event) => {
+  if (event.target === event.currentTarget) event.currentTarget.close();
+});
+
+function renderServerUpdateBanner(info) {
+  latestServerUpdate = info || null;
+  syncUpdateNavDot();
+  const box = $("#server-update");
+  if (!info || !info.updateAvailable) {
+    box.hidden = true;
+    box.replaceChildren();
+    return;
+  }
+  const summary = summaryFromNotes(info.notes);
+  const href = safeHttpsUrl(info.releaseUrl);
+  const actions = el("div", {class: "update-banner-actions"},
+    el("button", {type: "button", class: "ghost small", onclick: () => openServerUpdateDialog(info)}, "查看更新说明"),
+    href ? el("a", {class: "button-link small", href, target: "_blank", rel: "noreferrer"}, "前往发布页") : null
+  );
+  const title = info.currentVersion
+    ? `服务端 ${displayVersion(info.currentVersion)} → ${displayVersion(info.latestVersion)}`
+    : `服务端新版本 ${displayVersion(info.latestVersion)}`;
+  const main = el("div", {class: "update-banner-main"},
+    el("div", {class: "update-banner-head"},
+      el("span", {class: "update-banner-badge"}, "发现新版本"),
+      el("span", {class: "update-banner-title"}, title)
+    ),
+    summary ? el("p", {class: "update-banner-summary"}, summary) : null
+  );
+  box.replaceChildren(main, actions);
+  box.hidden = false;
+}
+
+function renderClientVersions(versions, serverVersion, updateInfo) {
   const box = $("#client-versions");
   const list = Array.isArray(versions) ? versions : [];
+  let serverLabel = serverVersion ? "服务端 " + displayVersion(serverVersion) : "";
+  if (serverLabel && updateInfo) {
+    if (updateInfo.updateAvailable && updateInfo.latestVersion) {
+      serverLabel += `（有新版 ${displayVersion(updateInfo.latestVersion)}）`;
+    } else if (updateInfo.status === "current") {
+      serverLabel += "（已是最新）";
+    }
+  }
   const note = [
-    serverVersion ? "服务端 " + serverVersion : "",
+    serverLabel,
     "按已绑定在线设备统计（网页与配对码连接暂不计入）"
   ].filter(Boolean).join(" · ");
   const header = el("div", {class: "version-head"},
@@ -552,25 +822,216 @@ function policyRow(key, label, note, enabled, onMessage, offMessage, confirmEnab
   return [el("span", {}, label, el("small", {class: "policy-note"}, note)), toggle];
 }
 
+function formatRelayPolicyDetail(raw) {
+  const m = /^mode=([a-z_]+)\s+accounts=(\d+)$/.exec(raw || "");
+  if (!m) return raw || "";
+  const label = relayModeNames[m[1]] || m[1];
+  if (m[1] === "whitelist" || m[1] === "blacklist") return `${label}（${m[2]} 个账号）`;
+  return label;
+}
+
+function relayPolicyBlock(c) {
+  const initial = c.relayPolicy || {mode: "auto", users: []};
+  let mode = initial.mode || "auto";
+  let users = Array.isArray(initial.users) ? [...initial.users] : [];
+  let saving = false;
+  let searchTimer = null;
+  let lastResults = [];
+
+  const title = el("dt", {},
+    "中继策略",
+    el("small", {class: "policy-note"}, "决定哪些连接可以使用 TURN 中继（仍优先直连，打不通才走中继）。修改对新会话生效。")
+  );
+
+  const banners = [];
+  if (c.relayDisabled) {
+    banners.push(el("p", {class: "relay-banner"},
+      "当前启动参数已开启 ", el("code", {}, "-disable-relay"),
+      "，服务器不会签发 TURN 凭证。下方策略可先预配置，移除该参数并重启后生效。"));
+  } else if (!c.turnURLs.length) {
+    banners.push(el("p", {class: "relay-banner"},
+      "当前未配置 TURN 地址（", el("code", {}, "-turn-url"),
+      "），所有会话仅支持直连；以下策略将在配置 TURN 后生效。"));
+  } else if (c.relayOnly) {
+    banners.push(el("p", {class: "relay-banner"},
+      "当前启动参数已开启 ", el("code", {}, "-relay-only"),
+      "：被策略允许使用中继的会话将强制只走 TURN，被禁止的会话无法连接。"));
+  }
+
+  const options = [
+    ["auto", "全员可用（默认，优先直连、打不通走中继）"],
+    ["whitelist", "仅白名单可用（仅名单内账号可中继，其余账号和无账号连接只走直连）"],
+    ["blacklist", "除黑名单外可用（名单内账号禁中继，含远程协助双方命中，其余可中继）"],
+    ["disabled", "全员禁用（所有连接只走直连，不签发 TURN）"]
+  ];
+  const radios = [];
+  const modeGroup = el("div", {class: "relay-modes", role: "radiogroup", "aria-label": "中继策略"},
+    ...options.map(([value, text]) => {
+      const radio = el("input", {type: "radio", name: "relay-policy-mode", value});
+      radio.checked = value === mode;
+      radios.push(radio);
+      return el("label", {}, radio, el("span", {}, text));
+    })
+  );
+
+  const listHeading = el("h3");
+  const listBody = el("tbody");
+  const searchInput = el("input", {
+    type: "search", class: "relay-search", placeholder: "输入邮箱搜索账号…",
+    autocomplete: "off", autocapitalize: "none", maxlength: "254", "aria-label": "搜索要加入中继名单的账号"
+  });
+  const resultBody = el("tbody");
+  const columnsBox = el("div", {class: "relay-columns"},
+    el("div", {}, listHeading, el("div", {class: "table-wrap"}, el("table", {},
+      el("thead", {}, el("tr", {}, el("th", {}, "邮箱"), el("th", {}, ""))),
+      listBody))),
+    el("div", {}, el("h3", {}, "添加账号"), searchInput, el("div", {class: "table-wrap"}, el("table", {},
+      el("thead", {}, el("tr", {}, el("th", {}, "邮箱"), el("th", {}, ""))),
+      resultBody)))
+  );
+
+  const body = el("dd", {}, ...banners, modeGroup, columnsBox);
+  const block = el("div", {class: "config-block"}, title, body);
+
+  const syncBusy = () => {
+    for (const r of radios) r.disabled = saving;
+    for (const b of columnsBox.querySelectorAll("button")) b.disabled = saving;
+  };
+
+  const renderResults = () => {
+    const q = searchInput.value.trim();
+    const candidates = lastResults.filter((a) => !a.deleting && !users.includes(a.email));
+    if (!candidates.length) {
+      emptyRow(resultBody, 2, q ? "没有匹配的可添加账号" : "没有可添加的账号");
+      return;
+    }
+    resultBody.replaceChildren(...candidates.map((a) => el("tr", {},
+      el("td", {}, a.email, " ",
+        a.invited ? el("span", {class: "tag warn"}, "待验证")
+          : a.disabled ? el("span", {class: "tag off"}, "已禁用")
+            : a.online ? el("span", {class: "tag on"}, "在线") : null),
+      el("td", {class: "actions"}, el("button", {
+        type: "button", class: "small", disabled: saving,
+        onclick: () => commit(mode, [...users, a.email], "已加入名单：" + a.email)
+      }, "添加"))
+    )));
+  };
+
+  const fetchCandidates = async () => {
+    if (!block.isConnected || (mode !== "whitelist" && mode !== "blacklist")) return;
+    const req = ++relaySearchRequest;
+    const query = new URLSearchParams({offset: "0", limit: "20"});
+    const q = searchInput.value.trim();
+    if (q) query.set("q", q);
+    emptyRow(resultBody, 2, "搜索中…");
+    try {
+      const data = await api("/admin/api/accounts?" + query);
+      if (req !== relaySearchRequest || !block.isConnected) return;
+      lastResults = Array.isArray(data) ? data : (data.accounts || []);
+      renderResults();
+    } catch (error) {
+      if (req !== relaySearchRequest || !block.isConnected) return;
+      emptyRow(resultBody, 2, error.message || "加载账号失败");
+    }
+  };
+
+  const renderList = () => {
+    const showList = mode === "whitelist" || mode === "blacklist";
+    columnsBox.hidden = !showList;
+    if (!showList) return;
+    listHeading.textContent = (mode === "whitelist" ? "白名单账号" : "黑名单账号") + `（${users.length}）`;
+    const emptyText = mode === "whitelist"
+      ? "名单为空（当前所有账号均不走中继）"
+      : "名单为空（当前所有账号均可使用中继）";
+    if (!users.length) {
+      emptyRow(listBody, 2, emptyText);
+    } else {
+      listBody.replaceChildren(...users.map((email) => el("tr", {},
+        el("td", {}, email),
+        el("td", {class: "actions"}, el("button", {
+          type: "button", class: "small danger", disabled: saving,
+          onclick: () => commit(mode, users.filter((u) => u !== email), "已从名单移除：" + email)
+        }, "移除"))
+      )));
+    }
+    renderResults();
+  };
+
+  const commit = async (nextMode, nextUsers, okMessage) => {
+    if (saving) return;
+    const prevMode = mode;
+    saving = true;
+    syncBusy();
+    try {
+      const saved = await api("/admin/api/config/relay-policy", {
+        method: "PUT",
+        body: {mode: nextMode, users: nextUsers}
+      });
+      if (!block.isConnected) return;
+      const wasHidden = mode !== "whitelist" && mode !== "blacklist";
+      mode = saved.mode || "auto";
+      users = Array.isArray(saved.users) ? saved.users : [];
+      for (const r of radios) r.checked = r.value === mode;
+      renderList();
+      if (wasHidden && (mode === "whitelist" || mode === "blacklist")) fetchCandidates();
+      setStatus(okMessage, true);
+    } catch (error) {
+      if (!block.isConnected) return;
+      for (const r of radios) r.checked = r.value === prevMode;
+      setStatus(error.message + "，请刷新配置确认当前状态");
+    } finally {
+      saving = false;
+      if (block.isConnected) syncBusy();
+    }
+  };
+
+  for (const r of radios) {
+    r.addEventListener("change", () => {
+      if (!r.checked) return;
+      commit(r.value, users, "中继策略已更新为：" + (relayModeNames[r.value] || r.value));
+    });
+  }
+  searchInput.addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(fetchCandidates, 180);
+  });
+
+  renderList();
+  if (mode === "whitelist" || mode === "blacklist") fetchCandidates();
+  return block;
+}
+
 const loaders = {
   async overview() {
     const data = await api("/admin/api/overview");
     const paths = data.paths || {};
+    const turnStatus = !data.turn
+      ? (data.relayPolicyMode === "hard_disabled" ? "已禁用（启动参数）" : "未配置")
+      : (data.relayPolicyMode && data.relayPolicyMode !== "auto"
+        ? (relayModeNames[data.relayPolicyMode] || "已配置")
+        : "已配置");
+    const usersFocused = document.activeElement?.id === "online-users";
+    const users = onlineUsersStat(data.onlineUsers);
     $("#stats").replaceChildren(
       stat("账号数", `${data.accounts} / ${data.accountLimit}`),
       stat("长连接", `${data.connections} / ${data.connectionLimit}`),
+      users,
       stat("在线设备", data.onlineDevices),
       stat("进行中会话", data.activeSessions),
       stat("直连会话", paths.direct ?? "—"),
       stat("中继会话", paths.relay ?? "—"),
-      stat("中继入口带宽", quantity(paths.ingressBps, "bps"), true),
-      stat("中继出口带宽", quantity(paths.egressBps, "bps"), true),
-      stat("今日中继流量", quantity(paths.todayBytes, "B"), true),
-      stat("运行时长", formatDuration(data.uptime), true),
-      stat("TURN 中继", data.turn ? "已配置" : "未配置", true),
-      stat("邮件（SMTP）", smtpNames[data.smtp] || data.smtp, true)
+      el("div", {class: "service-stats"},
+        stat("中继入口带宽", quantity(paths.ingressBps, "bps"), true),
+        stat("中继出口带宽", quantity(paths.egressBps, "bps"), true),
+        stat("今日中继流量", quantity(paths.todayBytes, "B"), true),
+        stat("运行时长", formatDuration(data.uptime), true),
+        stat("TURN 中继", turnStatus, true),
+        stat("邮件（SMTP）", smtpNames[data.smtp] || data.smtp, true)
+      )
     );
-    renderClientVersions(data.clientVersions, data.serverVersion);
+    if (usersFocused) users.focus({preventScroll: true});
+    renderServerUpdateBanner(data.serverUpdate);
+    renderClientVersions(data.clientVersions, data.serverVersion, data.serverUpdate);
   },
 
   async accounts(automatic = false) {
@@ -730,6 +1191,7 @@ const loaders = {
       let detail = e.type === "login_failed" ? (failureNames[e.detail] || e.detail) : (e.detail || "");
 
       if (e.type === "admin_wallpaper_upload" || e.type === "admin_registration") detail = e.detail === "true" ? "已开启" : "已关闭";
+      if (e.type === "admin_relay_policy") detail = formatRelayPolicyDetail(e.detail);
       return el("tr", {},
         el("td", {}, formatTime(e.time)),
         el("td", {}, eventNames[e.type] || e.type),
@@ -748,6 +1210,60 @@ const loaders = {
 
   async config() {
     const c = await api("/admin/api/config");
+    const update = c.serverUpdate || {enabled: false, status: "disabled"};
+    latestServerUpdate = update;
+    syncUpdateNavDot();
+    const versionNote = !update.enabled
+      ? "已通过 -check-updates=false 关闭自动检查"
+      : update.checkedAt
+        ? `上次检查：${formatTime(update.checkedAt)} · 只拉取公开签名清单，不上报实例信息`
+        : "只拉取公开签名清单，不上报实例信息";
+    const versionBadge = update.status === "available"
+      ? el("span", {class: "tag accent"}, "有新版 " + displayVersion(update.latestVersion))
+      : update.status === "current"
+        ? el("span", {class: "tag on"}, "已是最新")
+        : update.status === "checking"
+          ? el("span", {class: "tag"}, "检查中…")
+          : update.status === "unavailable"
+            ? el("span", {class: "tag warn"}, "暂时无法连接更新源")
+            : update.status === "unknown_version"
+              ? el("span", {class: "tag"}, update.latestVersion ? "最新 " + displayVersion(update.latestVersion) : "未设置语义版本")
+              : el("span", {class: "tag"}, "已关闭自动检查");
+    const versionActions = [];
+    if (update.updateAvailable) {
+      versionActions.push(el("button", {type: "button", class: "small ghost", onclick: () => openServerUpdateDialog(update)}, "查看更新"));
+    }
+    if (update.enabled) {
+      const checkBtn = el("button", {
+        type: "button",
+        class: "small ghost",
+        onclick: async () => {
+          checkBtn.disabled = true;
+          checkBtn.textContent = "检查中…";
+          try {
+            const fresh = await api("/admin/api/update-check", {method: "POST"});
+            renderServerUpdateBanner(fresh);
+            await loaders.config();
+            if (fresh.status === "available") setStatus("发现服务端新版本 " + displayVersion(fresh.latestVersion), true);
+            else if (fresh.status === "current") setStatus("服务端已是最新版本", true);
+            else if (fresh.status === "unavailable") setStatus("暂时无法访问更新源");
+          } catch (error) {
+            setStatus(error.message);
+          } finally {
+            checkBtn.disabled = false;
+          }
+        }
+      }, update.status === "unavailable" ? "重试" : "重新检查");
+      versionActions.push(checkBtn);
+    }
+    const versionRow = [
+      el("span", {}, "服务端版本", el("small", {class: "policy-note"}, versionNote)),
+      el("div", {class: "version-config-dd"},
+        el("span", {}, c.serverVersion ? displayVersion(c.serverVersion) : "未设置"),
+        versionBadge,
+        ...versionActions
+      )
+    ];
     const rows = [
       policyRow("registration", "允许新用户注册",
         c.smtp !== "smtp" ? "请先配置 SMTP 邮件服务，才能通过邮箱验证账号。" : "关闭后仅受邀用户可注册。已有账号仍可登录和找回密码。",
@@ -756,7 +1272,8 @@ const loaders = {
         "默认关闭。关闭后已有壁纸仍可读取和删除，不影响局域网配对。",
         c.wallpaperUploadEnabled === true, "已允许上传壁纸缩略图", "已停止接收新壁纸，已有壁纸保留",
         "开启后，已登录的桌面客户端可能自动上传壁纸缩略图供同账号设备查看。请确认已告知用户并取得授权。"),
-      ["服务端版本", c.serverVersion || "未设置"],
+      relayPolicyBlock(c),
+      versionRow,
       ["最低主控版本", c.minimumController || "不限制"],
       ["最低被控版本", c.minimumHost ? c.minimumHost + (c.forceHostUpdate ? "（开启强制更新）" : "") : "不限制"],
       ["后台强制两步验证（admin-require-2fa）", c.adminRequire2FA ? "是" : "否"],
@@ -773,7 +1290,9 @@ const loaders = {
       ["网页版客户端", c.flutterWeb ? "已启用" : "未启用"],
       ["管理员", c.admins.join("、")]
     ];
-    $("#config").replaceChildren(...rows.map(([k, v]) => el("div", {}, el("dt", {}, k), el("dd", {}, v))));
+    $("#config").replaceChildren(...rows.map((row) => Array.isArray(row)
+      ? el("div", {}, el("dt", {}, row[0]), el("dd", {}, row[1]))
+      : row));
   }
 };
 

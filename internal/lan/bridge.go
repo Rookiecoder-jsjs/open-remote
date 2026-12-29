@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -412,4 +413,191 @@ func (n *node) exchange(w *worker, c *wire, grant message, host bool, slot *desk
 			}
 		}
 	}
+}
+
+// localBridge owns the 127.0.0.1 HTTP signaling server used by local viewers
+// and hosts. On iOS, background suspension reclaims listening TCP sockets; the
+// supervisor re-binds automatically and notifies Flutter whenever the origin
+// changes, and ensureAlive probes/rebinds immediately on foreground resume.
+type localBridge struct {
+	mu       sync.Mutex
+	ctx      context.Context
+	handler  http.Handler
+	onOrigin func(string)
+	addr     string
+	ln       net.Listener
+	srv      *http.Server
+	wake     chan struct{}
+	probing  bool
+	closed   bool
+}
+
+func newLocalHTTPServer(handler http.Handler) *http.Server {
+	return &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 5 * time.Second,
+		MaxHeaderBytes:    8192,
+	}
+}
+
+func startLocalBridge(ctx context.Context, handler http.Handler, onOrigin func(string)) (*localBridge, string, error) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, "", err
+	}
+	b := &localBridge{
+		ctx:      ctx,
+		handler:  handler,
+		onOrigin: onOrigin,
+		addr:     ln.Addr().String(),
+		ln:       ln,
+		srv:      newLocalHTTPServer(handler),
+		wake:     make(chan struct{}, 1),
+	}
+	go b.supervise()
+	return b, "http://" + b.addr, nil
+}
+
+func (b *localBridge) supervise() {
+	for {
+		b.mu.Lock()
+		ln, srv, closed := b.ln, b.srv, b.closed
+		b.mu.Unlock()
+		if closed || b.ctx.Err() != nil {
+			return
+		}
+		if ln != nil && srv != nil {
+			_ = srv.Serve(ln)
+			_ = ln.Close()
+			_ = srv.Close()
+			b.mu.Lock()
+			if b.ln == ln {
+				b.ln = nil
+				b.srv = nil
+			}
+			closed = b.closed
+			b.mu.Unlock()
+			if closed || b.ctx.Err() != nil {
+				return
+			}
+		}
+		if b.rebind() {
+			continue
+		}
+		timer := time.NewTimer(250 * time.Millisecond)
+		select {
+		case <-b.ctx.Done():
+			timer.Stop()
+			return
+		case <-b.wake:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+}
+
+func (b *localBridge) rebind() bool {
+	b.mu.Lock()
+	if b.closed || b.ctx.Err() != nil {
+		b.mu.Unlock()
+		return false
+	}
+	if b.ln != nil {
+		b.mu.Unlock()
+		return true
+	}
+	prev := b.addr
+	b.mu.Unlock()
+
+	ln, err := net.Listen("tcp4", prev)
+	if err != nil {
+		ln, err = net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			return false
+		}
+	}
+	srv := newLocalHTTPServer(b.handler)
+	addr := ln.Addr().String()
+
+	b.mu.Lock()
+	if b.closed || b.ctx.Err() != nil {
+		b.mu.Unlock()
+		_ = ln.Close()
+		return false
+	}
+	if b.ln != nil {
+		b.mu.Unlock()
+		_ = ln.Close()
+		return true
+	}
+	b.ln = ln
+	b.srv = srv
+	b.addr = addr
+	b.mu.Unlock()
+
+	if b.onOrigin != nil {
+		b.onOrigin("http://" + addr)
+	}
+	return true
+}
+
+func (b *localBridge) ensureAlive() {
+	b.mu.Lock()
+	if b.closed || b.ctx.Err() != nil || b.probing {
+		b.mu.Unlock()
+		return
+	}
+	b.probing = true
+	ln, addr := b.ln, b.addr
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		b.probing = false
+		b.mu.Unlock()
+	}()
+
+	if ln != nil && addr != "" {
+		conn, err := net.DialTimeout("tcp4", addr, 250*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return
+		}
+		var oldSrv *http.Server
+		b.mu.Lock()
+		if b.ln == ln {
+			oldSrv = b.srv
+			b.ln = nil
+			b.srv = nil
+		}
+		b.mu.Unlock()
+		_ = ln.Close()
+		if oldSrv != nil {
+			_ = oldSrv.Close()
+		}
+	}
+	b.rebind()
+	b.signalWake()
+}
+
+func (b *localBridge) signalWake() {
+	select {
+	case b.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (b *localBridge) close() {
+	b.mu.Lock()
+	b.closed = true
+	ln, srv := b.ln, b.srv
+	b.ln = nil
+	b.srv = nil
+	b.mu.Unlock()
+	if ln != nil {
+		_ = ln.Close()
+	}
+	if srv != nil {
+		_ = srv.Close()
+	}
+	b.signalWake()
 }

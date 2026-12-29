@@ -39,6 +39,8 @@ class X11Input {
 uint32_t BrowserCodeToX11KeySym(const std::string& code);
 int OpenRemoteButtonToX11(int button);
 uint32_t UnicodeCodepointToKeySym(uint32_t cp);
+std::pair<int, int> ClampRelativeDelta(double dx, double dy);
+bool TryCoalesceRelativeDelta(int cur_dx, int cur_dy, int add_dx, int add_dy, int& out_dx, int& out_dy);
 
 struct WheelAccumulator {
   double x = 0.0;

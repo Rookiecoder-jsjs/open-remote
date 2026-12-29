@@ -64,6 +64,12 @@ inline const wchar_t* NoticeText(Issue issue, bool chinese) {
     case Issue::Rejected:
       return chinese ? L"系统助手未能完成请求。请确认当前远控会话和操作权限，必要时重新连接。"
                      : L"The system helper could not complete the request. Check the session and its permissions, then reconnect if needed.";
+    case Issue::DisplayNotReady:
+      return chinese ? L"虚拟屏驱动尚未就绪，请在被控端重新检测。"
+                     : L"Recheck the virtual display driver on the host.";
+    case Issue::DisplayChange:
+      return chinese ? L"Windows 未能切换虚拟屏，请在被控端检查驱动状态。"
+                     : L"Windows could not switch the virtual display. Check the driver on the host.";
     case Issue::Desktop:
       return chinese ? L"桌面助手未能建立连接。请稍后重新连接；如果仍然失败，请检查系统助手状态。"
                      : L"The desktop helper did not connect. Reconnect shortly. If this continues, check the system helper status.";
@@ -104,7 +110,7 @@ inline bool Transfer(HANDLE pipe, void* data, DWORD size, bool write, ULONGLONG 
 // Never send legacy top-level commands, even when an old service is running.
 // FILE_GENERIC_WRITE would permit creating additional pipe instances.
 inline std::string Call(const std::string& operation, const DeskObservation* observation = nullptr,
-                        bool cleanup = false, std::string_view lease = {}) {
+                        bool cleanup = false, std::string_view lease = {}, Issue* failure = nullptr) {
   auto request = ServiceRequest(operation, observation, lease);
   if (request.empty()) {
     DWORD pid;
@@ -146,6 +152,7 @@ inline std::string Call(const std::string& operation, const DeskObservation* obs
   const auto issue = TryCall(open, [](unsigned ms) { ::Sleep(ms); }, exchange);
   if (pipe != INVALID_HANDLE_VALUE) ::CloseHandle(pipe);
   if (issue == Issue::None) return reply;
+  if (failure) *failure = issue;
   Warn(issue, cleanup);
   return {};
 }

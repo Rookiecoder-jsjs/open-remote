@@ -27,6 +27,7 @@ import 'pages/favorites.dart';
 import 'pages/landing.dart';
 import 'pages/me.dart';
 import 'pages/settings.dart';
+import 'pages/video_settings.dart';
 import 'pages/windows_general_settings.dart';
 import 'pages/phone_session.dart';
 import 'permissions.dart';
@@ -134,6 +135,7 @@ class _AppShellState extends State<AppShell> {
     // (diagnosing desktop input).
     if (skipNativeWindow) return;
     unawaited(CloseToTray.sync());
+    unawaited(VirtualDisplayGpuChoice.sync());
     final info = await OpenRemoteNative.info();
     if (!mounted || info.os == 'other') return;
     final dark = Theme.of(context).brightness == Brightness.dark;

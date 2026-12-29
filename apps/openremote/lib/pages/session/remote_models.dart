@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:openremote_client/openremote_client.dart';
 
 import '../../strings.dart';
+import 'color_diagnostics.dart';
 
 const sessionFrameRates = [30, 60, 90, 120, 144, 165, 240];
 
@@ -20,8 +21,23 @@ int defaultSessionFrameRate(double screenRefreshRate) {
   return best;
 }
 
+// The protocol needs a numeric starting rate even in automatic mode.
+// It never represents a user-selected ceiling unless the selection is manual.
 const defaultSessionBitrate = 30000000;
-const quickBitratesMbps = [2, 5, 8, 14, 30];
+const minSessionBitrate = 300000;
+const maxSessionBitrate = 500000000;
+
+String bitrateMbps(int bps) => bps % 1000000 == 0
+    ? (bps ~/ 1000000).toString()
+    : (bps / 1000000).toString();
+
+int? bitrateFromMbps(Object? value) {
+  if (value is! num || !value.isFinite) return null;
+  final bps = value * 1000000;
+  if (bps < minSessionBitrate || bps > maxSessionBitrate) return null;
+  return bps.round();
+}
+
 const _legacyStreamLimits = [
   Size(960, 540),
   Size(1280, 720),
@@ -42,7 +58,20 @@ const _streamLimits = [
 String resolutionLabel(Size size) =>
     '${size.width.toInt()} × ${size.height.toInt()}';
 
+bool experimentalStreamSize(Size size) => size.longestSide > 3840;
+
+String savedStreamResolution(Size size) => experimentalStreamSize(size)
+    ? 'pixels:${size.width.toInt()}x${size.height.toInt()}'
+    : resolutionLabel(size);
+
+/// Only the new explicit pixel preference can request the old 8K sentinel.
 Size? readStreamResolution(Object? saved) {
+  if (saved is String && saved.startsWith('pixels:')) {
+    final match = RegExp(r'^pixels:(\d{3,4})x(\d{3,4})$').firstMatch(saved);
+    if (match == null) return null;
+    final size = Size(double.parse(match[1]!), double.parse(match[2]!));
+    return validPixelStream(size) ? size : null;
+  }
   final size = switch (saved) {
     [final int width, final int height] => Size(width.toDouble(), height.toDouble()),
     final String label => _streamLimits
@@ -56,15 +85,95 @@ Size? readStreamResolution(Object? saved) {
       ? size : null;
 }
 
-List<Size> streamResolutionChoices(Size? screen, bool extendedSizes) {
+bool validPixelStream(Size size) =>
+    experimentalStreamSize(size) && size.longestSide <= 7680 &&
+    size.shortestSide >= 360 && size.shortestSide <= 4320 &&
+    size.width % 2 == 0 && size.height % 2 == 0;
+
+Map<Size, int>? readStreamModes(Object? rows) {
+  if (rows is! List || rows.length > 4) return null;
+  final modes = <Size, int>{};
+  for (final row in rows) {
+    if (row is! Map || row['width'] is! int || row['height'] is! int || row['fps'] is! int) return null;
+    final size = Size((row['width'] as int).toDouble(), (row['height'] as int).toDouble());
+    final fps = row['fps'] as int;
+    if (modes.containsKey(size) || !validPixelStream(size) ||
+        !const [15, 45, ...sessionFrameRates].contains(fps)) {
+      return null;
+    }
+    modes[size] = fps;
+  }
+  return Map.unmodifiable(modes);
+}
+
+List<Map<String, int>>? writeStreamModes(Map<Size, int>? modes) => modes == null ? null : [
+  for (final entry in modes.entries)
+    {'width': entry.key.width.toInt(), 'height': entry.key.height.toInt(), 'fps': entry.value},
+];
+
+List<Size> streamResolutionChoices(Size? screen, bool extendedSizes, {Map<Size, int>? modes}) {
   if (screen == null) return const [];
   return [
     for (final size in extendedSizes ? _streamLimits : _legacyStreamLimits)
       if ((screen.width < screen.height ? size.flipped : size) case final oriented
           when oriented.width <= screen.width && oriented.height <= screen.height)
         oriented,
+    if (extendedSizes && modes != null)
+      for (final size in modes.keys)
+        if (size.width <= screen.width && size.height <= screen.height) size,
   ];
 }
+
+/// A peer that did not negotiate modes gets exactly the legacy menu.
+/// Show disabled rows for unavailable codecs only after a versioned answer.
+List<Size> streamMenuChoices(Size? screen, RemoteStats stats) {
+  final choices = streamResolutionChoices(screen, stats.extendedSizes);
+  if (screen == null || !stats.extendedSizes || stats.streamModes == null ||
+      !validPixelStream(screen)) {
+    return choices;
+  }
+  for (final edge in {5120.0, 6016.0, screen.longestSide}) {
+    if (edge > screen.longestSide) continue;
+    final short = (edge * screen.shortestSide ~/ screen.longestSide) & ~1;
+    final size = Size(edge, short.toDouble());
+    if (validPixelStream(size)) choices.add(screen.width < screen.height ? size.flipped : size);
+  }
+  return choices;
+}
+
+enum StreamBlockReason { probing, encode, unverified }
+
+Map<Size, StreamBlockReason> readStreamBlocks(Object? rows) {
+  if (rows is! List || rows.length > 4) return const {};
+  final blocks = <Size, StreamBlockReason>{};
+  for (final row in rows) {
+    if (row is! Map || row['width'] is! int || row['height'] is! int) continue;
+    final size = Size((row['width'] as int).toDouble(), (row['height'] as int).toDouble());
+    if (!validPixelStream(size)) continue;
+    for (final reason in StreamBlockReason.values) {
+      if (row['reason'] == reason.name) blocks[size] = reason;
+    }
+  }
+  return Map.unmodifiable(blocks);
+}
+
+List<Map<String, Object>> writeStreamBlocks(Map<Size, StreamBlockReason> blocks) => [
+  for (final entry in blocks.entries)
+    {'width': entry.key.width.toInt(), 'height': entry.key.height.toInt(), 'reason': entry.value.name},
+];
+
+String? streamDisabledReason(Size size, RemoteStats stats, S s) {
+  if (streamSelectable(size, stats)) return null;
+  return switch (stats.streamBlocks[size]) {
+    StreamBlockReason.probing => s.checkingStreamEncoder,
+    StreamBlockReason.encode => s.unsupportedStreamEncoder,
+    StreamBlockReason.unverified => s.unverifiedStreamEncoder,
+    null => s.unsupportedStreamMode,
+  };
+}
+
+bool streamSelectable(Size size, RemoteStats stats) =>
+    !experimentalStreamSize(size) || stats.streamModes?.containsKey(size) == true;
 
 Size? effectiveStreamResolution(Size? saved, List<Size> choices) {
   if (choices.contains(saved)) return saved;
@@ -78,16 +187,17 @@ StreamFormat preferredStreamFormat({
   required Size? saved,
   required Size? screen,
   required bool extendedSizes,
+  Map<Size, int>? modes,
   required int fps,
 }) {
-  final fixed = effectiveStreamResolution(saved, streamResolutionChoices(screen, extendedSizes));
+  final fixed = effectiveStreamResolution(saved, streamResolutionChoices(screen, extendedSizes, modes: modes));
   final size = fixed ?? RemoteStats.original;
   final portrait = screen != null && screen.width < screen.height;
   return (
     limit: extendedSizes
         ? (portrait && fixed == null ? size.flipped : size)
         : (size.width < size.height ? size.flipped : size),
-    fps: fps,
+    fps: fixed != null && modes?[fixed] != null && modes![fixed]! < fps ? modes[fixed]! : fps,
     fixedSize: fixed != null,
   );
 }
@@ -107,22 +217,28 @@ String streamResolutionLabel(Size? fixed, S s, {Size? current}) {
       ? label : s.currentStreamResolution(label, resolutionLabel(current));
 }
 
-int automaticBitrateLimit(int maxBitrate) =>
-    maxBitrate < defaultSessionBitrate ? maxBitrate : defaultSessionBitrate;
+/// Decode replies using the mode sent with the request. Old hosts echo the
+/// numeric start value even after accepting an automatic selection.
+final class SessionBitrateRequest {
+  SessionBitrateRequest(this.selected, int maximum)
+    : bps = (selected ?? defaultSessionBitrate).clamp(
+        minSessionBitrate,
+        maximum.clamp(minSessionBitrate, maxSessionBitrate),
+      );
 
-const highBitratesMbps = [60, 80, 100, 150, 200, 300, 500];
-const mobileBitratesMbps = [
-  1,
-  2,
-  5,
-  8,
-  10,
-  14,
-  15,
-  20,
-  30,
-  ...highBitratesMbps,
-];
+  final int? selected;
+  final int bps;
+  bool get automatic => selected == null;
+  int? get limit => automatic ? null : bps;
+
+  int? confirmedLimit(Object? applied) {
+    if (automatic) return null;
+    if (applied is num && applied.isFinite && applied >= minSessionBitrate && applied <= bps) {
+      return applied.toInt();
+    }
+    return bps;
+  }
+}
 
 /// Where a session window connects: the account server, this device's
 /// sign-in, this device's ID and either a same-account [target] device ID or
@@ -130,6 +246,7 @@ const mobileBitratesMbps = [
 class RemoteTarget {
   const RemoteTarget({
     required this.server,
+    this.resolveServer,
     required this.token,
     required this.source,
     this.target = '',
@@ -146,7 +263,15 @@ class RemoteTarget {
   });
 
   final String server;
+  final String Function()? resolveServer;
   final String token;
+
+  /// Latest server origin for reconnects (follows LAN bridge origin rebinds
+  /// after iOS background socket reclamation).
+  String get currentServer {
+    final resolved = resolveServer?.call();
+    return resolved != null && resolved.isNotEmpty ? resolved : server;
+  }
   final String source;
   final String target;
   final String? assistTarget;
@@ -168,6 +293,10 @@ class RemoteTarget {
   bool get isLan =>
       token.startsWith('lan:') && server.startsWith('http://127.0.0.1:');
   bool get isAssist => assistTarget != null && assistTarget!.isNotEmpty;
+
+  /// For connection status text only. The host uses the broker's verdict.
+  bool get expectsAssistPrompt =>
+      isAssist && !useFavoriteCode && (verifyCode?.trim().isEmpty ?? true);
 
   static RemoteTarget? fromArguments(Map<String, dynamic> a) {
     final server = a['server'], token = a['token'], source = a['source'];
@@ -353,6 +482,12 @@ String videoDecoderLabel(String choice, S s) {
   };
 }
 
+/// Active video presentation path for the main remote screen.
+enum DisplayRenderMode {
+  native,
+  compatibilityFallback,
+}
+
 /// Live numbers and settings of a session, for the network popover and the
 /// control centre. Null until known.
 @immutable
@@ -377,12 +512,15 @@ class RemoteStats {
     this.maxBitrate = defaultSessionBitrate,
     this.formatReady = false,
     this.extendedSizes = false,
+    this.streamModes,
+    this.streamBlocks = const {},
     this.pending = false,
     this.modes = const [],
     this.mode,
     this.encoder,
     this.capture,
     this.decoder,
+    this.displayMode,
     this.codec,
     this.codecPreference = 'auto',
     this.codecOptions = const {},
@@ -390,6 +528,8 @@ class RemoteStats {
     this.codecEncoders = const {},
     this.codecPending = false,
     this.sdrColor = 'normal',
+    this.hostColorDiagnostics,
+    this.viewerColorDiagnostics,
     this.captureMs,
     this.captureSource,
     this.encodeMs,
@@ -403,12 +543,17 @@ class RemoteStats {
     this.frameLatencyErrorMs,
     this.frameLatencySource,
     this.frameLatencyEndpoint,
+    this.displayHz,
+    this.liveDisplayHz,
   });
 
   /// Per-window averages; null means that stage has no valid measurement.
   final double? captureMs, encodeMs, sendMs, assembleMs, decodeMs, displayMs;
   final double? senderIntervalMs, receiveIntervalMs;
   final String? captureSource;
+
+  /// Nominal panel refresh rate and real measured VSync refresh rate (Hz).
+  final double? displayHz, liveDisplayHz;
 
   /// Same-frame source update to native display handoff; still an estimate
   /// because cross-device clock alignment and final screen scanout are unknown.
@@ -489,7 +634,18 @@ class RemoteStats {
       frameLatencyErrorMs: valid ? error : null,
       frameLatencySource: valid ? source as String : null,
       frameLatencyEndpoint: valid ? endpoint as String? : null,
+      displayHz: event.containsKey('displayHz')
+          ? boundedHz(event['displayHz'])
+          : displayHz,
+      liveDisplayHz: event.containsKey('liveDisplayHz')
+          ? boundedHz(event['liveDisplayHz'])
+          : liveDisplayHz,
     );
+  }
+
+  static double? boundedHz(Object? value) {
+    final hz = timingValue(value);
+    return hz != null && hz > 0 && hz <= 1000 ? hz : null;
   }
 
   static double? boundedInterval(Object? value) {
@@ -503,6 +659,9 @@ class RemoteStats {
 
   /// What decodes the picture on this side ("D3D11 (GPU)", "CPU").
   final String? decoder;
+
+  /// Main picture presentation path, once known (null when not applicable).
+  final DisplayRenderMode? displayMode;
   final String? codec;
   final String codecPreference;
   final Map<String, bool> codecOptions;
@@ -514,6 +673,8 @@ class RemoteStats {
   final Map<String, List<String>> codecEncoders;
   final bool codecPending;
   final String sdrColor;
+  final ColorDiagnostics? hostColorDiagnostics;
+  final ColorDiagnostics? viewerColorDiagnostics;
 
   String get colorMode => switch (codec) {
     'h265-444' => 'rgb',
@@ -537,19 +698,25 @@ class RemoteStats {
         (backend == null || (codecEncoders[codec]?.contains(backend) ?? false));
   }
 
-  /// What the codec menu lists: every way the remote can encode, or for older
-  /// hosts the known codecs.
+  /// What the codec menu lists: always shows the full codec lineup (`auto`,
+  /// `h265`, `h264`, `av1`) with concrete remote encoder backends when offered,
+  /// plus unsupported codecs so users can see why they are unavailable.
   List<String> get codecMenuChoices => codecEncoders.isEmpty
       ? videoCodecChoices
       : [
           'auto',
-          for (final codec in videoCodecChoices) ...[
-            // Alone when chosen without an encoder: that part is automatic.
-            if (codecOptions.containsKey(codec) &&
-                (codecPreference == codec || (codecEncoders[codec] ?? const []).isEmpty))
-              codec,
-            for (final backend in codecEncoders[codec] ?? const <String>[]) '$codec:$backend',
-          ],
+          for (final codec in videoCodecChoices)
+            if (codec != 'auto') ...[
+              if (!codecOptions.containsKey(codec))
+                codec
+              else ...[
+                if (codecPreference == codec ||
+                    (codecEncoders[codec] ?? const []).isEmpty)
+                  codec,
+                for (final backend in codecEncoders[codec] ?? const <String>[])
+                  '$codec:$backend',
+              ],
+            ],
         ];
 
   /// The remote offered codecs and [preference] is not one of them.
@@ -608,6 +775,7 @@ class RemoteStats {
       codecPending: event['kind'] == 'codec-options' ? null : false,
       encoder: event['encoder'] as String?,
       capture: event['capture'] as String?,
+      hostColorDiagnostics: ColorDiagnostics.fromJson(event['colorDiagnostics']),
       clearDecoder:
           active is String &&
           codec != null &&
@@ -643,8 +811,21 @@ class RemoteStats {
   final int? bitrate;
   final int maxBitrate;
 
+  bool get exceedsBitrateLimit {
+    final actual = kbps;
+    final limit = bitrate;
+    return limit != null && limit > 0 && actual != null && actual.isFinite && actual * 1000 > limit;
+  }
+
   /// The remote accepts resolution and frame-rate changes.
   final bool extendedSizes;
+  final Map<Size, int>? streamModes;
+  final Map<Size, StreamBlockReason> streamBlocks;
+
+  RemoteStats applyStreamOptions(Map event) => copyWith(
+    streamModes: readStreamModes(event['streamModes']) ?? const {},
+    streamBlocks: readStreamBlocks(event['streamBlocks']),
+  );
   final bool formatReady;
 
   /// A change is being applied.
@@ -672,12 +853,15 @@ class RemoteStats {
     int? maxBitrate,
     bool? formatReady,
     bool? extendedSizes,
+    Map<Size, int>? streamModes,
+    Map<Size, StreamBlockReason>? streamBlocks,
     bool? pending,
     List<RemoteDisplayMode>? modes,
     String? mode,
     String? encoder,
     String? capture,
     String? decoder,
+    DisplayRenderMode? displayMode,
     String? codec,
     String? codecPreference,
     Map<String, bool>? codecOptions,
@@ -685,7 +869,11 @@ class RemoteStats {
     Map<String, List<String>>? codecEncoders,
     bool? codecPending,
     String? sdrColor,
+    ColorDiagnostics? hostColorDiagnostics,
+    ColorDiagnostics? viewerColorDiagnostics,
     bool clearDecoder = false,
+    bool clearDisplayMode = false,
+    bool clearDisplayHz = false,
     bool clearHostFrameStats = false,
     bool clearLocalFrameStats = false,
     bool clearSenderInterval = false,
@@ -705,6 +893,8 @@ class RemoteStats {
     double? frameLatencyErrorMs,
     String? frameLatencySource,
     String? frameLatencyEndpoint,
+    double? displayHz,
+    double? liveDisplayHz,
   }) => RemoteStats(
     captureMs: clearHostFrameStats ? captureMs : captureMs ?? this.captureMs,
     captureSource: clearHostFrameStats
@@ -735,9 +925,14 @@ class RemoteStats {
     frameLatencyEndpoint: clearLocalFrameStats
         ? frameLatencyEndpoint
         : frameLatencyEndpoint ?? this.frameLatencyEndpoint,
+    displayHz: clearDisplayHz ? displayHz : displayHz ?? this.displayHz,
+    liveDisplayHz: clearDisplayHz
+        ? liveDisplayHz
+        : liveDisplayHz ?? this.liveDisplayHz,
     encoder: encoder ?? this.encoder,
     capture: capture ?? this.capture,
     decoder: clearDecoder ? null : decoder ?? this.decoder,
+    displayMode: clearDisplayMode ? null : displayMode ?? this.displayMode,
     codec: codec ?? this.codec,
     codecPreference: codecPreference ?? this.codecPreference,
     codecOptions: codecOptions ?? this.codecOptions,
@@ -745,6 +940,8 @@ class RemoteStats {
     codecEncoders: codecEncoders ?? this.codecEncoders,
     codecPending: codecPending ?? this.codecPending,
     sdrColor: sdrColor ?? this.sdrColor,
+    hostColorDiagnostics: hostColorDiagnostics ?? this.hostColorDiagnostics,
+    viewerColorDiagnostics: viewerColorDiagnostics ?? this.viewerColorDiagnostics,
     modes: modes ?? this.modes,
     mode: mode ?? this.mode,
     since: since ?? this.since,
@@ -766,6 +963,8 @@ class RemoteStats {
     maxBitrate: maxBitrate ?? this.maxBitrate,
     formatReady: formatReady ?? this.formatReady,
     extendedSizes: extendedSizes ?? this.extendedSizes,
+    streamModes: streamModes ?? this.streamModes,
+    streamBlocks: streamBlocks ?? this.streamBlocks,
     pending: pending ?? this.pending,
   );
 }

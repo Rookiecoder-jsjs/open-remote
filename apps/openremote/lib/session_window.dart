@@ -542,6 +542,7 @@ RemoteTarget? remoteTargetFor(
       !device.isThis) {
     return RemoteTarget(
       server: g.lan.origin,
+      resolveServer: () => g.lan.origin,
       token: g.lan.access(device.id)!,
       source: g.client.device!.id,
       target: device.id,

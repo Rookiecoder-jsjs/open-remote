@@ -22,6 +22,7 @@
 
 #include "remote_audio.h"
 #include "remote_channel_internal.h"
+#include "remote_cursor_codec.h"
 #include "remote_desk_link.h"
 #include "remote_display.h"
 #include "remote_json.h"
@@ -101,86 +102,104 @@ std::string EncodeBgraCursorPng(IWICImagingFactory* wic, IWICBitmapSource* src, 
   return {};
 }
 
-// Rasterizes monochrome AND/XOR cursors (e.g. classic Win32 IDC_IBEAM) with a dark
-// stroke and subtle 1px white halo so inverted/XOR pixels remain legible on dark themes.
-bool RenderMonochromeCursor(HBITMAP mask, LONG width, LONG height, std::vector<uint8_t>* bgra) {
-  if (!mask || width <= 0 || height <= 0 || width > 256 || height > 256) return false;
+// Reads top-down 32-bit BGRA pixels from an HBITMAP via GetDIBits.
+bool ReadBitmapTopDown32(HBITMAP bitmap, LONG width, LONG height, std::vector<uint32_t>* out) {
+  if (!bitmap || !out || width <= 0 || height <= 0) return false;
   BITMAPINFO bmi{};
   bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
   bmi.bmiHeader.biWidth = width;
-  bmi.bmiHeader.biHeight = -(height * 2);  // top-down: top half AND, bottom half XOR
+  bmi.bmiHeader.biHeight = -height;  // top-down
   bmi.bmiHeader.biPlanes = 1;
   bmi.bmiHeader.biBitCount = 32;
   bmi.bmiHeader.biCompression = BI_RGB;
-  std::vector<uint32_t> raw(static_cast<size_t>(width) * static_cast<size_t>(height) * 2);
+  out->assign(static_cast<size_t>(width) * static_cast<size_t>(height), 0);
   HDC dc = ::GetDC(nullptr);
-  const int rows = dc ? ::GetDIBits(dc, mask, 0, static_cast<UINT>(height * 2), raw.data(), &bmi, DIB_RGB_COLORS) : 0;
+  const int rows = dc ? ::GetDIBits(dc, bitmap, 0, static_cast<UINT>(height), out->data(), &bmi, DIB_RGB_COLORS) : 0;
   if (dc) ::ReleaseDC(nullptr, dc);
-  if (rows != height * 2) return false;
+  return rows == height;
+}
 
-  bgra->assign(static_cast<size_t>(width) * static_cast<size_t>(height) * 4, 0);
-  std::vector<uint8_t> invert_mask(static_cast<size_t>(width) * static_cast<size_t>(height), 0);
-  bool has_visible = false;
-  for (LONG y = 0; y < height; ++y) {
-    for (LONG x = 0; x < width; ++x) {
-      const size_t idx = static_cast<size_t>(y) * width + x;
-      const bool and_bit = (raw[idx] & 0x00FFFFFFu) != 0;
-      const bool xor_bit = (raw[idx + static_cast<size_t>(width) * height] & 0x00FFFFFFu) != 0;
-      uint8_t* dst = bgra->data() + idx * 4;
-      if (!and_bit && !xor_bit) {
-        // Opaque black
-        dst[0] = 0; dst[1] = 0; dst[2] = 0; dst[3] = 255;
-        has_visible = true;
-      } else if (!and_bit && xor_bit) {
-        // Opaque white
-        dst[0] = 255; dst[1] = 255; dst[2] = 255; dst[3] = 255;
-        has_visible = true;
-      } else if (and_bit && xor_bit) {
-        // Screen-invert (I-beam / crosshair): draw dark core, halo added below.
-        dst[0] = 24; dst[1] = 24; dst[2] = 28; dst[3] = 255;
-        invert_mask[idx] = 1;
-        has_visible = true;
-      }
-    }
+bool WicBitmapHasVisibleAlpha(IWICImagingFactory* wic, IWICBitmapSource* source) {
+  using Microsoft::WRL::ComPtr;
+  if (!wic || !source) return false;
+  UINT w = 0, h = 0;
+  if (FAILED(source->GetSize(&w, &h)) || w == 0 || h == 0 ||
+      w > static_cast<UINT>(cursor_codec::kMaxCursorDimension) ||
+      h > static_cast<UINT>(cursor_codec::kMaxCursorDimension)) {
+    return false;
   }
-  if (!has_visible) return false;
-  // Add a 1px white outline around transparent neighbors of inverted pixels.
-  for (LONG y = 0; y < height; ++y) {
-    for (LONG x = 0; x < width; ++x) {
-      const size_t idx = static_cast<size_t>(y) * width + x;
-      if (bgra->data()[idx * 4 + 3] != 0) continue;
-      bool near_invert = false;
-      for (LONG dy = -1; dy <= 1 && !near_invert; ++dy) {
-        for (LONG dx = -1; dx <= 1 && !near_invert; ++dx) {
-          const LONG nx = x + dx, ny = y + dy;
-          if (nx >= 0 && nx < width && ny >= 0 && ny < height &&
-              invert_mask[static_cast<size_t>(ny) * width + nx]) {
-            near_invert = true;
-          }
-        }
-      }
-      if (near_invert) {
-        uint8_t* dst = bgra->data() + idx * 4;
-        dst[0] = 255; dst[1] = 255; dst[2] = 255; dst[3] = 235;
-      }
-    }
+  ComPtr<IWICFormatConverter> converter;
+  if (FAILED(wic->CreateFormatConverter(&converter)) ||
+      FAILED(converter->Initialize(source, GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0,
+                                   WICBitmapPaletteTypeCustom))) {
+    return false;
   }
-  return true;
+  const UINT stride = w * 4;
+  std::vector<uint8_t> pixels(static_cast<size_t>(stride) * h);
+  if (FAILED(converter->CopyPixels(nullptr, stride, static_cast<UINT>(pixels.size()), pixels.data()))) {
+    return false;
+  }
+  return cursor_codec::HasVisibleAlpha(pixels.data(), static_cast<size_t>(w) * h);
 }
 
 std::string CaptureCursorPng(HCURSOR cursor, SIZE* dimensions, POINT* hotspot) {
   using Microsoft::WRL::ComPtr;
   ICONINFO info{};
   if (!::GetIconInfo(cursor, &info)) return {};
+  struct IconGuard {
+    ICONINFO* info;
+    ~IconGuard() {
+      if (info->hbmColor) ::DeleteObject(info->hbmColor);
+      if (info->hbmMask) ::DeleteObject(info->hbmMask);
+    }
+  } icon_guard{&info};
+
   BITMAP bitmap{};
   const bool color = info.hbmColor != nullptr;
   const bool have_bitmap = ::GetObject(color ? info.hbmColor : info.hbmMask, sizeof(bitmap), &bitmap) != 0;
-  const LONG width = bitmap.bmWidth, height = color ? bitmap.bmHeight : bitmap.bmHeight / 2;
-  std::vector<uint8_t> mono_bgra;
-  const bool rendered_mono = !color && have_bitmap && RenderMonochromeCursor(info.hbmMask, width, height, &mono_bgra);
-  if (info.hbmColor) ::DeleteObject(info.hbmColor);
-  if (info.hbmMask) ::DeleteObject(info.hbmMask);
-  if (!have_bitmap || width <= 0 || height <= 0 || width > 256 || height > 256) return {};
+  if (!have_bitmap || (!color && (bitmap.bmHeight < 2 || (bitmap.bmHeight % 2) != 0))) return {};
+  const LONG width = bitmap.bmWidth;
+  const LONG height = color ? bitmap.bmHeight : bitmap.bmHeight / 2;
+  if (width <= 0 || height <= 0 || width > cursor_codec::kMaxCursorDimension ||
+      height > cursor_codec::kMaxCursorDimension) {
+    return {};
+  }
+
+  std::vector<uint8_t> rendered_bgra;
+  std::vector<uint32_t> color_raw;
+  bool use_rendered = false;
+  bool color_has_alpha = false;
+  if (!color) {
+    // Classic 1-bpp monochrome AND/XOR cursor (e.g. Win32 IDC_IBEAM):
+    // top half = AND mask, bottom half = XOR mask. Never fall back to
+    // CreateBitmapFromHICON which outputs an all-zero-alpha bitmap for XOR strokes.
+    std::vector<uint32_t> raw_and_xor;
+    if (!ReadBitmapTopDown32(info.hbmMask, width, height * 2, &raw_and_xor) ||
+        !cursor_codec::RasterizeMonochromeCursor(raw_and_xor.data(), width, height, &rendered_bgra)) {
+      return {};
+    }
+    use_rendered = true;
+  } else {
+    if (ReadBitmapTopDown32(info.hbmColor, width, height, &color_raw)) {
+      color_has_alpha = cursor_codec::HasVisibleAlpha32(color_raw.data(), color_raw.size());
+      if (!color_has_alpha) {
+        // Non-alpha / masked-color cursor (hbmColor != NULL, all alpha == 0,
+        // e.g. DPI-scaled / accessibility / masked-color IDC_IBEAM): combine
+        // hbmColor with the AND plane of hbmMask like WebRTC's cursor capture.
+        BITMAP mask_bm{};
+        std::vector<uint32_t> mask_raw;
+        if (!info.hbmMask || ::GetObject(info.hbmMask, sizeof(mask_bm), &mask_bm) == 0 ||
+            mask_bm.bmWidth != width || mask_bm.bmHeight < height ||
+            mask_bm.bmHeight > cursor_codec::kMaxCursorDimension * 2 ||
+            !ReadBitmapTopDown32(info.hbmMask, width, mask_bm.bmHeight, &mask_raw) ||
+            !cursor_codec::RasterizeMaskedColorCursor(color_raw.data(), mask_raw.data(), width, height,
+                                                      &rendered_bgra)) {
+          return {};
+        }
+        use_rendered = true;
+      }
+    }
+  }
 
   const HRESULT com_result = ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
   struct Apartment {
@@ -193,14 +212,25 @@ std::string CaptureCursorPng(HCURSOR cursor, SIZE* dimensions, POINT* hotspot) {
   if (FAILED(::CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) {
     return {};
   }
-  if (rendered_mono) {
+  if (use_rendered) {
     if (FAILED(wic->CreateBitmapFromMemory(static_cast<UINT>(width), static_cast<UINT>(height),
                                            GUID_WICPixelFormat32bppBGRA, static_cast<UINT>(width) * 4,
-                                           static_cast<UINT>(mono_bgra.size()), mono_bgra.data(), &image))) {
+                                           static_cast<UINT>(rendered_bgra.size()), rendered_bgra.data(), &image))) {
       return {};
     }
-  } else if (FAILED(wic->CreateBitmapFromHICON(cursor, &image))) {
-    return {};
+  } else {
+    const bool wic_ok = SUCCEEDED(wic->CreateBitmapFromHICON(cursor, &image)) &&
+                        WicBitmapHasVisibleAlpha(wic.Get(), image.Get());
+    if (!wic_ok) {
+      image.Reset();
+      if (!color_has_alpha ||
+          FAILED(wic->CreateBitmapFromMemory(static_cast<UINT>(width), static_cast<UINT>(height),
+                                             GUID_WICPixelFormat32bppBGRA, static_cast<UINT>(width) * 4,
+                                             static_cast<UINT>(color_raw.size() * 4),
+                                             reinterpret_cast<BYTE*>(color_raw.data()), &image))) {
+        return {};
+      }
+    }
   }
   std::string base64 = EncodeBgraCursorPng(wic.Get(), image.Get(), static_cast<UINT>(width), static_cast<UINT>(height));
   if (base64.empty()) return {};
@@ -251,19 +281,28 @@ void HostSession::StartMicrophone(uint32_t epoch, bool install_driver) {
       using Status = RemoteAudioPlayer::MicrophoneStatus;
       if (status == Status::kMissing && install_driver) {
         self->microphone_.reset();
-        self->writer_->FrameJson({{V("kind"), V("microphone-setup")},
+        self->writer_->FrameJson({{V("kind"), V("microphone-setup")}, {V("stage"), V("download")},
                                   {V("epoch"), EncodableValue(static_cast<int64_t>(epoch))}});
         channel_internal::InstallVirtualMicrophone([weak, epoch](const char* error) {
           const auto session = weak.lock();
           if (!session || session->closed_ || session->microphone_epoch_ != epoch) return;
           if (error) session->ReportMicrophone(epoch, error);
           else session->StartMicrophone(epoch, false);
+        }, {}, [weak, epoch] {
+          const auto session = weak.lock();
+          if (!session || session->closed_ || session->microphone_epoch_ != epoch) return;
+          session->writer_->FrameJson({{V("kind"), V("microphone-setup")}, {V("stage"), V("install")},
+                                       {V("epoch"), EncodableValue(static_cast<int64_t>(epoch))}});
         });
         return;
       }
       switch (status) {
         case Status::kReady: self->ReportMicrophone(epoch, nullptr); break;
-        case Status::kMissing: self->ReportMicrophone(epoch, "windows-virtual-device-missing"); break;
+        case Status::kMissing: {
+          const auto issue = VirtualMicrophoneIssue();
+          self->ReportMicrophone(epoch, issue ? issue : "windows-virtual-device-failed");
+          break;
+        }
         case Status::kDefaultOutput: self->ReportMicrophone(epoch, "windows-virtual-device-default-output"); break;
         case Status::kFailed: self->ReportMicrophone(epoch, "windows-virtual-device-failed"); break;
       }
@@ -276,7 +315,12 @@ void HostSession::ReportMicrophone(uint32_t epoch, const char* error) {
                       {V("epoch"), EncodableValue(static_cast<int64_t>(epoch))}};
   if (error) {
     StopMicrophone();
-    result[V("error")] = V(error);
+    if (std::string(error).rfind("mic-", 0) == 0) {
+      result[V("error")] = V("virtual-device-install-failed");
+      if (std::string(error) != "mic-local-file") result[V("detail")] = V(error);
+    } else {
+      result[V("error")] = V(error);
+    }
   }
   writer_->FrameJson(result);
 }
@@ -359,7 +403,9 @@ void HostSession::ChangeFormat(const EncodableMap& event, bool allow_cadence) {
   const int height = static_cast<int>(json::Num(event, "limitHeight"));
   const int fps = static_cast<int>(json::Num(event, "fps"));
   // A high-rate UHD request can exceed the encoder's hardware capabilities.
-  const bool restore_on_failure = automatic || ((std::max)(width, height) >= 3840 && (std::min)(width, height) >= 2160 && fps >= 120);
+  const bool native_pixels = json::Bool(event, "nativePixels") && format_.hevc && !format_.color && !format_.av1;
+  const bool restore_on_failure = automatic || native_pixels || previous.native_pixels ||
+      ((std::max)(width, height) >= 3840 && (std::min)(width, height) >= 2160 && fps >= 120);
   std::weak_ptr<HostSession> weak = shared_from_this();
   if (allow_cadence && automatic && width == previous.limit_width && height == previous.limit_height &&
       streamer_->SupportsVideoCadence()) {
@@ -381,6 +427,7 @@ void HostSession::ChangeFormat(const EncodableMap& event, bool allow_cadence) {
     });
     return;
   }
+  format_.native_pixels = native_pixels;
   format_.limit_width = width;
   format_.limit_height = height;
   format_.fps = fps;

@@ -55,8 +55,11 @@ int CALLBACK CollectTerminalFont(const LOGFONTW* face, const TEXTMETRICW* metric
 
 // Values from dwmapi.h on newer SDKs; defined here so older SDKs compile.
 constexpr DWORD kUseImmersiveDarkMode = 20;  // DWMWA_USE_IMMERSIVE_DARK_MODE
+constexpr DWORD kCaptionColor = 35;          // DWMWA_CAPTION_COLOR
 constexpr DWORD kSystemBackdropType = 38;    // DWMWA_SYSTEMBACKDROP_TYPE
 constexpr int kBackdropMainWindow = 2;       // DWMSBT_MAINWINDOW (Mica)
+constexpr DWORD kColorDefault = 0xFFFFFFFF;  // DWMWA_COLOR_DEFAULT
+constexpr DWORD kColorNone = 0xFFFFFFFE;     // DWMWA_COLOR_NONE
 
 constexpr UINT kTrayCallbackMessage = WM_APP + 0x42;
 constexpr UINT kTrayIconId = 1;
@@ -433,6 +436,7 @@ OpenRemoteNativePlugin::OpenRemoteNativePlugin(flutter::PluginRegistrarWindows* 
       });
   remote_ = std::make_unique<RemoteChannel>(registrar);
   keyboard_ = std::make_unique<KeyboardHook>(registrar);
+  pointer_lock_ = std::make_unique<PointerLock>(registrar);
 }
 
 OpenRemoteNativePlugin::~OpenRemoteNativePlugin() {
@@ -456,6 +460,7 @@ OpenRemoteNativePlugin::~OpenRemoteNativePlugin() {
   if (drop_ole_initialized_) ::OleUninitialize();
   DetachCursorSubclass();
   cursor_cache_.Clear();
+  pointer_lock_.reset();
   keyboard_.reset();
   remote_.reset();
   if (proc_delegate_id_ >= 0) registrar_->UnregisterTopLevelWindowProcDelegate(proc_delegate_id_);
@@ -939,6 +944,12 @@ void OpenRemoteNativePlugin::HandleMethodCall(
     ::DwmExtendFrameIntoClientArea(hwnd, &margins);
     int type = kBackdropMainWindow;
     const HRESULT hr = ::DwmSetWindowAttribute(hwnd, kSystemBackdropType, &type, sizeof(type));
+    // Windows 11 22H2+ still paints the caption band with the system accent
+    // color when "Show accent color on title bars and window borders" is on,
+    // even over Mica. Hand the caption back to the material; the border keeps
+    // its system default.
+    const DWORD caption = SUCCEEDED(hr) ? kColorNone : kColorDefault;
+    ::DwmSetWindowAttribute(hwnd, kCaptionColor, &caption, sizeof(caption));
     result->Success(flutter::EncodableValue(SUCCEEDED(hr) ? "mica" : "none"));
     return;
   }
@@ -966,6 +977,9 @@ void OpenRemoteNativePlugin::HandleMethodCall(
             AttachCursorSubclass();
             active_remote_cursor_ = cursor;
             ::SetCursor(cursor);
+          } else if (active_remote_cursor_) {
+            active_remote_cursor_ = nullptr;
+            ::SetCursor(::LoadCursor(nullptr, IDC_ARROW));
           }
         }
       }
@@ -1235,7 +1249,7 @@ void OpenRemoteNativePlugin::HandleMethodCall(
     return;
   }
 
-  if (method == "pickDirectory") {
+  if (method == "pickDirectory" || method == "pickCablePackage") {
     std::wstring title;
     std::wstring initial;
     if (const auto* args = std::get_if<flutter::EncodableMap>(call.arguments())) {
@@ -1256,7 +1270,13 @@ void OpenRemoteNativePlugin::HandleMethodCall(
     }
     DWORD options = 0;
     dialog->GetOptions(&options);
-    dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    const bool package = method == "pickCablePackage";
+    dialog->SetOptions(options | (package ? FOS_FILEMUSTEXIST : FOS_PICKFOLDERS) |
+                       FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    if (package) {
+      const COMDLG_FILTERSPEC filter{L"VB-CABLE (*.zip)", L"*.zip"};
+      dialog->SetFileTypes(1, &filter);
+    }
     if (!title.empty()) dialog->SetTitle(title.c_str());
     if (!initial.empty()) {
       ComPtr<IShellItem> folder;

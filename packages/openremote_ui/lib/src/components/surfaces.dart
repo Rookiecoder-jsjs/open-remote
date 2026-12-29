@@ -150,7 +150,9 @@ class ORGlass extends StatelessWidget {
       );
     }
 
-    final nativeBlur = elevated && ORNativeBlurScope.isActive(context);
+    final nativeBlur =
+        (elevated || e == ORMaterialEffect.blur) &&
+        ORNativeBlurScope.isActive(context);
 
     Widget content = Container(
       padding: padding,

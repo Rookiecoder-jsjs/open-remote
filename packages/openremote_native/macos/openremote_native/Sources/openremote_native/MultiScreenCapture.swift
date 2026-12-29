@@ -87,9 +87,9 @@ final class MultiScreenCapture {
         do {
           guard VirtualDisplay.isUsable(display) else { throw RemoteMediaError.noDisplay }
           try await capture.start(
-            codec: codec, audio: false, limitWidth: width, limitHeight: height,
+            codec: codec, limitWidth: width, limitHeight: height,
             fps: targetFPS, bitrate: max(300_000, lane.bitrate), display: display,
-            video: { writer.send(RemoteFrame.multiscreen, prefix + $0) }, sound: { _ in },
+            video: { writer.send(RemoteFrame.multiscreen, prefix + $0) },
             reportFrameAverages: { _, _, _, _, _ in })
           if Task.isCancelled || self.lanes[slot] !== lane {
             await capture.stop()

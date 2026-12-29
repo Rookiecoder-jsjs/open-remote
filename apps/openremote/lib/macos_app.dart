@@ -53,8 +53,25 @@ abstract final class MacApp {
   static Future<MacAppPreferences> setWakeMode(MacWakeMode mode) =>
       _preferences('setWakeMode', mode.name);
 
-  static Future<MacAppPreferences> setLaunchAtLogin(bool enabled) =>
-      _preferences('setLaunchAtLogin', enabled);
+  static Future<MacAppPreferences> setLaunchAtLogin(bool enabled) async {
+    var state = await _preferences('setLaunchAtLogin', enabled);
+    // The system can publish the new login item asynchronously. Only read
+    // back its status here. Never repeat the user's registration request.
+    bool matches(MacLoginStatus status) => enabled
+        ? status == MacLoginStatus.enabled ||
+              status == MacLoginStatus.requiresApproval
+        : status == MacLoginStatus.disabled ||
+              status == MacLoginStatus.unavailable;
+    for (final ms in [100, 300, 600]) {
+      if (matches(state.loginStatus)) return state;
+      await Future<void>.delayed(Duration(milliseconds: ms));
+      state = await preferences();
+    }
+    if (!matches(state.loginStatus)) {
+      throw PlatformException(code: 'login_item_not_confirmed');
+    }
+    return state;
+  }
 
   static Future<MacAppPreferences> openLoginItems() =>
       _preferences('openLoginItems');

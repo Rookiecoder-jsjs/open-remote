@@ -43,6 +43,16 @@ func InstallExitCode(err error) int {
 		return 11
 	case errors.Is(err, os.ErrPermission):
 		return 12
+	case componentCode(err) == vddDriverFailed:
+		// Preserve the Windows setup code in a tagged DWORD. Keep the small
+		// legacy exit codes for known failures and old clients.
+		var cause windows.Errno
+		if errors.As(err, &cause) && cause > 0 && (cause <= 0xffff || cause&0xffff0000 == 0xe0000000) {
+			return int(0x20000000 | uint32(cause))
+		}
+		return vddDriverFailed
+	case componentCode(err) != 1:
+		return componentCode(err)
 	case errors.Is(err, os.ErrNotExist):
 		return 13
 	default:
@@ -108,17 +118,33 @@ func Main(ctx context.Context, args []string) error {
 		return manage(true)
 	case "run":
 		return svc.Run(Name, &handler{})
-	case "vdd-install":
+	case "vdd-install", "vdd-check":
 		// The virtual display driver shipped in vdd\ next to the app.
 		exe, err := os.Executable()
 		if err != nil {
 			return err
 		}
-		return installVDD(filepath.Join(filepath.Dir(exe), "vdd", "MttVDD.inf"))
+		inf := filepath.Join(filepath.Dir(exe), "vdd", "MttVDD.inf")
+		if args[0] == "vdd-check" {
+			return checkVDD(inf)
+		}
+		return installVDD(inf)
 	case "vdd-uninstall":
 		return uninstallVDD()
-	case "microphone-install":
-		return installVBCable(ctx)
+	case "microphone-install", "microphone-check":
+		if len(args) > 2 {
+			return errors.New("expected one optional VB-CABLE ZIP")
+		}
+		var local string
+		if len(args) == 2 {
+			local = args[1]
+		}
+		return installVBCable(ctx, local, args[0] == "microphone-check")
+	case "microphone-setup":
+		if len(args) != 2 {
+			return errors.New("expected a VB-CABLE ZIP")
+		}
+		return runCablePackage(ctx, args[1])
 	case "gamepad-install":
 		exe, err := os.Executable()
 		if err != nil {
@@ -133,7 +159,7 @@ func Main(ctx context.Context, args []string) error {
 			return fmt.Errorf("the virtual display driver is not installed")
 		}
 		if len(args) >= 2 && args[1] == "off" {
-			return setVirtualDisplay(false, 0, 0, 1, nil)
+			return setVirtualDisplay(false, 0, 0, 1, nil, "")
 		}
 		width, height, count := 2560, 1440, 1
 		if len(args) >= 3 {
@@ -151,7 +177,7 @@ func Main(ctx context.Context, args []string) error {
 			}
 			count = c
 		}
-		return setVirtualDisplay(true, width, height, count, nil)
+		return setVirtualDisplay(true, width, height, count, nil, "")
 	case "serve":
 		// In the foreground (debugging, as SYSTEM via psexec).
 		return serve(ctx, nil)
@@ -475,7 +501,7 @@ func serve(ctx context.Context, ready chan struct{}) error {
 		return err
 	}
 	if VirtualDisplayInstalled() && !VirtualDisplayEnabled() {
-		_ = writeVDDSettings(1920, 1080, 1, nil)
+		_ = writeVDDSettings(1920, 1080, 1, nil, "")
 	}
 	// The resident transport must be the same build as this protected
 	// service, even for a portable installation with a separate image.
@@ -614,11 +640,11 @@ func (b *broker) dispatch(ctx context.Context, c caller, msg envelope) Reply {
 		return Reply{Shadow: shadow}
 	}
 	if r.Display != "" {
-		if !VirtualDisplayInstalled() {
-			return Reply{Error: "the virtual display driver is not installed"}
+		if !VirtualDisplayInstalled() && !(r.Display == "off" && vddRecord()) {
+			return Reply{Code: "display_not_ready", Error: "the virtual display driver is not ready"}
 		}
-		if err := setVirtualDisplay(r.Display == "on", r.Width, r.Height, max(1, r.Count), r.Modes); err != nil {
-			return Reply{Error: err.Error()}
+		if err := setVirtualDisplay(r.Display == "on", r.Width, r.Height, max(1, r.Count), r.Modes, r.GPU); err != nil {
+			return Reply{Code: "display_change_failed", Error: err.Error()}
 		}
 		return Reply{}
 	}

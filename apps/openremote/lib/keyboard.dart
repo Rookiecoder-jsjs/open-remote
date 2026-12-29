@@ -137,7 +137,10 @@ enum LocalShortcut {
   annotate(KeyCombo(KeyMods.alt | KeyMods.shift, 'KeyD')),
 
   /// 进入/退出全屏 Ctrl+Alt+F on Windows and Linux. macOS has its own (fn F).
-  fullScreen(KeyCombo(KeyMods.ctrl | KeyMods.alt, 'KeyF'));
+  fullScreen(KeyCombo(KeyMods.ctrl | KeyMods.alt, 'KeyF')),
+
+  /// 锁定/解锁被控端鼠标 ⌃⌥↩ (macOS) / Ctrl+Alt+Enter (Windows/Linux).
+  togglePointerLock(KeyCombo(KeyMods.ctrl | KeyMods.alt, 'Enter'));
 
   const LocalShortcut(this.byDefault);
   final KeyCombo byDefault;
@@ -145,7 +148,7 @@ enum LocalShortcut {
   /// Shortcuts without a feature behind them yet are not offered, and their
   /// keys go to the remote like any other.
   bool get available => switch (this) {
-    nextDisplay || toggleView => true,
+    nextDisplay || toggleView || togglePointerLock => true,
     fullScreen =>
       defaultTargetPlatform == TargetPlatform.windows ||
           defaultTargetPlatform == TargetPlatform.linux,
@@ -477,11 +480,20 @@ class KeyPipeline {
   }
 
   /// [passthrough]: system shortcuts go to the remote now, so exceptions
-  /// apply.
-  KeyAction handle(String code, {required bool down, bool repeat = false, bool passthrough = false}) {
+  /// apply. [systemMods]: optional live modifier bitmask from the OS/Flutter
+  /// keyboard state, merged when matching local shortcuts so combos remain
+  /// reliable even if a modifier was pressed before focus arrived.
+  KeyAction handle(
+    String code, {
+    required bool down,
+    bool repeat = false,
+    bool passthrough = false,
+    int systemMods = 0,
+  }) {
     if (down) {
       final again = repeat || _down.contains(code);
       final held = mods & ~KeyMods.of(code);
+      final localHeld = (mods | systemMods) & ~KeyMods.of(code);
       _down.add(code);
       if (again) {
         if (_ran.contains(code)) return const DropKey();
@@ -490,7 +502,7 @@ class KeyPipeline {
         final sent = _sent[code];
         return SendKey(sent ?? mapKey(code, _activeMap), true);
       }
-      final local = settings.localFor(held, code);
+      final local = settings.localFor(localHeld, code);
       if (local != null) {
         _ran.add(code);
         return RunLocal(local);

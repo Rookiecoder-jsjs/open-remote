@@ -14,6 +14,28 @@
 
 namespace openremote_native {
 
+// Track playback and recording separately. A disabled duplicate must not
+// hide a working endpoint, and a disabled direction never needs a reinstall.
+struct CableEndpoints {
+  struct Direction {
+    bool active = false;
+    bool disabled = false;
+    bool unplugged = false;
+  };
+  Direction playback, recording;
+
+  bool ready() const { return playback.active && recording.active; }
+  const char* issue(bool default_playback, bool restart) const {
+    if (ready()) return default_playback ? "windows-virtual-device-default-output" : nullptr;
+    if ((!playback.active && playback.disabled) || (!recording.active && recording.disabled)) {
+      return "mic-cable-disabled";
+    }
+    if (restart) return "windows-virtual-device-restart-required";
+    if (playback.active || recording.active || playback.unplugged || recording.unplugged) return "mic-cable-partial";
+    return "windows-virtual-device-missing";
+  }
+};
+
 // Shares the temporary capture defaults between concurrent microphone players.
 class RemoteMicrophoneDefaults {
  public:

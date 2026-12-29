@@ -49,6 +49,40 @@ void main() {
   });
   tearDown(() => AppState.demoMode = false);
 
+  for (final (device, label) in [
+    ('MacBook Air', '远程唤醒'),
+    ('HOME-GAMING', '远程开机'),
+  ]) {
+    testWidgets('wake label follows $device in shortcuts and tools', (
+      tester,
+    ) async {
+      SharedPreferences.setMockInitialValues({
+        'device.tools.desktop': [DeviceTool.wake.name],
+      });
+      AppState.demoMode = true;
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      tester.view.physicalSize = const Size(1024, 700);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(const OpenRemoteApp());
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(device).first);
+      await tester.pumpAndSettle();
+      final bar = find.byType(ORActionBar);
+      expect(find.descendant(of: bar, matching: find.text(label)), findsOneWidget);
+      await tester.tap(
+        find.descendant(
+          of: bar,
+          matching: find.byIcon(ORDeviceCenterIcons.gridView),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final wake = find.byKey(const ValueKey(DeviceTool.wake));
+      expect(find.descendant(of: wake, matching: find.text(label)), findsOneWidget);
+    });
+  }
+
   testWidgets('phone checks an edited server before saving it', (tester) async {
     tester.view.physicalSize = const Size(390, 844);
     tester.view.devicePixelRatio = 1;

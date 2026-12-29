@@ -13,6 +13,7 @@ import 'package:openremote_ui/openremote_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../strings.dart';
+import 'session/color_support_dialog.dart';
 import 'session/remote_models.dart';
 import 'session/remote_stats_tracker.dart';
 import 'session/session_hint.dart';
@@ -24,15 +25,19 @@ Future<SharedPreferences> _freshPreferences() async {
   return prefs;
 }
 
-/// A saved "codec:way" choice; "auto" when unset.
+/// Persisted video codec and local software-decoding preferences configured
+/// dynamically from the session control menu.
 class VideoChoice {
   const VideoChoice._(this._key);
 
-  /// How this device encodes when it is controlled.
+  /// How this device encodes when it is controlled (defaults to "auto").
   static const encoder = VideoChoice._('host.videoEncoder');
 
-  /// What this device asks for, and how it decodes it, when controlling.
+  /// Legacy combined viewer decoder key retained for backward compatibility.
   static const decoder = VideoChoice._('viewer.videoDecoder');
+
+  static const _sessionCodecKey = 'viewer.sessionCodec';
+  static const _softwareDecodeKey = 'viewer.softwareDecode';
 
   final String _key;
 
@@ -47,13 +52,93 @@ class VideoChoice {
   Future<void> save(String choice) async =>
       (await SharedPreferences.getInstance()).setString(_key, choice);
 
+  /// Loads the remembered session codec preference (`auto`, `h265`, `h264`,
+  /// `av1`, or `codec:backend`). Falls back to legacy [decoder] codec if unset.
+  static Future<String> loadSessionCodec() async {
+    try {
+      final prefs = await _freshPreferences();
+      final saved = prefs.getString(_sessionCodecKey);
+      if (isVideoChoice(saved)) return saved!;
+      final legacy = prefs.getString(decoder._key);
+      if (isVideoChoice(legacy)) {
+        final (codec, _) = splitVideoChoice(legacy!);
+        return codec;
+      }
+    } catch (_) {}
+    return 'auto';
+  }
+
+  /// Remembers the user's chosen codec from the session control menu.
+  /// Ignores transient colour-mode toggles (`normal`, `h265-444`, `h265-hdr`).
+  static Future<void> saveSessionCodec(String preference) async {
+    if (!isVideoChoice(preference)) return;
+    await (await SharedPreferences.getInstance()).setString(
+      _sessionCodecKey,
+      preference,
+    );
+  }
+
+  /// Whether local software (CPU) decoding is supported on this platform
+  /// (Windows, macOS, and Android; iOS VideoToolbox has no CPU-only toggle).
+  static bool get supportsSoftwareDecode =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.windows ||
+          defaultTargetPlatform == TargetPlatform.macOS ||
+          defaultTargetPlatform == TargetPlatform.android);
+
   /// Decode on the CPU, for graphics drivers that garble the picture.
-  static Future<bool> softwareDecode() async =>
-      splitVideoChoice(await decoder.load()).$2 == 'software';
+  static Future<bool> softwareDecode() async {
+    try {
+      final prefs = await _freshPreferences();
+      final explicit = prefs.getBool(_softwareDecodeKey);
+      if (explicit != null) return explicit;
+      final legacy = prefs.getString(decoder._key);
+      if (isVideoChoice(legacy)) {
+        return splitVideoChoice(legacy!).$2 == 'software';
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  static Future<void> setSoftwareDecode(bool on) async {
+    await (await SharedPreferences.getInstance()).setBool(
+      _softwareDecodeKey,
+      on,
+    );
+  }
 }
 
-/// Requests the codec of [VideoChoice.decoder] once per connection. A remote device that
-/// lacks the codec stays on its automatic choice.
+/// Saved preferred GPU for Windows MttVDD virtual displays; "auto" when unset.
+abstract final class VirtualDisplayGpuChoice {
+  static const _key = 'host.virtualDisplayGpu';
+
+  static bool get supported =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
+
+  static Future<String> load() async {
+    try {
+      final saved = (await _freshPreferences()).getString(_key)?.trim();
+      if (saved != null && saved.isNotEmpty) return saved;
+    } catch (_) {}
+    return 'auto';
+  }
+
+  static Future<void> save(String gpu) async {
+    final normalized = gpu.trim().isEmpty ? 'auto' : gpu.trim();
+    await (await SharedPreferences.getInstance()).setString(_key, normalized);
+    await ORRemote.setVirtualDisplayGpu(normalized);
+  }
+
+  /// Syncs the saved GPU choice to Windows native at startup before any
+  /// incoming remote session creates a virtual display.
+  static Future<void> sync() async {
+    if (!supported) return;
+    await ORRemote.setVirtualDisplayGpu(await load());
+  }
+}
+
+/// Requests the remembered session codec once per connection. A remote device
+/// that lacks the codec stays on its automatic choice.
 class StartupVideoCodec {
   String? _wanted, _requested, _id;
   Timer? _retry;
@@ -61,8 +146,8 @@ class StartupVideoCodec {
 
   Future<void> load() async {
     cancel();
-    final (codec, _) = splitVideoChoice(await VideoChoice.decoder.load());
-    _wanted = codec == 'auto' ? null : codec;
+    final saved = await VideoChoice.loadSessionCodec();
+    _wanted = saved == 'auto' ? null : saved;
   }
 
   /// The codec to request now, or null when there is nothing to do yet.
@@ -77,12 +162,22 @@ class StartupVideoCodec {
     }
     _wanted = null;
     // A colour mode carries its own codec.
-    if (stats.usesColorStream ||
-        stats.codecPreference == wanted ||
-        !stats.canSelectCodec(wanted)) {
+    if (stats.usesColorStream || stats.codecPreference == wanted) {
       return null;
     }
-    return _requested = wanted;
+    if (stats.canSelectCodec(wanted)) {
+      return _requested = wanted;
+    }
+    // If a host-specific backend (e.g. `h265:amf`) was saved on another PC,
+    // gracefully fall back to the base codec (`h265`) when supported here.
+    final (baseCodec, backend) = splitVideoChoice(wanted);
+    if (backend != null &&
+        baseCodec != 'auto' &&
+        stats.codecPreference != baseCodec &&
+        stats.canSelectCodec(baseCodec)) {
+      return _requested = baseCodec;
+    }
+    return null;
   }
 
   void sent(String id) => _id = id;
@@ -118,8 +213,8 @@ class StartupVideoCodec {
 /// Tells the user when this device cannot decode the picture, or only can on
 /// the CPU, and offers H.264 for this connection.
 class DecodeNotice {
-  // Null until loaded: then nothing is known about what the user chose.
-  String? _choice;
+  String? _codecChoice;
+  bool? _software;
   bool _softwareShown = false;
   VoidCallback? _remove;
 
@@ -131,16 +226,19 @@ class DecodeNotice {
 
   Future<void> load() async {
     dismiss();
-    _choice = null;
+    _codecChoice = null;
+    _software = null;
     _softwareShown = false;
-    _choice = await VideoChoice.decoder.load();
+    _codecChoice = await VideoChoice.loadSessionCodec();
+    _software = await VideoChoice.softwareDecode();
   }
 
   /// Once per connection, unless the user asked for H.265 or for the CPU.
   void softwareH265(BuildContext context, RemoteStats stats, VoidCallback useH264) {
     final decoder = stats.decoder ?? '';
     if (_softwareShown ||
-        _choice != 'auto' ||
+        _codecChoice != 'auto' ||
+        _software == true ||
         !decoder.startsWith('H.265') ||
         !decoder.contains('CPU') ||
         stats.codecOptions.isEmpty ||
@@ -164,8 +262,7 @@ class DecodeNotice {
     final s = S.of(context);
     final offered = stats.codec != 'h264' && stats.codecOptions.containsKey('h264');
     final software =
-        (defaultTargetPlatform == TargetPlatform.windows || defaultTargetPlatform == TargetPlatform.macOS) &&
-        splitVideoChoice(_choice ?? 'auto').$2 != 'software';
+        VideoChoice.supportsSoftwareDecode && _software != true;
     _remove = showSessionHint(
       context,
       s.decodeFailed,
@@ -182,82 +279,106 @@ class DecodeNotice {
   }
 }
 
-/// How this device encodes when controlled and decodes when controlling, from
-/// what it was found to support.
+/// Settings section for local codec & display capability detection and
+/// host-level hardware video options (Windows multi-GPU virtual display GPU
+/// selection; live codec & decoding choices stay in the session control menu).
 class VideoSettings extends StatefulWidget {
   const VideoSettings({super.key});
+
+  @visibleForTesting
+  static void resetCacheForTest() {
+    _VideoSettingsState._vddGpus = (gpus: const [], recommended: null);
+  }
 
   @override
   State<VideoSettings> createState() => _VideoSettingsState();
 }
 
 class _VideoSettingsState extends State<VideoSettings> {
-  // Kept so that reopening the settings does not wait for the check again.
-  static ({List<String> encoders, List<String> decoders}) _found = (encoders: [], decoders: []);
-  String _encoder = 'auto', _decoder = 'auto';
+  static ({List<VirtualDisplayGpuInfo> gpus, String? recommended}) _vddGpus = (
+    gpus: const [],
+    recommended: null,
+  );
+  String _vddGpu = 'auto';
   bool _failed = false;
 
   @override
   void initState() {
     super.initState();
-    unawaited(_load());
-    unawaited(_detect());
+    if (VirtualDisplayGpuChoice.supported) {
+      unawaited(_load());
+      unawaited(_detect());
+    }
   }
 
   Future<void> _load() async {
-    final encoder = await VideoChoice.encoder.load();
-    final decoder = await VideoChoice.decoder.load();
+    final vddGpu = await VirtualDisplayGpuChoice.load();
     if (!mounted) return;
-    setState(() {
-      _encoder = encoder;
-      _decoder = decoder;
-    });
+    setState(() => _vddGpu = vddGpu);
   }
 
   Future<void> _detect() async {
     try {
-      _found = await ORRemote.videoCapabilities();
+      _vddGpus = await ORRemote.virtualDisplayGpus();
     } on PlatformException {
-      return;
+      // Keep previous GPU list.
     }
     if (mounted) setState(() {});
   }
 
-  Widget _row({
-    required String title,
-    required String subtitle,
-    required List<String> choices,
-    required String value,
-    required String Function(String, S) label,
-    required VideoChoice choice,
-  }) {
+  String _vddGpuMenuLabel(VirtualDisplayGpuInfo gpu, S s) {
+    final tag = gpu.discrete
+        ? s.virtualDisplayGpuDiscreteTag
+        : s.virtualDisplayGpuIntegratedTag;
+    return '${gpu.name}（$tag）';
+  }
+
+  Widget _vddGpuRow(BuildContext context) {
     final s = S.of(context);
+    final gpus = _vddGpus.gpus;
+    final recommended = _vddGpus.recommended;
+    final isAuto = _vddGpu == 'auto';
+    final online = isAuto ||
+        gpus.any((g) => g.name.toLowerCase() == _vddGpu.toLowerCase());
+    final fieldLabel = isAuto
+        ? videoEncoderLabel('auto', s)
+        : online
+        ? _vddGpu
+        : '$_vddGpu（${s.virtualDisplayGpuOffline}）';
+    final subtitle = isAuto && recommended != null
+        ? s.virtualDisplayGpuAutoHint(recommended)
+        : s.virtualDisplayGpuHint;
     return ORListRow(
-      title: title,
+      title: s.virtualDisplayGpu,
       subtitle: subtitle,
       trailing: Builder(
         builder: (anchor) => ORSelectField(
-          // The row has little room; the menu carries "recommended".
-          value: label(value, s),
+          value: fieldLabel,
           onTap: () async {
             final selected = await showOUPopover<String>(
               anchor,
               builder: (context) => ORMenuPanel(
-                width: 280,
+                width: 320,
                 entries: [
-                  for (final item in ['auto', ...choices])
+                  ORMenuItem(
+                    label: s.automaticRecommended,
+                    checked: isAuto,
+                    onTap: () => Navigator.pop(context, 'auto'),
+                  ),
+                  for (final gpu in gpus)
                     ORMenuItem(
-                      label: item == 'auto' ? s.automaticRecommended : label(item, s),
-                      checked: item == value,
-                      onTap: () => Navigator.pop(context, item),
+                      label: _vddGpuMenuLabel(gpu, s),
+                      checked: !isAuto &&
+                          gpu.name.toLowerCase() == _vddGpu.toLowerCase(),
+                      onTap: () => Navigator.pop(context, gpu.name),
                     ),
                 ],
               ),
             );
-            if (!mounted || selected == null || selected == value) return;
+            if (!mounted || selected == null || selected == _vddGpu) return;
             var failed = false;
             try {
-              await choice.save(selected);
+              await VirtualDisplayGpuChoice.save(selected);
             } catch (_) {
               failed = true;
             }
@@ -269,35 +390,46 @@ class _VideoSettingsState extends State<VideoSettings> {
     );
   }
 
+  bool get _isMobile =>
+      defaultTargetPlatform == TargetPlatform.iOS ||
+      defaultTargetPlatform == TargetPlatform.android;
+
+  Future<void> _openCapabilities(BuildContext context) async {
+    final sw = VideoChoice.supportsSoftwareDecode
+        ? await VideoChoice.softwareDecode()
+        : false;
+    if (!context.mounted) return;
+    if (_isMobile) {
+      await openLocalVideoCapabilitiesPage(context, softwareDecode: sw);
+    } else {
+      await showLocalVideoCapabilitiesDialog(context, softwareDecode: sw);
+    }
+  }
+
+  Widget _capabilitiesRow(BuildContext context) {
+    final s = S.of(context);
+    return ORListRow(
+      title: s.codecAndDisplayCapabilities,
+      subtitle: s.codecAndDisplayCapabilitiesHint,
+      showChevron: true,
+      onTap: () => unawaited(_openCapabilities(context)),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (kIsWeb) return const SizedBox.shrink();
     final s = S.of(context);
-    final (:encoders, :decoders) = _found;
-    if (encoders.isEmpty && decoders.isEmpty) return const SizedBox.shrink();
+    final showVddGpu =
+        VirtualDisplayGpuChoice.supported && _vddGpus.gpus.length >= 2;
     return Padding(
       padding: const EdgeInsets.only(top: ORSpace.lg),
       child: ORListGroup(
         header: s.videoGroup,
-        footer: _failed ? s.saveFailed : s.videoSettingsFooter,
+        footer: _failed ? s.saveFailed : null,
         children: [
-          if (encoders.isNotEmpty)
-            _row(
-              title: s.videoCodec,
-              subtitle: s.videoEncodingHint,
-              choices: encoders,
-              value: _encoder,
-              label: videoEncoderLabel,
-              choice: VideoChoice.encoder,
-            ),
-          if (decoders.isNotEmpty)
-            _row(
-              title: s.videoDecoding,
-              subtitle: s.videoDecodingHint,
-              choices: decoders,
-              value: _decoder,
-              label: videoDecoderLabel,
-              choice: VideoChoice.decoder,
-            ),
+          _capabilitiesRow(context),
+          if (showVddGpu) _vddGpuRow(context),
         ],
       ),
     );

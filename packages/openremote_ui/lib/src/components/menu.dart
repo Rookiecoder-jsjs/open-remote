@@ -706,23 +706,46 @@ class _OUCascadingMenuState extends State<ORCascadingMenu> {
 
 /// Compact live metrics drawn over the remote picture.
 class ORStatsOverlay extends StatelessWidget {
-  const ORStatsOverlay({super.key, required this.lines, this.since});
+  const ORStatsOverlay({
+    super.key,
+    required this.lines,
+    this.since,
+    this.lightBackground = false,
+  });
   final List<({String text, bool warning})> lines;
   final DateTime? since;
+  final bool lightBackground;
 
   @override
   Widget build(BuildContext context) {
-    final style = context.or.text.mono.copyWith(
-      color: const Color(0xFFF2F3F5),
+    final colors = context.or.colors;
+    final base = context.or.text.mono.copyWith(
       fontSize: 10,
-      fontWeight: FontWeight.w600,
       height: 1.2,
     );
-    final warning = style.copyWith(color: const Color(0xFFFF6369));
+    final style = base.copyWith(
+      color: lightBackground ? colors.statsTextOnLight : colors.statsText,
+      shadows: lightBackground
+          ? [
+              for (final offset in const [
+                Offset(-0.48, 0),
+                Offset(0.48, 0),
+                Offset(0, -0.48),
+                Offset(0, 0.48),
+              ])
+                Shadow(color: colors.statsShadowOnLight, offset: offset, blurRadius: 0.88),
+            ]
+          : [Shadow(color: colors.statsShadow, blurRadius: 1.4)],
+    );
+    final warning = base.copyWith(
+      color: colors.statsWarning,
+      fontWeight: FontWeight.w600,
+      shadows: [Shadow(color: colors.statsWarningShadow, blurRadius: 1.5)],
+    );
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
       decoration: BoxDecoration(
-        color: const Color(0xA60B0C0E),
+        color: colors.statsBackground,
         borderRadius: BorderRadius.circular(ORRadius.sm),
       ),
       child: Column(

@@ -707,7 +707,7 @@ class WindowRemoteViewer : public std::enable_shared_from_this<WindowRemoteViewe
     PictureOutput::Events events;
     events.texture = [surfaces, converted = entry.texture.converted](
         const DecodedPicture& picture, bool copy, std::function<void()> taken) {
-      if (!surfaces->Present(picture)) return false;
+      if (!surfaces->Present(picture, copy)) return false;
       converted(picture, copy, std::move(taken));
       return true;
     };

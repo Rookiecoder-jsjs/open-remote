@@ -237,8 +237,10 @@ final class MultiScreenViewer {
   private func forwardUnifiedInput(slot: Int, displayID: String, command: [String: Any]) {
     guard canControl else { return }
     var event = command
-    if let kind = command["kind"] as? String,
-       kind == "move" || kind == "click" || kind == "wheel" {
+    let kind = command["kind"] as? String ?? ""
+    let atPointer = command["atPointer"] as? Bool == true
+    if kind != "move-relative" && !atPointer &&
+       (kind == "move" || kind == "click" || kind == "wheel") {
       event["targetDisplay"] = displayID
       event["multiScreenEpoch"] = epoch
     }

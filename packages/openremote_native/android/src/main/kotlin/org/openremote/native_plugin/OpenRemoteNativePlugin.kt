@@ -30,6 +30,7 @@ class OpenRemoteNativePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, A
     private var channel: MethodChannel? = null
     private var remote: RemoteChannel? = null
     private var activityManager: ActivityManager? = null
+    private val blurBackdrop = RemoteBlurBackdrop()
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         MainThreadWatchdog.start(binding.applicationContext)
@@ -74,8 +75,17 @@ class OpenRemoteNativePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, A
                 }
             })
         }
-        remote = RemoteChannel(binding.binaryMessenger, binding.textureRegistry, binding.applicationContext.filesDir, binding.applicationContext)
-            .also { binding.platformViewRegistry.registerViewFactory("openremote_native/hdr", it.hdrFactory()) }
+        remote = RemoteChannel(
+            binding.binaryMessenger,
+            binding.textureRegistry,
+            binding.applicationContext.filesDir,
+            binding.applicationContext,
+            onRefreshRateNeeded = { if (requestedHz > 0f) applyRefreshRate() },
+            displayHzProvider = ::currentDisplayHz,
+        ).also {
+            binding.platformViewRegistry.registerViewFactory("openremote_native/hdr", it.hdrFactory())
+            binding.platformViewRegistry.registerViewFactory("openremote_native/mobile-video", it.videoFactory())
+        }
     }
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -145,12 +155,20 @@ class OpenRemoteNativePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, A
                     ?.filter { it.physicalWidth == current?.physicalWidth && it.physicalHeight == current?.physicalHeight }
                     ?.maxOfOrNull { it.refreshRate } ?: 0f).toDouble())
             }
+            "supportsNativeBlur" -> result.success(blurBackdrop.isSupported())
+            "setBlurPanels" -> {
+                val panels = (call.arguments as? List<*> ?: emptyList<Any?>())
+                    .filterIsInstance<Map<*, *>>()
+                blurBackdrop.setPanels(panels)
+                result.success(null)
+            }
             else -> result.notImplemented()
         }
     }
 
     /** Rate wanted by `preferRefreshRate` (0: the system's choice). */
     private var requestedHz = 0f
+    private var lastLoggedRefreshRequest: Triple<Float, Float, Int>? = null
 
     /**
      * Asks for the display mode with the highest rate ≤ [requestedHz] at the
@@ -159,7 +177,6 @@ class OpenRemoteNativePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, A
      * window itself asks for a mode (docs: coloros-60hz research).
      */
     private fun applyRefreshRate(): Float {
-        // strategy: S8
         val hz = requestedHz
         val window = activity?.window
         val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) activity?.display else null
@@ -176,6 +193,7 @@ class OpenRemoteNativePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, A
             attrs.preferredRefreshRate = rate
             window.attributes = attrs
         }
+        blurBackdrop.setRefreshRate(modeId, rate)
         // The mode alone is not enough where the system picks the rate from
         // what layers draw (OPPO ADFR): vote on Flutter's SurfaceView layers too.
         fun visit(view: android.view.View) {
@@ -197,7 +215,32 @@ class OpenRemoteNativePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, A
             if (view is android.view.ViewGroup) for (i in 0 until view.childCount) visit(view.getChildAt(i))
         }
         visit(window.decorView)
+        val record = Triple(hz, rate, modeId)
+        if (record != lastLoggedRefreshRequest) {
+            lastLoggedRefreshRequest = record
+            android.util.Log.i(
+                "OpenRemote",
+                String.format(
+                    java.util.Locale.US,
+                    "refresh-rate request=%.1f applied=%.1f modeId=%d current=%.1f",
+                    hz,
+                    rate,
+                    modeId,
+                    current.refreshRate,
+                ),
+            )
+        }
         return rate
+    }
+
+    @Suppress("DEPRECATION")
+    private fun currentDisplayHz(): Double {
+        val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            activity?.display
+        } else {
+            activity?.windowManager?.defaultDisplay
+        }
+        return display?.refreshRate?.toDouble() ?: 0.0
     }
 
     /** A recreated activity has a new window (and new surfaces): ask again once they exist. */
@@ -222,10 +265,28 @@ class OpenRemoteNativePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, A
         }
     }
 
-    override fun onAttachedToActivity(binding: ActivityPluginBinding) { activity = binding.activity; reapplyRefreshRate() }
-    override fun onDetachedFromActivityForConfigChanges() { activity = null }
-    override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) { activity = binding.activity; reapplyRefreshRate() }
-    override fun onDetachedFromActivity() { activity = null }
+    override fun onAttachedToActivity(binding: ActivityPluginBinding) {
+        activity = binding.activity
+        remote?.setActivity(binding.activity)
+        blurBackdrop.setActivity(binding.activity)
+        reapplyRefreshRate()
+    }
+    override fun onDetachedFromActivityForConfigChanges() {
+        activity = null
+        remote?.setActivity(null)
+        blurBackdrop.setActivity(null)
+    }
+    override fun onReattachedToActivityForConfigChanges(binding: ActivityPluginBinding) {
+        activity = binding.activity
+        remote?.setActivity(binding.activity)
+        blurBackdrop.setActivity(binding.activity)
+        reapplyRefreshRate()
+    }
+    override fun onDetachedFromActivity() {
+        activity = null
+        remote?.setActivity(null)
+        blurBackdrop.setActivity(null)
+    }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         stopNetwork?.invoke()
@@ -233,6 +294,7 @@ class OpenRemoteNativePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, A
         networkChannel?.setStreamHandler(null)
         networkChannel = null
         activityManager = null
+        blurBackdrop.setActivity(null)
         remote?.dispose()
         remote = null
         channel?.setMethodCallHandler(null)

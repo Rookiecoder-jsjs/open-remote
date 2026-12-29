@@ -605,9 +605,14 @@ void main() {
         await openSubPanel(s.more);
         expectRowEnabled(find.text(s.fileTransfer));
         await tester.tap(find.text(s.fileTransfer));
-        await tester.pump();
+        await tester.pumpAndSettle();
         expect(filesCalls, 1);
-        await backToControls();
+        expect(
+          find.byKey(const ValueKey('session-panel-more')).hitTestable(),
+          findsNothing,
+        );
+        await tester.tap(dockLabel(s.operations));
+        await tester.pumpAndSettle();
 
         await openSubPanel(s.systemActions);
         expectRowEnabled(find.text(s.lockDesktop));

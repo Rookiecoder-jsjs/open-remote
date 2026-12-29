@@ -79,6 +79,28 @@ class ORThemeAccess {
   ORTextStyles get text => Theme.of(_context).extension<ORTextStyles>()!;
   ORMetrics get metrics => ORMetrics.of(_context);
   ORPlatformProfile get platform => ORPlatformScope.of(_context);
+
+  /// Background for the main content pane on desktop.
+  ///
+  /// Only Windows 11 with Mica active returns a translucent layer over the
+  /// backdrop. Dark mode keeps the tint light so Mica stays visible; light
+  /// mode uses a translucent surface so the pane stays brighter than the
+  /// Mica sidebar and white cards keep their hierarchy. macOS
+  /// vibrancy/Liquid Glass, Linux and non-Mica Windows keep the opaque
+  /// [ORColors.surface].
+  Color get contentSurface {
+    if (!platform.micaBackdrop) return colors.surface;
+    return colors.isDark
+        ? colors.background.withValues(alpha: 0.25)
+        : colors.surface.withValues(alpha: 0.50);
+  }
+
+  /// Background painted by a desktop page inside [ORAdaptiveScaffold].
+  ///
+  /// On Windows 11 Mica the scaffold already paints [contentSurface], so the
+  /// page stays clear to avoid stacking another tint layer.
+  Color get pageBackground =>
+      platform.micaBackdrop ? Colors.transparent : colors.surface;
 }
 
 /// User-facing appearance settings. Persist it however the app likes; the

@@ -19,7 +19,6 @@ import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
-import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import io.flutter.plugin.common.MethodCall
@@ -40,51 +39,17 @@ class Downloads(private val activity: Activity) : MethodChannel.MethodCallHandle
         private const val TREE = "tree"
         private const val FOLDER = "OpenRemote"
         private const val EXTERNAL_STORAGE_AUTHORITY = "com.android.externalstorage.documents"
-        private const val SAVE_STREAM_DIAGNOSTICS = 6166
     }
 
     private val prefs get() = activity.getSharedPreferences(PREFS, Activity.MODE_PRIVATE)
     private var pickResult: MethodChannel.Result? = null
     private var permissionResult: MethodChannel.Result? = null
-    private data class DiagnosticsExport(val name: String, val bytes: ByteArray, val result: MethodChannel.Result)
-    private var diagnosticsExport: DiagnosticsExport? = null
     private val transfers get() = File(activity.filesDir, "Transfers").canonicalFile
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         val location = call.argument<String>("location")
         val name = call.argument<String>("name") ?: location?.substringAfterLast('/') ?: "file"
         when (call.method) {
-            "saveStreamDiagnostics" -> {
-                val bytes = call.argument<ByteArray>("bytes")
-                if (bytes == null || bytes.size !in 1..524_288 ||
-                    !name.matches(Regex("openremote-stream-stall-[0-9]+\\.json"))) {
-                    return result.error("invalid_report", null, null)
-                }
-                // Save straight to Download/OpenRemote (or the folder picked for
-                // downloads); only old Android without a picked folder still asks.
-                if (Build.VERSION.SDK_INT >= 29 || treeUri() != null) {
-                    return background(result) {
-                        transfers.mkdirs()
-                        val file = File(transfers, name)
-                        file.writeBytes(bytes)
-                        try { publish(file, "", name) } finally { file.delete() }
-                        // Show a readable folder, not a content:// URI.
-                        (treeUri()?.let(::treeName) ?: "${Environment.DIRECTORY_DOWNLOADS}/$FOLDER") + "/" + name
-                    }
-                }
-                if (diagnosticsExport != null) return result.error("busy", null, null)
-                diagnosticsExport = DiagnosticsExport(name, bytes, result)
-                try {
-                    activity.startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        type = "application/json"
-                        putExtra(Intent.EXTRA_TITLE, name)
-                    }, SAVE_STREAM_DIAGNOSTICS)
-                } catch (_: ActivityNotFoundException) {
-                    diagnosticsExport = null
-                    result.error("picker_unavailable", null, null)
-                }
-            }
             "requestStorage" -> requestStorage(result)
             "publish" -> {
                 val path = call.argument<String>("path")
@@ -145,31 +110,6 @@ class Downloads(private val activity: Activity) : MethodChannel.MethodCallHandle
     }
 
     fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
-        if (requestCode == SAVE_STREAM_DIAGNOSTICS) {
-            val export = diagnosticsExport ?: return true
-            diagnosticsExport = null
-            val uri = data?.data?.takeIf { resultCode == Activity.RESULT_OK }
-            if (uri == null) {
-                export.result.success(null)
-            } else {
-                background(export.result) {
-                    val resolver = activity.contentResolver
-                    try {
-                        val output = resolver.openOutputStream(uri, "wt") ?: throw java.io.IOException("open failed")
-                        output.use { it.write(export.bytes) }
-                    } catch (error: Exception) {
-                        runCatching { DocumentsContract.deleteDocument(resolver, uri) }
-                        throw error
-                    }
-                    runCatching {
-                        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                            if (it.moveToFirst()) it.getString(0) else null
-                        }
-                    }.getOrNull() ?: export.name
-                }
-            }
-            return true
-        }
         if (requestCode != PICK_FOLDER) return false
         val result = pickResult ?: return true
         pickResult = null

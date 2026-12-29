@@ -37,19 +37,29 @@ type Session struct {
 	once   sync.Once
 }
 
+func parseMobileCodecSpec(spec string) (codecs, soft []string) {
+	mainPart, softPart, hasSoft := strings.Cut(spec, ";soft=")
+	codecs = hostio.ParseCodecs(mainPart)
+	if hasSoft && strings.TrimSpace(softPart) != "" {
+		soft = hostio.ParseCodecs(softPart)
+	}
+	return codecs, soft
+}
+
 // Start launches a viewer session in the background. Commands are fed via Send;
 // media and JSON events are delivered through onFrame.
 func Start(origin, codecsArg string, onFrame FrameFunc) *Session {
 	ctx, cancel := context.WithCancel(context.Background())
 	in := newLineReader(256)
 	out := &frameWriter{onFrame: onFrame}
-	codecs := hostio.ParseCodecs(codecsArg)
+	codecs, soft := parseMobileCodecSpec(codecsArg)
 	s := &Session{cancel: cancel, input: in}
 	go func() {
 		defer func() {
 			in.close()
 			out.finish()
 		}()
+		viewer.SoftwareCodecs = soft
 		_ = viewer.RunWithCodecs(ctx, origin, isLocalOrigin(origin), codecs, in, out)
 	}()
 	return s

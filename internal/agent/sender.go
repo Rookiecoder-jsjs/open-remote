@@ -85,7 +85,7 @@ func (s *hostSession) updateSender(now time.Time) {
 	// updatePath owns the selected route, including temporary unknown
 	// ICE samples and an explicitly forced relay.
 	measured.setCeiling(ceiling, s.pathName == "direct")
-	if s.windowRemote.mainPaused {
+	if s.mainVideoPaused() {
 		return
 	}
 	path := measured.senderPathVideoBudget()
@@ -107,18 +107,19 @@ func (s *hostSession) updateSender(now time.Time) {
 }
 
 func (s *hostSession) requestSenderKey(now time.Time, needed bool) {
-	if !needed || s.captureFlow.paused || s.windowRemote.mainPaused || s.pendingVideo != nil {
+	if !needed || s.captureFlow.paused || s.mainVideoPaused() || s.pendingVideo != nil {
 		return
 	}
-	if p := boundedSender(s.activePeer.Load()); p != nil && !p.allowKey(now) {
+	p := boundedSender(s.activePeer.Load())
+	if p != nil && !p.allowKey(now) {
 		return
 	}
-	s.events.send(Event{Kind: "keyframe"})
+	s.events.send(p.keyframeEvent())
 }
 
 func (s *hostSession) requestSenderFormat(format senderFormat) {
 	s.automaticSequence++
 	request := hostio.QualityMessage{Kind: "set-video", ID: fmt.Sprintf("v%x_%x", s.automaticNonce, s.automaticSequence),
-		LimitWidth: format.width, LimitHeight: format.height, FPS: format.fps}
+		LimitWidth: format.width, LimitHeight: format.height, FPS: format.fps, NativePixels: s.videoState.NativePixels && s.videoState.LimitWidth == format.width && s.videoState.LimitHeight == format.height}
 	s.startVideoFormat(request, true)
 }

@@ -96,6 +96,7 @@ extension _VirtualKeysEditor on _PhoneSessionPageState {
       _vkMenuOpen = false;
       _vkEditor = _VKEditor(layout, isNew: isNew);
     });
+    _syncMobileInputState();
   }
 
   void _vkChange(void Function(_VKEditor editor) change) {
@@ -294,16 +295,26 @@ extension _VirtualKeysEditor on _PhoneSessionPageState {
   }
 
   /// Everything the editor draws over the stage.
-  List<Widget> _vkEditorLayer(BuildContext context, Rect area) {
+  List<Widget> _vkEditorLayer(
+    BuildContext context,
+    Rect area, {
+    EdgeInsets barInset = EdgeInsets.zero,
+  }) {
     final editor = _vkEditor!;
     final s = S.of(context);
     final pad = MediaQuery.paddingOf(context);
+    final barLeft = math.max(barInset.left, area.left) + ORSpace.sm;
+    final barRight =
+        (barInset == EdgeInsets.zero
+            ? math.max(0.0, MediaQuery.sizeOf(context).width - area.right)
+            : barInset.right) +
+        ORSpace.sm;
     if (editor.trying) {
       return [
         Positioned(
-          top: pad.top + ORSpace.sm,
-          left: 0,
-          right: 0,
+          top: math.max(pad.top, barInset.top) + ORSpace.sm,
+          left: barLeft,
+          right: barRight,
           child: Center(
             child: _VKBar(
               children: [
@@ -338,7 +349,9 @@ extension _VirtualKeysEditor on _PhoneSessionPageState {
     final barHeight = 44.0;
     // Narrow (portrait) screens get icon buttons in the top bar.
     final compact = area.width < 560;
-    final top = pad.top + ORSpace.xs;
+    final top =
+        math.max(pad.top, barInset.top) +
+        (_landscapeNow ? ORSpace.sm : ORSpace.xs);
     final panelTop = top + barHeight + ORSpace.xs;
     final sheetHeight = math.min(
       340.0,
@@ -550,11 +563,8 @@ extension _VirtualKeysEditor on _PhoneSessionPageState {
     children.add(
       Positioned(
         top: top,
-        left: area.left + ORSpace.sm,
-        right: math.max(
-          ORSpace.sm,
-          MediaQuery.sizeOf(context).width - area.right + ORSpace.sm,
-        ),
+        left: barLeft,
+        right: barRight,
         child: _Reveal(
           offset: const Offset(0, -0.8),
           child: _VKBar(
@@ -737,12 +747,10 @@ extension _VirtualKeysEditor on _PhoneSessionPageState {
     children.add(
       Positioned(
         top: !compact || onTop ? panelTop : null,
-        bottom: compact && onTop ? null : ORSpace.sm,
+        bottom: compact && onTop ? null : math.max(ORSpace.sm, pad.bottom),
         height: compact ? sheetHeight : null,
-        left: compact || onLeft ? area.left + ORSpace.sm : null,
-        right: !compact && onLeft
-            ? null
-            : MediaQuery.sizeOf(context).width - area.right + ORSpace.sm,
+        left: compact || onLeft ? barLeft : null,
+        right: !compact && onLeft ? null : barRight,
         width: compact ? null : panelWidth,
         child: _switcher(
           from: compact

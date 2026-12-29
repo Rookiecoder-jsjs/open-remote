@@ -118,6 +118,7 @@ class ViewerSession : public std::enable_shared_from_this<ViewerSession> {
   bool ended_ = false;
   bool retain_picture_ = false;
   bool waiting_for_release_ = false;
+  bool native_ready_logged_ = false;
 };
 
 }  // namespace openremote_native

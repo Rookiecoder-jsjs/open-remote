@@ -142,6 +142,7 @@ class _SessionPreviewPageState extends State<SessionPreviewPage>
         _coordinator.toggleViewMode();
       case LocalShortcut.fullScreen:
         unawaited(OpenRemoteNative.toggleFullScreen());
+      case LocalShortcut.togglePointerLock:
       case LocalShortcut.miniWindow:
       case LocalShortcut.toolbar:
       case LocalShortcut.annotate:
@@ -382,7 +383,9 @@ class _SessionPreviewPageState extends State<SessionPreviewPage>
       launcher: widget.launcher,
       connecting: widget.connecting,
       foreground: () =>
+          mounted &&
           widget.connection.enabled &&
+          (ModalRoute.of(context)?.isCurrent ?? true) &&
           (WidgetsBinding.instance.lifecycleState ?? AppLifecycleState.resumed) ==
               AppLifecycleState.resumed,
       onDisplayNotice: (message, retry) {
@@ -424,6 +427,8 @@ class _SessionPreviewPageState extends State<SessionPreviewPage>
     _coordinator.onSetBitrate = (bps) => _remoteKey.currentState?.setBitrate(bps);
     _coordinator.onSetVideoCodec = (codec) =>
         _remoteKey.currentState?.setVideoCodec(codec);
+    _coordinator.onSetSoftwareDecode = (on) =>
+        _remoteKey.currentState?.setSoftwareDecode(on);
     _coordinator.onSetDisplayMode = (mode) =>
         _remoteKey.currentState?.setDisplayMode(mode);
     _coordinator.onAddVirtualDisplay = () {
@@ -605,7 +610,7 @@ class _SessionPreviewPageState extends State<SessionPreviewPage>
       reason: failure?.reason,
       label: failure?.title ?? switch (_coordinator.phase) {
         RemotePhase.preparingVideo => s.preparingRemoteVideo,
-        RemotePhase.waiting when _coordinator.remote?.isAssist == true =>
+        RemotePhase.waiting when _coordinator.remote?.expectsAssistPrompt == true =>
           s.waitingApproval,
         _ =>
           widget.connection.generation > 0
@@ -620,12 +625,6 @@ class _SessionPreviewPageState extends State<SessionPreviewPage>
   Widget _failureActions(BuildContext context) {
     final s = S.of(context);
     final problem = _coordinator.assistProblem;
-    final rawProblem = _coordinator.problem;
-    final detail =
-        _remoteKey.currentState?.recoveryDetail ??
-        (rawProblem != null && connectionText(s, rawProblem) != rawProblem
-            ? rawProblem
-            : null);
     final close = ORButton(
       label: s.close,
       size: ORButtonSize.small,
@@ -639,14 +638,7 @@ class _SessionPreviewPageState extends State<SessionPreviewPage>
       runSpacing: ORSpace.sm,
       children: [
         close,
-        if (detail != null)
-          ORButton(
-            label: s.connectionDetail,
-            size: ORButtonSize.small,
-            variant: ORButtonVariant.secondary,
-            onPressed: () => showConnectionDetail(context, detail),
-          ),
-        if (!signInExpired(rawProblem)) ORButton(
+        if (!signInExpired(_coordinator.problem)) ORButton(
           label: problem == null ? s.remoteDisplayReconnect : s.connectWithCode,
           size: ORButtonSize.small,
           onPressed: problem == null
@@ -778,6 +770,15 @@ class _SessionPreviewPageState extends State<SessionPreviewPage>
             ),
             onAssistCodeError: (problem) => unawaited(_retryAssistCode(problem)),
             localCursor: _coordinator.localCursor,
+            onLocalCursorChanged: _coordinator.setLocalCursor,
+            nativeTouch: _coordinator.nativeTouch,
+            onNativeTouchChanged: _coordinator.setNativeTouch,
+            onHostNativeTouchChanged: _coordinator.setHostNativeTouch,
+            pointerLockBlocked:
+                _menuOpen ||
+                _menuMounted ||
+                cover != null ||
+                notice?.coversPicture == true,
             actualSize: _coordinator.actualSize,
             muted: !_coordinator.playSound,
             preferredBitrate: _coordinator.preferredBitrate,

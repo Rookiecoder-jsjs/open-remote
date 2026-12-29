@@ -13,7 +13,7 @@ namespace openremote_native {
 // A new helper command must explicitly opt in to view-only sessions.
 constexpr bool AllowsDeskCommand(bool control, std::string_view kind) {
   return control || kind == "start" || kind == "stop" || kind == "capture-drain" ||
-         kind == "switch-display" || kind == "keyframe" || kind == "video-pause" ||
+         kind == "stream-probe" || kind == "switch-display" || kind == "keyframe" || kind == "video-pause" ||
          kind == "video-resume" || kind == "video-cadence" || kind == "bitrate" ||
          kind == "cursor" || kind == "multiscreen-start" || kind == "multiscreen-stop" ||
          kind == "multiscreen-cursor" || kind == "multiscreen-rate" ||
@@ -27,6 +27,7 @@ constexpr bool AllowsLiveDeskCommand(bool active, bool control, bool unlock, std
   return AllowsDeskCommand(control, kind) && (kind != "unlock-request" || unlock);
 }
 
+static_assert(AllowsDeskCommand(false, "stream-probe") && !AllowsLiveDeskCommand(false, true, true, "stream-probe"));
 static_assert(AllowsDeskCommand(false, "start") && AllowsDeskCommand(true, "input"));
 static_assert(!AllowsDeskCommand(false, "input") && !AllowsDeskCommand(false, "unlock-request"));
 static_assert(!AllowsDeskCommand(false, "window-resize") && !AllowsDeskCommand(false, "window-focus"));

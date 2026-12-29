@@ -21,6 +21,79 @@ void main() {
     expect(ORPlatformProfile.forHost(ORHost.macos26).withNativeBackdrop(false).titleBarInset, 0);
   });
 
+  test('Mica content layer is limited to Windows 11 with a native backdrop', () {
+    expect(ORPlatformProfile.forHost(ORHost.windows11).micaBackdrop, isFalse);
+    expect(
+      ORPlatformProfile.forHost(ORHost.windows11).withNativeBackdrop(true).micaBackdrop,
+      isTrue,
+    );
+    for (final host in [
+      ORHost.macos26,
+      ORHost.macos15,
+      ORHost.ios26,
+      ORHost.ios,
+      ORHost.android,
+      ORHost.web,
+      ORHost.other,
+    ]) {
+      expect(
+        ORPlatformProfile.forHost(host).withNativeBackdrop(true).micaBackdrop,
+        isFalse,
+        reason: '$host',
+      );
+    }
+  });
+
+  testWidgets('content surface is translucent only over Windows Mica', (tester) async {
+    Future<(Color, Color)> read(ORPlatformProfile profile, Brightness brightness) async {
+      late Color content, page;
+      await tester.pumpWidget(
+        Theme(
+          data: ORTheme.build(brightness: brightness),
+          child: ORPlatformScope(
+            profile: profile,
+            child: Builder(
+              builder: (context) {
+                content = context.or.contentSurface;
+                page = context.or.pageBackground;
+                return const SizedBox();
+              },
+            ),
+          ),
+        ),
+      );
+      return (content, page);
+    }
+
+    final mica = ORPlatformProfile.forHost(ORHost.windows11).withNativeBackdrop(true);
+    for (final brightness in Brightness.values) {
+      final colors = brightness == Brightness.dark
+          ? ORColors.dark(ORAccent.blue)
+          : ORColors.light(ORAccent.blue);
+      final (content, page) = await read(mica, brightness);
+      final expected = brightness == Brightness.dark
+          ? colors.background.withValues(alpha: 0.25)
+          : colors.surface.withValues(alpha: 0.50);
+      expect(content, expected, reason: '$brightness');
+      expect(content.a, greaterThan(0), reason: '$brightness');
+      expect(content.a, lessThan(1), reason: '$brightness');
+      expect(page, Colors.transparent, reason: '$brightness');
+    }
+
+    final darkSurface = ORColors.dark(ORAccent.blue).surface;
+    for (final profile in [
+      ORPlatformProfile.forHost(ORHost.windows11),
+      ORPlatformProfile.forHost(ORHost.macos26).withNativeBackdrop(true),
+      ORPlatformProfile.forHost(ORHost.macos15).withNativeBackdrop(true),
+      ORPlatformProfile.forHost(ORHost.android),
+      ORPlatformProfile.forHost(ORHost.other).withNativeBackdrop(true),
+    ]) {
+      final (content, page) = await read(profile, Brightness.dark);
+      expect(content, darkSurface, reason: '${profile.host}');
+      expect(page, darkSurface, reason: '${profile.host}');
+    }
+  });
+
   testWidgets('glass skips the Flutter blur when the host draws the material', (tester) async {
     Future<void> pump(ORPlatformProfile p) => tester.pumpWidget(MaterialApp(
           theme: ORTheme.build(brightness: Brightness.light),

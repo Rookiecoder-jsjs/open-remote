@@ -70,6 +70,34 @@ struct DecodeFailureWatch {
   }
 }
 
+// Arm only on the serial decode queue, immediately before an in-band
+// marked sync picture. The texture/Metal callback runs on the main queue.
+final class NativeStreamTrial {
+  let id: String
+  private let width: Int
+  private let height: Int
+  private var reported = false
+
+  init?(_ event: [String: Any]) {
+    guard let id = event["id"] as? String,
+          let w = event["width"] as? Int, let h = event["height"] as? Int else { return nil }
+    self.id = id
+    width = w
+    height = h
+  }
+
+  func presentation(_ image: CVPixelBuffer, decoder: VideoDecoder,
+                    send: @escaping ([String: Any]) -> Void) -> (() -> Void)? {
+    guard decoder.hevc && decoder.usingHardware,
+          CVPixelBufferGetWidth(image) == width, CVPixelBufferGetHeight(image) == height else { return nil }
+    return { [self] in
+      if reported { return }
+      reported = true
+      send(["kind": "video-presented", "id": id, "width": width, "height": height])
+    }
+  }
+}
+
 /// Decodes H.264 or H.265 Annex B access units into pixel buffers. The
 /// codec is read from the stream: H.265 keyframes carry a VPS. Call
 /// `decode` serially.
@@ -108,19 +136,49 @@ final class VideoDecoder {
     self.unavailable = unavailable
   }
 
+  struct ColorCapDiag {
+    let supported: Bool
+    let reason: String
+    let detail: String
+  }
+
   /// Probe the actual profile and output format, not generic HEVC support.
+  static func probeColor(_ codec: String) -> ColorCapDiag {
+    if #available(macOS 10.9, iOS 17, *) {
+      // Parameter sets from small 8-bit 4:4:4 and PQ Main 10 test pictures.
+      let encoded = codec == "h265-444"
+        ? ["QAEMAf//BAgAAAMAnggAAAMAAD+6AkA=", "QgEBBAgAAAMAnggAAAMAAD+QAKBALj4nLdJSYXgLQEAAAAMAQAAAB4I=", "RAHAcDBgESA="]
+        : ["QAEMAf//AiAAAAMAsAAAAwAAAwBaFwJA", "QgEBAiAAAAMAsAAAAwAAAwBaoAoIDB87YgXuRZFL/y5/E/qahIgEgEA=", "RAHAcvBTJA=="]
+      let probe = VideoDecoder(colorCodec: codec, onImage: { _ in })
+      probe.hevc = true
+      probe.videoParameters = Data(base64Encoded: encoded[0])
+      probe.sequenceParameters = Data(base64Encoded: encoded[1])
+      probe.pictureParameters = Data(base64Encoded: encoded[2])
+      probe.configure()
+      if probe.decoder != nil {
+        return ColorCapDiag(
+          supported: true,
+          reason: "ok",
+          detail: codec == "h265-hdr" ? "VideoToolbox HEVC Main 10 (HW)" : "VideoToolbox HEVC 4:4:4 (HW)"
+        )
+      }
+      return ColorCapDiag(
+        supported: false,
+        reason: "hw_decode_unsupported",
+        detail: codec == "h265-hdr"
+          ? "VideoToolbox rejected hardware HEVC Main 10 PQ session"
+          : "VideoToolbox rejected hardware HEVC 4:4:4 session"
+      )
+    }
+    return ColorCapDiag(
+      supported: false,
+      reason: "os_too_old",
+      detail: "iOS 17+ required for strict hardware decode verification"
+    )
+  }
+
   static func supportsColor(_ codec: String) -> Bool {
-    // Parameter sets from small 8-bit 4:4:4 and PQ Main 10 test pictures.
-    let encoded = codec == "h265-444"
-      ? ["QAEMAf//BAgAAAMAnggAAAMAAD+6AkA=", "QgEBBAgAAAMAnggAAAMAAD+QAKBALj4nLdJSYXgLQEAAAAMAQAAAB4I=", "RAHAcDBgESA="]
-      : ["QAEMAf//AiAAAAMAsAAAAwAAAwBaFwJA", "QgEBAiAAAAMAsAAAAwAAAwBaoAoIDB87YgXuRZFL/y5/E/qahIgEgEA=", "RAHAcvBTJA=="]
-    let probe = VideoDecoder(colorCodec: codec, onImage: { _ in })
-    probe.hevc = true
-    probe.videoParameters = Data(base64Encoded: encoded[0])
-    probe.sequenceParameters = Data(base64Encoded: encoded[1])
-    probe.pictureParameters = Data(base64Encoded: encoded[2])
-    probe.configure()
-    return probe.decoder != nil
+    probeColor(codec).supported
   }
 
   func decode(_ accessUnit: Data, onFrame: ((CVPixelBuffer) -> Void)? = nil, onDecoded: (() -> Void)? = nil,
@@ -310,7 +368,6 @@ final class VideoDecoder {
       VTDecompressionSessionInvalidate(session)
       return
     }
-    // strategy: D1
     VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
     usingHardware = isHW
     format = description

@@ -41,7 +41,9 @@ func (s *hostSession) sendCodecStateWithCode(kind, id, reason, code string) {
 		codec = change.previous
 	}
 	s.sendQuality(hostio.QualityMessage{Kind: kind, ID: id, Error: reason, ErrorCode: code, Codec: codec,
-		Preference: s.codecPreference, PreferredBackend: s.backendPreference, Codecs: s.codecOptions, Encoder: s.videoState.Encoder, Capture: s.videoState.Capture})
+		Preference: s.codecPreference, PreferredBackend: s.backendPreference, Codecs: s.codecOptions,
+		Encoder: s.videoState.Encoder, Capture: s.videoState.Capture,
+		ColorDiagnostics: hostio.SanitizeColorDiagnostics(s.videoState.ColorDiagnostics)})
 }
 
 func (s *hostSession) sendCodecState(kind, id, reason string) {
@@ -91,6 +93,10 @@ func (s *hostSession) handleCodecRequest(request hostio.QualityMessage) {
 		}
 		return
 	}
+	if s.videoState.NativePixels {
+		s.sendCodecState("codec-error", request.ID, "请先切回自动或 4K 再更换编码器")
+		return
+	}
 	if !s.connected || !s.videoFormatReady || s.pendingVideo != nil || s.displayPending != nil ||
 		s.pending != nil && !s.pendingAutomatic || len(s.codecOptions) == 0 {
 		s.sendCodecStateWithCode("codec-error", request.ID, "视频设置不可用或另一项切换正在进行", hostio.ErrQualityBusy)
@@ -127,7 +133,7 @@ func (s *hostSession) handleCodecRequest(request hostio.QualityMessage) {
 	s.pendingVideo = &request
 	s.codecChange = &videoCodecChange{request: request, target: target, previous: s.videoCodec, previousBackend: s.videoBackend}
 	s.inputState.generation.Add(1)
-	if s.windowRemote.mainPaused {
+	if s.mainVideoPaused() {
 		s.events.send(Event{Kind: "video-resume"})
 	}
 	s.beginCodecTrial()
@@ -317,8 +323,9 @@ func (s *hostSession) finishCodecChange(kind, reason string) {
 		s.color.reset()
 	}
 	s.sendCodecState(kind, id, reason)
+	s.offerStreamModes()
 	s.events.send(Event{Kind: "video-codec-active"})
-	if s.windowRemote.mainPaused {
+	if s.mainVideoPaused() {
 		s.events.send(Event{Kind: "video-pause"})
 	} else {
 		s.events.send(Event{Kind: "keyframe"})

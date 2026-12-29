@@ -81,5 +81,6 @@ class PresenceConnection {
 PresenceConnection? openPresence(Uri origin, String token, Map<String, Object> device,
         bool Function(String host) isPrivateHost, ProxySettings proxy, void Function(bool online)? onState, void Function()? onDevicesChanged, void Function(String requestId)? onListApps,
         void Function(Object? tool)? onDeviceTool, void Function(Object? invite)? onDisplayInvite, bool displayReady,
-        Future<Map<String, Object>> Function()? refreshDevice, [void Function(Object?)? onDeviceUpdate, void Function()? onNotificationsChanged]) =>
+        Future<Map<String, Object>> Function()? refreshDevice, [void Function(Object?)? onDeviceUpdate, void Function()? onNotificationsChanged,
+        Future<String> Function(String, String, String, String)? onTakeover, void Function(String)? onTakeoverEnded]) =>
     PresenceConnection._(origin, token, onState, onDevicesChanged, onNotificationsChanged);

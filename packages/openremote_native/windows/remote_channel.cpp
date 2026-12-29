@@ -21,6 +21,7 @@
 
 #include "remote_channel_internal.h"
 #include "remote_clipboard.h"
+#include "remote_color_diagnostics.h"
 #include "remote_display.h"
 #include "remote_host_session.h"
 #include "remote_audio.h"
@@ -173,6 +174,23 @@ void RemoteChannel::Handle(const flutter::MethodCall<EncodableValue>& call,
                                                 {V("virtualDisplay"), EncodableValue(virtual_display::Installed())}}));
     return;
   }
+  if (method == "checkVirtualDisplay") {
+    auto shared = std::shared_ptr<flutter::MethodResult<EncodableValue>>(std::move(result));
+    channel_internal::Process child;
+    if (!channel_internal::Spawn(L"service vdd-check", &child)) {
+      shared->Success(EncodableValue(19));
+      return;
+    }
+    ::CloseHandle(child.input);
+    ::CloseHandle(child.output);
+    std::thread([process = child.process, shared] {
+      DWORD code = 19;
+      if (::WaitForSingleObject(process, 15000) == WAIT_OBJECT_0) ::GetExitCodeProcess(process, &code);
+      ::CloseHandle(process);
+      OnMain([shared, code] { shared->Success(EncodableValue(static_cast<int64_t>(code))); });
+    }).detach();
+    return;
+  }
   if (method == "installHostService") {
     // `open-remote service install` elevated (Windows asks for approval).
     const std::wstring helper = HelperPath();
@@ -235,9 +253,111 @@ void RemoteChannel::Handle(const flutter::MethodCall<EncodableValue>& call,
     }).detach();
     return;
   }
+  if (method == "localColorDiagnostics") {
+    auto shared = std::shared_ptr<flutter::MethodResult<EncodableValue>>(std::move(result));
+    const bool software = args.find(V("softwareDecode")) != args.end()
+                              ? json::Bool(args, "softwareDecode")
+                              : VideoDecoder::software();
+    HWND hwnd = registrar_->GetView() ? registrar_->GetView()->GetNativeWindow() : nullptr;
+    HMONITOR monitor = hwnd ? ::MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) : nullptr;
+    std::thread([shared, software, monitor, adapter = Microsoft::WRL::ComPtr<IDXGIAdapter>(Adapter())] {
+      const auto surfaces = VideoSurfaces::Create(adapter.Get());
+      const bool hevc = VideoDecoder::CanDecodeHevc(surfaces.get());
+      const auto display_hdr = QueryDisplayHdrStatus({}, monitor, false);
+      const auto dec444 = VideoDecoder::ProbeHevcColorDecode(surfaces.get(), 1, software ? 1 : 0);
+      auto hdr_cap = VideoDecoder::ProbeHevcColorDecode(surfaces.get(), 2, software ? 1 : 0);
+      if (hdr_cap.supported && !display_hdr.hdr_enabled) {
+        hdr_cap.supported = false;
+        hdr_cap.reason = display_hdr.state == "disabled" ? "display_hdr_off"
+                       : display_hdr.state == "virtual_unsupported" ? "virtual_display_no_hdr"
+                       : "display_no_hdr10";
+        hdr_cap.detail = display_hdr.detail;
+      }
+      ColorDiagnosticsReport vdiag;
+      vdiag.role = "viewer";
+      vdiag.os = "windows";
+      const auto gpu = QueryGpuAdapterInfo(surfaces ? surfaces->device() : nullptr);
+      vdiag.chip = gpu.name;
+      vdiag.driver_version = gpu.driver_version;
+      vdiag.display_hdr_state = display_hdr.state;
+      vdiag.display_hdr_detail = display_hdr.detail;
+      vdiag.software_decode = software;
+      vdiag.native_video = true;
+      const bool hw_hevc = !software && VideoDecoder::HardwareHevc(surfaces.get());
+      const bool hw_av1 = !software && VideoDecoder::CanDecodeAv1(surfaces.get());
+      vdiag.h264 = ColorCapReport{true, software ? "software_only" : "ok",
+                                  software ? "CPU decode selected" : "DXVA H.264 (GPU)"};
+      vdiag.h265 = hevc
+          ? ColorCapReport{true, hw_hevc ? "ok" : "software_only",
+                           hw_hevc ? "DXVA H.265 (GPU)" : (software ? "CPU decode selected" : "H.265 CPU decode")}
+          : ColorCapReport{false, "hw_decode_unsupported", "HEVC decoder unavailable"};
+      vdiag.av1 = software
+          ? ColorCapReport{false, "software_decode_enabled", "CPU decode selected"}
+          : ColorCapReport{hw_av1, hw_av1 ? "ok" : "hw_decode_unsupported",
+                           hw_av1 ? "DXVA AV1 (GPU)" : "DXVA AV1 hardware decode unavailable"};
+      vdiag.hevc444 = dec444;
+      vdiag.hevc_hdr = hdr_cap;
+      auto viewer_map = ColorDiagnosticsToEncodable(vdiag);
+      auto host_map = LocalHostColorDiagnostics();
+      // Copy OS version from host environment to viewer summary so Settings shows Windows version too.
+      if (auto h_env_it = host_map.find(V("env")); h_env_it != host_map.end()) {
+        if (const auto* h_env = std::get_if<EncodableMap>(&h_env_it->second)) {
+          if (auto ov = h_env->find(V("osVersion")); ov != h_env->end()) {
+            if (auto v_env_it = viewer_map.find(V("env")); v_env_it != viewer_map.end()) {
+              if (auto* v_env = std::get_if<EncodableMap>(&v_env_it->second)) {
+                (*v_env)[V("osVersion")] = ov->second;
+              }
+            }
+          }
+        }
+      }
+      OnMain([shared, viewer_map = std::move(viewer_map), host_map = std::move(host_map)]() mutable {
+        shared->Success(EncodableValue(EncodableMap{
+            {V("viewer"), EncodableValue(std::move(viewer_map))},
+            {V("host"), EncodableValue(std::move(host_map))}}));
+      });
+    }).detach();
+    return;
+  }
+  if (method == "virtualDisplayGpus") {
+    const auto gpus = EnumerateHardwareGpus();
+    flutter::EncodableList list;
+    for (const auto& gpu : gpus) {
+      list.push_back(EncodableValue(EncodableMap{
+          {V("name"), EncodableValue(gpu.name)},
+          {V("vendor"), EncodableValue(gpu.vendor)},
+          {V("discrete"), EncodableValue(gpu.discrete)},
+          {V("vramMb"), EncodableValue(static_cast<int>(gpu.dedicated_vram_bytes / (1024ULL * 1024ULL)))}}));
+    }
+    const std::string recommended = gpus.size() >= 2 ? gpus.front().name : std::string{};
+    result->Success(EncodableValue(EncodableMap{
+        {V("gpus"), EncodableValue(std::move(list))},
+        {V("recommended"), EncodableValue(recommended)}}));
+    return;
+  }
+  if (method == "setVirtualDisplayGpu") {
+    virtual_display::SetPreferredGpu(json::Str(args, "gpu", "auto"));
+    result->Success();
+    return;
+  }
   if (method == "hostMicrophoneSetupIssue") {
-    if (HasVirtualMicrophone()) result->Success();
-    else result->Success(V("windows-virtual-device-missing"));
+    auto shared = std::shared_ptr<flutter::MethodResult<EncodableValue>>(std::move(result));
+    std::thread([shared] {
+      const auto issue = VirtualMicrophoneIssue();
+      OnMain([shared, issue] {
+        if (issue) shared->Success(V(issue));
+        else shared->Success();
+      });
+    }).detach();
+    return;
+  }
+  if (method == "hostMicrophoneProgress") {
+    result->Success(EncodableValue(channel_internal::MicrophoneInstallProgress()));
+    return;
+  }
+  if (method == "openSoundSettings") {
+    const auto launched = ::ShellExecuteW(nullptr, L"open", L"ms-settings:sound", nullptr, nullptr, SW_SHOW);
+    result->Success(EncodableValue(reinterpret_cast<INT_PTR>(launched) > 32));
     return;
   }
   if (method == "installHostMicrophone") {
@@ -245,7 +365,7 @@ void RemoteChannel::Handle(const flutter::MethodCall<EncodableValue>& call,
     channel_internal::InstallVirtualMicrophone([shared](const char* error) {
       if (error) shared->Error(error);
       else shared->Success();
-    });
+    }, channel_internal::Wide(json::Str(args, "zip")), {}, json::Bool(args, "repair"));
     return;
   }
   if (method == "available") {

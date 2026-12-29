@@ -8,6 +8,7 @@
 #ifndef OPENREMOTE_NATIVE_VIEWER_PICTURE_OUTPUT_H_
 #define OPENREMOTE_NATIVE_VIEWER_PICTURE_OUTPUT_H_
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -28,9 +29,9 @@ namespace openremote_native {
 //
 // SDR and HDR take the same way: the presenting thread waits until the window
 // takes another picture, picks the newest and presents it. Flutter's texture
-// gets every picture while a menu covers the window (or there is none), and a
-// slow copy otherwise, which is what shows through the window's holes around
-// Flutter's overlays and in the first moment under a menu.
+// gets every picture while a menu covers the window (or there is none).
+// Only visible cutouts and the initial handoff need a slow copy. While
+// fully covered, keep the latest decoded picture for on-demand refresh.
 class PictureOutput {
  public:
   // All on the presenting thread.
@@ -56,6 +57,8 @@ class PictureOutput {
   static bool SdrWindowEnabled();
   // The window can be tried (it may still fail to open).
   bool has_window() const { return surface_ && threaded_; }
+  // True while the native picture window is actively presenting frames.
+  bool in_window() const { return active_window_.load(std::memory_order_relaxed); }
 
   // Decoder's thread. Pictures submitted from here on belong to a new video
   // track. [shown]: the first one is visible; [lost]: it cannot be shown.
@@ -90,6 +93,7 @@ class PictureOutput {
   const std::shared_ptr<PictureSurface> surface_;
   const bool threaded_;
   const Events events_;
+  std::atomic<bool> active_window_{false};
 
   std::mutex mutex_;
   std::condition_variable changed_;

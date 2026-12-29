@@ -3,6 +3,7 @@
 // See LICENSE and NOTICE (GPLv3 section 7(b) attribution). No warranty.
 // Third-party materials retain their own licenses. See THIRD_PARTY.md.
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -73,6 +74,43 @@ void main() {
     expect(monitor.summary()['jank'], 6);
     expect(sample(65000, 16), isFalse);
     expect(monitor.summary()['frames'], 1);
+  });
+
+  testWidgets('Windows engines share one log maintenance schedule', (
+    tester,
+  ) async {
+    final timers = <Timer>[];
+    var scans = 0;
+    void attach({required bool windows, required bool secondary}) {
+      runZoned(
+        () => scheduleLogMaintenance(
+          () => scans++,
+          windows: windows,
+          secondaryWindow: secondary,
+        ),
+        zoneSpecification: ZoneSpecification(
+          createPeriodicTimer: (self, parent, zone, period, callback) {
+            final timer = parent.createPeriodicTimer(zone, period, callback);
+            timers.add(timer);
+            return timer;
+          },
+        ),
+      );
+    }
+
+    attach(windows: true, secondary: false);
+    attach(windows: true, secondary: true);
+    attach(windows: true, secondary: true);
+    await tester.pump(const Duration(seconds: 4));
+    expect(scans, 1);
+    await tester.pump(const Duration(seconds: 56));
+    expect(scans, 2);
+    attach(windows: false, secondary: true);
+    await tester.pump(const Duration(seconds: 4));
+    expect(scans, 3);
+    for (final timer in timers) {
+      timer.cancel();
+    }
   });
 
   test('two slots, retention and quota leave unrelated files alone', () {
@@ -198,5 +236,49 @@ void main() {
     expect(crash, isNot(contains('personal_notes')));
     expect(crash, isNot(contains('alice')));
     expect(crash, isNot(contains('0xc000')));
+  });
+
+  test('buildBundle preserves allowlisted stall enums and works without log dir', () {
+    final snapshot = jsonEncode({
+      'type': 'openremote-stream-stall',
+      'reason': 'decoderOutput',
+      'detectedUtc': '2026-12-27T12:30:00.000Z',
+      'viewerPlatform': 'iOS',
+      'hostPlatform': 'macOS',
+      'video': {
+        'codec': 'h265-hdr',
+        'encoderBackend': 'videotoolbox',
+        'gpuName': 'Apple M3 Secret',
+      },
+      'samples': [
+        {
+          'type': 'receive',
+          'route': 'direct',
+          'networkType': 'wifi',
+          'routeProtocol': 'udp',
+          'localCandidateType': 'host',
+          'relayId': 'deadbeef1234',
+        },
+        {
+          'type': 'hostVideo',
+          'captureSource': 'sck',
+          'gccUsage': 'normal',
+        },
+      ],
+    });
+    final bundle = buildBundle(null, {'version': '0.4.3'}, snapshot);
+    final zip = ZipDecoder().decodeBytes(bundle.bytes, verify: true);
+    final stall = jsonDecode(
+      utf8.decode(zip.findFile('stall.json')!.content as List<int>),
+    ) as Map<String, dynamic>;
+    expect(stall['reason'], 'decoderOutput');
+    expect(stall['detectedUtc'], '2026-12-27T12:30:00.000Z');
+    expect(stall['video']['codec'], 'h265-hdr');
+    expect(stall['video']['encoderBackend'], 'videotoolbox');
+    expect(stall['video']['gpuName'], isNull);
+    expect(stall['samples'][0]['type'], 'receive');
+    expect(stall['samples'][0]['networkType'], 'wifi');
+    expect(stall['samples'][0]['relayId'], isNull);
+    expect(stall['samples'][1]['captureSource'], 'sck');
   });
 }

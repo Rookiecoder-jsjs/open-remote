@@ -27,6 +27,11 @@ import java.util.concurrent.TimeUnit
 /** Android has no public HEVC Main 4:4:4 profile flag. Test the hardware output itself. */
 internal object AndroidTrueColor {
     const val codec = "h265-444"
+    data class ProbeResult(
+        val decoders: List<String>,
+        val reason: String,
+        val detail: String,
+    )
     private const val width = 640
     private const val height = 480
     private const val firstPictureOffset = 87  // The VPS, SPS and PPS precede the IDR.
@@ -42,14 +47,45 @@ internal object AndroidTrueColor {
         "wCZjQAAAAwAQgAAAAwAAAwAAAwAAAwAAAwAAAwADhg=="
     private val available by lazy {
         CompletableFuture.supplyAsync {
-            if (Build.VERSION.SDK_INT < 29) return@supplyAsync emptyList<String>()
+            if (Build.VERSION.SDK_INT < 29) {
+                return@supplyAsync ProbeResult(
+                    emptyList(),
+                    "os_too_old",
+                    "Android 10 (API 29)+ required for HEVC 4:4:4 probe",
+                )
+            }
             val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1400)
-            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.asSequence()
+            val candidates = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.asSequence()
                 .filter { !it.isEncoder && !it.isAlias && it.isHardwareAccelerated }
                 .filter { it.supportedTypes.any { type -> type.equals(mime, ignoreCase = true) } }
-                .filter { System.nanoTime() < deadline }
-                .mapNotNull { info -> info.name.takeIf { probe(it, deadline) } }
                 .toList()
+            if (candidates.isEmpty()) {
+                return@supplyAsync ProbeResult(emptyList(), "hw_decode_unsupported", "No hardware HEVC decoder found")
+            }
+            val passed = mutableListOf<String>()
+            var lastReason = "probe_failed"
+            var lastDetail = "No hardware decoder accepted HEVC 4:4:4"
+            for (info in candidates) {
+                if (System.nanoTime() >= deadline) {
+                    if (passed.isEmpty()) {
+                        lastReason = "probe_timeout"
+                        lastDetail = "Probe deadline exceeded before testing ${info.name}"
+                    }
+                    break
+                }
+                val (ok, reason, detail) = probe(info.name, deadline)
+                if (ok) {
+                    passed.add(info.name)
+                } else {
+                    lastReason = reason
+                    lastDetail = detail
+                }
+            }
+            if (passed.isNotEmpty()) {
+                ProbeResult(passed, "ok", passed.joinToString(", "))
+            } else {
+                ProbeResult(emptyList(), lastReason, lastDetail)
+            }
         }
     }
 
@@ -59,19 +95,23 @@ internal object AndroidTrueColor {
     }
 
     fun whenReady(handler: Handler, complete: (List<String>) -> Unit) {
+        whenReadyResult(handler) { result -> complete(result.decoders) }
+    }
+
+    fun whenReadyResult(handler: Handler, complete: (ProbeResult) -> Unit) {
         // Both callbacks run on the same Handler, even when the probe is cached.
         var waiting = true
         val fallback = Runnable {
             waiting = false
-            complete(emptyList())
+            complete(ProbeResult(emptyList(), "probe_timeout", "HEVC 4:4:4 probe exceeded 1800ms"))
         }
         handler.postDelayed(fallback, 1800)
-        available.whenComplete { names, _ ->
+        available.whenComplete { result, _ ->
             handler.post {
                 if (waiting) {
                     waiting = false
                     handler.removeCallbacks(fallback)
-                    complete(names.orEmpty())
+                    complete(result ?: ProbeResult(emptyList(), "probe_failed", "HEVC 4:4:4 probe failed"))
                 }
             }
         }
@@ -99,7 +139,7 @@ internal object AndroidTrueColor {
         }
     }
 
-    private fun probe(name: String, deadline: Long): Boolean {
+    private fun probe(name: String, deadline: Long): Triple<Boolean, String, String> {
         return try {
             ProbeSurface().use { output ->
                 val data = Base64.decode(pattern, Base64.DEFAULT)
@@ -111,7 +151,7 @@ internal object AndroidTrueColor {
                     decoder.configure(format, output.surface, null, 0)
                     decoder.start()
                     val index = decoder.dequeueInputBuffer(100_000)
-                    if (index < 0) return false
+                    if (index < 0) return Triple(false, "probe_failed", "$name: no input buffer")
                     checkNotNull(decoder.getInputBuffer(index)).put(data)
                     decoder.queueInputBuffer(index, 0, data.size, 1000,
                         MediaCodec.BUFFER_FLAG_KEY_FRAME or MediaCodec.BUFFER_FLAG_END_OF_STREAM)
@@ -120,20 +160,29 @@ internal object AndroidTrueColor {
                     while (System.nanoTime() < expires) {
                         val frame = decoder.dequeueOutputBuffer(info, 10_000)
                         if (frame == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED &&
-                            !acceptsOutput(decoder.outputFormat)) return false
+                            !acceptsOutput(decoder.outputFormat)) {
+                            return Triple(false, "probe_chroma_subsampled", "$name: subsampled output format")
+                        }
                         if (frame < 0) continue
                         decoder.releaseOutputBuffer(frame, info.size != 0)
-                        if (info.size != 0) return output.hasFullChroma()
+                        if (info.size != 0) {
+                            val (fullChroma, detail) = output.checkFullChroma(name)
+                            return if (fullChroma) {
+                                Triple(true, "ok", detail)
+                            } else {
+                                Triple(false, "probe_chroma_subsampled", detail)
+                            }
+                        }
                         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) break
                     }
-                    false
+                    Triple(false, "probe_timeout", "$name: no decoded frame in 400ms")
                 } finally {
                     decoder.release()
                 }
             }
         } catch (e: Exception) {
             Log.d("OpenRemote", "HEVC 4:4:4 probe rejected ${name}: ${e.javaClass.simpleName}")
-            false
+            Triple(false, "hw_decode_unsupported", "$name: ${e.javaClass.simpleName}")
         }
     }
 
@@ -185,8 +234,8 @@ internal object AndroidTrueColor {
             }
         }
 
-        fun hasFullChroma(): Boolean {
-            if (!ready.await(100, TimeUnit.MILLISECONDS)) return false
+        fun checkFullChroma(name: String): Pair<Boolean, String> {
+            if (!ready.await(100, TimeUnit.MILLISECONDS)) return false to "$name: surface frame timeout"
             val source = checkNotNull(texture)
             source.updateTexImage()
             val matrix = FloatArray(16)
@@ -226,7 +275,8 @@ internal object AndroidTrueColor {
             // The software reference is above 250 on both axes for 4:4:4 and
             // below 1 for 4:2:0. Also reject 4:2:2 and renderer errors.
             Log.d("OpenRemote", "HEVC 4:4:4 surface chroma contrast: x=$horizontal y=$vertical")
-            return GLES20.glGetError() == GLES20.GL_NO_ERROR && horizontal >= 100 && vertical >= 100
+            val ok = GLES20.glGetError() == GLES20.GL_NO_ERROR && horizontal >= 100 && vertical >= 100
+            return ok to "$name (contrast x=$horizontal, y=$vertical)"
         }
 
         private fun chromaContrast(x: Int, y: Int, w: Int, h: Int): Int {

@@ -12,12 +12,12 @@ import '../strings.dart';
 enum DeviceTool { files, watch, terminal, portMapping, wake, restart, shutdown }
 
 extension DeviceToolPresentation on DeviceTool {
-  String label(S s) => switch (this) {
+  String label(S s, ORDevicePlatform target) => switch (this) {
     DeviceTool.files => s.fileTransfer,
     DeviceTool.watch => s.viewMode,
     DeviceTool.terminal => s.terminal,
     DeviceTool.portMapping => s.portMapping,
-    DeviceTool.wake => s.wakeDevice,
+    DeviceTool.wake => s.wakeDevice(target),
     DeviceTool.restart => s.restartDevice,
     DeviceTool.shutdown => s.shutdownDevice,
   };
@@ -57,12 +57,14 @@ List<DeviceTool> deviceToolOrder(bool phone, [List<String>? saved]) {
 Future<DeviceTool?> showDeviceTools(
   BuildContext context, {
   required bool phone,
+  required ORDevicePlatform target,
   required List<DeviceTool> order,
   required Set<DeviceTool> Function(BuildContext) available,
   required ValueChanged<List<DeviceTool>> onOrderChanged,
 }) {
   Widget panel(BuildContext _) => _DeviceToolsPanel(
     phone: phone,
+    target: target,
     order: order,
     available: available,
     onOrderChanged: onOrderChanged,
@@ -77,12 +79,14 @@ Future<DeviceTool?> showDeviceTools(
 class _DeviceToolsPanel extends StatefulWidget {
   const _DeviceToolsPanel({
     required this.phone,
+    required this.target,
     required this.order,
     required this.available,
     required this.onOrderChanged,
   });
 
   final bool phone;
+  final ORDevicePlatform target;
   final List<DeviceTool> order;
   final Set<DeviceTool> Function(BuildContext) available;
   final ValueChanged<List<DeviceTool>> onOrderChanged;
@@ -117,7 +121,7 @@ class _DeviceToolsPanelState extends State<_DeviceToolsPanel> {
     Widget row(int index, DeviceTool tool) {
       final enabled = available.contains(tool);
       final color = enabled || _editing ? c.textPrimary : c.textTertiary;
-      final label = tool.label(s);
+      final label = tool.label(s, widget.target);
       return ORPressable(
         key: ValueKey(tool),
         semanticLabel: label,

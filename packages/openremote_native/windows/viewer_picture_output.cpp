@@ -20,6 +20,7 @@ using std::chrono::milliseconds;
 
 // How old Flutter's copy under the window may get.
 constexpr milliseconds kCopyInterval{100};
+constexpr milliseconds kWindowCopyInterval{250};
 // Windows can leave HDR under a still picture: present it again now and then.
 constexpr milliseconds kHdrInterval{500};
 // Without a report by then, an SDR picture counts as shown.
@@ -128,6 +129,7 @@ void PictureOutput::Run() {
     Step();
   }
   current_ = {};
+  active_window_.store(false, std::memory_order_relaxed);
   if (surface_) surface_->Release();
   if (SUCCEEDED(com)) ::CoUninitialize();
 }
@@ -158,7 +160,7 @@ void PictureOutput::Step() {
     refresh = refresh_;
   }
   if (!hdr && !SdrWindowEnabled()) place = PictureSurface::Place::kNone;
-  const bool window = place == PictureSurface::Place::kWindow;
+  const bool window = place == PictureSurface::Place::kWindow || place == PictureSurface::Place::kWindowWithTexture;
   if (window != in_window_) {
     in_window_ = window;
     // Coming back: the window still has the picture from before.
@@ -172,9 +174,12 @@ void PictureOutput::Step() {
   }
   // ToWindow may have given the window up.
   const bool shows = in_window_ && !window_failed_;
-  if (current_.texture && (texture_due_ || refresh)) {
+  // Keep texture_due_ set while covered. An overlay, a screenshot or
+  // fallback may need this picture even when the desktop goes quiet.
+  const bool covered = shows && place == PictureSurface::Place::kWindow;
+  if (current_.texture && (refresh || (texture_due_ && !covered))) {
     const bool slow = shows || place == PictureSurface::Place::kMinimized;
-    const auto next = texture_at_ + kCopyInterval;
+    const auto next = texture_at_ + (shows ? kWindowCopyInterval : kCopyInterval);
     const auto now = Clock::now();
     if (!slow || refresh || now >= next) {
       ToTexture(shows);
@@ -193,6 +198,7 @@ void PictureOutput::Step() {
   // Nothing tells when a minimized window is restored.
   if (place == PictureSurface::Place::kMinimized) PollIn(milliseconds(100));
   if (shows && current_.hdr) PollIn(kHdrInterval);
+  active_window_.store(shows, std::memory_order_relaxed);
   NotifyShown();
 }
 

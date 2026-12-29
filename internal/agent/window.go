@@ -345,14 +345,18 @@ func (s *hostSession) setWindowMainPaused(paused bool) {
 	if w.mainPaused == paused {
 		return
 	}
+	wasPaused := s.mainVideoPaused() || s.captureFlow.paused
 	w.mainPaused = paused
+	nowPaused := s.mainVideoPaused() || s.captureFlow.paused
 	if paused {
 		if pacer := boundedSender(s.activePeer.Load()); pacer != nil {
 			pacer.resetVideo(0)
 		}
-		s.events.send(Event{Kind: "video-pause"})
+		if !wasPaused && nowPaused {
+			s.events.send(Event{Kind: "video-pause"})
+		}
 	} else {
-		if !s.captureFlow.paused {
+		if wasPaused && !nowPaused {
 			s.events.send(Event{Kind: "video-resume"})
 			s.events.send(Event{Kind: "keyframe"})
 		}
@@ -610,7 +614,7 @@ func (s *hostSession) stopAllWindows(reason string) {
 	}
 	if w.mainPaused {
 		w.mainPaused = false
-		if !s.captureFlow.paused {
+		if !s.mediaPaused && !s.captureFlow.paused {
 			s.events.send(Event{Kind: "video-resume"})
 			s.events.send(Event{Kind: "keyframe"})
 		}
@@ -909,6 +913,9 @@ func (s *hostSession) handleWindowWorkerCommand(data []byte) {
 }
 
 func (s *hostSession) sendWindowFrame(frame hostio.Frame) {
+	if s.mediaPaused {
+		return
+	}
 	slot, epoch, video, ok := hostio.ParseWindowFrame(frame.Data)
 	if !ok {
 		return

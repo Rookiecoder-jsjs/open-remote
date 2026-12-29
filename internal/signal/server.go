@@ -57,9 +57,10 @@ type ServerConfig struct {
 	Mailer            MailSender
 	// AdminEmails may use /admin. Each needs two-factor sign-in on, unless
 	// AdminWithout2FA is set. An account that has it on must always use it.
-	AdminWithout2FA bool
+	AdminWithout2FA  bool
 	AdminEmails      []string
 	UpdatesDirectory string
+	ServerUpdate     ServerUpdateConfig
 	Compatibility    Compatibility
 	// FlutterWebDirectory optionally serves a separately built Flutter viewer.
 	// The embedded legacy client remains available at the root path.
@@ -100,6 +101,7 @@ type broker struct {
 	shareMu        sync.Mutex
 	shareCounts    map[string]int
 	adminCache     adminCacheState
+	serverUpdates  *serverUpdateChecker
 }
 
 type room struct {
@@ -127,6 +129,7 @@ type joinRequest struct {
 	account        bool
 	assist         bool
 	verified       bool
+	takeoverID     string // set only by the broker after this viewer's host approval
 	hostUser       string
 	hostDeviceID   string
 	hostName       string
@@ -166,6 +169,7 @@ func newServer(config ServerConfig) (http.Handler, *broker) {
 		started:        time.Now(),
 		sessions:       make(map[string]*activeSession),
 		deviceUpdates:  make(map[string]*deviceUpdate),
+		serverUpdates:  newServerUpdateChecker(config.ServerUpdate, config.Compatibility.ServerVersion),
 	}
 	if config.RelayStats != nil {
 		go b.pollRelay(*config.RelayStats)
@@ -195,6 +199,9 @@ func newServer(config ServerConfig) (http.Handler, *broker) {
 	mux.HandleFunc("PATCH /api/account/devices/{id}", b.renameAccountDevice)
 	mux.HandleFunc("DELETE /api/account/devices/{id}", b.removeAccountDevice)
 	mux.HandleFunc("POST /api/account/devices/{id}/takeover", b.takeOverDevice)
+	// New controllers must never accidentally invoke an older broker's
+	// unconditional disconnect endpoint.
+	mux.HandleFunc("POST /api/account/devices/{id}/takeover-request", b.takeOverDevice)
 	mux.HandleFunc("POST /api/account/devices/{id}/disconnect", b.disconnectDevice)
 	mux.HandleFunc("GET /api/account/devices/{id}/assist", b.getDeviceAssist)
 	mux.HandleFunc("PUT /api/account/devices/{id}/assist", b.updateDeviceAssist)
@@ -534,7 +541,9 @@ func (b *broker) controller(w http.ResponseWriter, r *http.Request) {
 		var err error
 		if msg.Mode == ModeDisplay {
 			err = b.selectDisplay(id, msg, request)
-		} else {
+		} else if err = b.prepareTakeover(ctx, id, msg.Target, &request); err == nil && request.takeoverID != "" {
+			err = b.awaitHostRegistration(ctx, id, msg.Target, request)
+		} else if err == nil {
 			err = b.selectDevice(id, msg.Target, request)
 			if err == errAccountHostBusy && b.retrySameController(ctx, id, msg.Target, request) {
 				err = errAccountHostUnavailable
@@ -700,8 +709,18 @@ func (b *broker) pair(ctx context.Context, host *peer, request joinRequest) {
 		viewer.send(ctx, Message{Kind: "error", Error: "账号登录已失效"})
 		return
 	}
+	relayOK, relayMode := b.relayAllowed(request)
+	if (b.config.RelayOnly || request.relayOnly) && !relayOK {
+		msg := "当前账号不允许使用中继"
+		if b.config.RelayDisabled {
+			msg = "服务器已禁用中继"
+		}
+		_ = viewer.send(ctx, Message{Kind: "error", Error: msg, ErrorCode: sigproto.ErrRelayDisabled})
+		return
+	}
 	if host.send(ctx, Message{
 		Kind:          "request",
+		RequestID:     request.takeoverID,
 		Mode:          request.mode,
 		Profile:       request.profile,
 		Account:       request.account,
@@ -710,7 +729,7 @@ func (b *broker) pair(ctx context.Context, host *peer, request joinRequest) {
 		Source:        request.source,
 		Requester:     request.requester,
 		RequesterUser: request.requesterUser,
-	}) != nil || viewer.send(ctx, Message{Kind: "waiting"}) != nil {
+	}) != nil || (request.takeoverID == "" && viewer.send(ctx, Message{Kind: "waiting"}) != nil) {
 		return
 	}
 	requested := time.Now()
@@ -747,7 +766,6 @@ func (b *broker) pair(ctx context.Context, host *peer, request joinRequest) {
 		viewer.send(ctx, Message{Kind: "error", Error: "被控端拒绝连接或确认超时"})
 		return
 	}
-	b.logger().Info("session_approved", "ev", "session_approved", "sessionKind", sessionKind(request), "mode", approval.Mode, "waitMs", time.Since(requested).Milliseconds())
 	if request.valid != nil && !request.valid() {
 		viewer.send(ctx, Message{Kind: "error", Error: "账号登录已失效"})
 		return
@@ -757,12 +775,27 @@ func (b *broker) pair(ctx context.Context, host *peer, request joinRequest) {
 		expires := time.Now().Add(b.config.MaxSession + 10*time.Minute)
 		hostICE, viewerICE = b.config.IssueICE(expires), b.config.IssueICE(expires)
 	}
-	if request.relayOnly && (!sigproto.HasTURN(hostICE) || !sigproto.HasTURN(viewerICE)) {
-		_ = viewer.send(ctx, Message{Kind: "error", Error: "服务器未配置可用的 TURN 中转"})
-		_ = host.send(ctx, Message{Kind: "error", Error: "服务器未配置可用的 TURN 中转"})
+	relayOK, relayMode = b.relayAllowed(request)
+	relayForced := b.config.RelayOnly || request.relayOnly
+	if !relayOK {
+		if relayForced {
+			msg := "当前账号不允许使用中继"
+			if b.config.RelayDisabled {
+				msg = "服务器已禁用中继"
+			}
+			_ = viewer.send(ctx, Message{Kind: "error", Error: msg, ErrorCode: sigproto.ErrRelayDisabled})
+			_ = host.send(ctx, Message{Kind: "error", Error: msg, ErrorCode: sigproto.ErrRelayDisabled})
+			return
+		}
+		hostICE, viewerICE = withoutTURN(hostICE), withoutTURN(viewerICE)
+	}
+	if relayForced && (!sigproto.HasTURN(hostICE) || !sigproto.HasTURN(viewerICE)) {
+		_ = viewer.send(ctx, Message{Kind: "error", Error: "服务器未配置可用的 TURN 中转", ErrorCode: sigproto.ErrRelayDisabled})
+		_ = host.send(ctx, Message{Kind: "error", Error: "服务器未配置可用的 TURN 中转", ErrorCode: sigproto.ErrRelayDisabled})
 		return
 	}
-	approved := Message{Kind: "accepted", ICERestart: request.restart && approval.ICERestart && (approval.Mode == ModeControl || approval.Mode == ModeView), Mode: approval.Mode, Profile: request.profile, RelayOnly: b.config.RelayOnly || request.relayOnly, Audio: approval.Audio, Clipboard: approval.Clipboard, Files: approval.Files}
+	b.logger().Info("session_approved", "ev", "session_approved", "sessionKind", sessionKind(request), "mode", approval.Mode, "relayPolicy", relayMode, "relayOnly", relayForced, "waitMs", time.Since(requested).Milliseconds())
+	approved := Message{Kind: "accepted", ICERestart: request.restart && approval.ICERestart && (approval.Mode == ModeControl || approval.Mode == ModeView), Mode: approval.Mode, Profile: request.profile, RelayOnly: relayForced, Audio: approval.Audio, Clipboard: approval.Clipboard, Files: approval.Files}
 	approved.Trickle = request.trickle && approval.Trickle && request.account && !request.assist && approved.ICERestart
 	request.handoff = request.handoff && approval.Handoff
 	ticket, attach, unregister := b.enableHandoff(request, approved)
@@ -838,7 +871,7 @@ func (b *broker) pair(ctx context.Context, host *peer, request joinRequest) {
 	// Without a relay an unreachable pair fails after about 11 seconds. Name the
 	// reason before the viewer gives up: released viewers cannot tell it.
 	var unreachable <-chan time.Time
-	if b.config.RelayDisabled && b.hostReportsPath(request) {
+	if !relayOK && b.hostReportsPath(request) {
 		timer := time.NewTimer(directTimeout)
 		defer timer.Stop()
 		unreachable = timer.C
@@ -995,6 +1028,26 @@ func ping(ctx context.Context, p *peer) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return p.ws.Ping(ctx)
+}
+
+// withoutTURN keeps only non-TURN URLs from an ICE server list.
+func withoutTURN(servers []ICEServer) []ICEServer {
+	out := make([]ICEServer, 0, len(servers))
+	for _, server := range servers {
+		urls := make([]string, 0, len(server.URLs))
+		for _, raw := range server.URLs {
+			lower := strings.ToLower(raw)
+			if strings.HasPrefix(lower, "turn:") || strings.HasPrefix(lower, "turns:") {
+				continue
+			}
+			urls = append(urls, raw)
+		}
+		if len(urls) == 0 {
+			continue
+		}
+		out = append(out, ICEServer{URLs: urls})
+	}
+	return out
 }
 
 func ValidateICEURL(raw, scheme string) error {

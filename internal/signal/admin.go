@@ -7,7 +7,10 @@ package signal
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -246,9 +249,11 @@ func (b *broker) registerAdmin(mux *http.ServeMux) {
 		writeJSON(w, 200, map[string]any{"user": id.User, "auditDays": b.config.Accounts.retentionDays()})
 	}))
 	mux.HandleFunc("GET /admin/api/overview", b.adminHandler(b.adminOverview))
+	mux.HandleFunc("POST /admin/api/update-check", b.adminHandler(b.adminUpdateCheck))
 	mux.HandleFunc("GET /admin/api/config", b.adminHandler(b.adminConfig))
 	mux.HandleFunc("PUT /admin/api/config/registration", b.adminHandler(b.adminRegistration))
 	mux.HandleFunc("PUT /admin/api/config/wallpaper-upload", b.adminHandler(b.adminWallpaperUpload))
+	mux.HandleFunc("PUT /admin/api/config/relay-policy", b.adminHandler(b.adminRelayPolicy))
 	mux.HandleFunc("GET /admin/api/accounts", b.adminHandler(b.adminAccounts))
 	mux.HandleFunc("POST /admin/api/accounts", b.adminHandler(b.adminCreateAccount))
 	mux.HandleFunc("DELETE /admin/api/accounts/{email}", b.adminHandler(b.adminDeleteAccount))
@@ -309,9 +314,11 @@ func (b *broker) adminOverview(w http.ResponseWriter, _ *http.Request, _ identit
 	}
 	b.mu.Lock()
 	onlineMap := b.onlineDevicesLocked()
+	onlineUsers := make(map[string]struct{}, len(onlineMap))
 	onlineVersions := make(map[string]string, len(onlineMap))
 	for key := range onlineMap {
 		if user, deviceID, ok := strings.Cut(key, "/"); ok {
+			onlineUsers[user] = struct{}{}
 			onlineVersions[key] = b.liveDeviceSoftwareLocked(user, deviceID, "").version
 		}
 	}
@@ -338,11 +345,19 @@ func (b *broker) adminOverview(w http.ResponseWriter, _ *http.Request, _ identit
 		return -compareAppVersion(a.Version, c.Version)
 	})
 	writeJSON(w, 200, map[string]any{
-		"accounts": accountCount, "accountLimit": b.config.Accounts.maxAccounts, "onlineDevices": online, "connections": len(b.connections), "connectionLimit": cap(b.connections), "activeSessions": sessions, "paths": paths,
+		"accounts": accountCount, "accountLimit": b.config.Accounts.maxAccounts,
+		"onlineUsers": len(onlineUsers), "onlineDevices": online,
+		"connections": len(b.connections), "connectionLimit": cap(b.connections),
+		"activeSessions": sessions, "paths": paths,
 		"started": b.started.Unix(), "uptime": int64(time.Since(b.started) / time.Second),
-		"turn": len(b.turnURLs()) > 0, "smtp": b.smtpMode(),
+		"turn": len(b.turnURLs()) > 0, "relayPolicyMode": b.effectiveRelayMode(), "smtp": b.smtpMode(),
 		"serverVersion": b.config.Compatibility.ServerVersion, "clientVersions": clientVersions,
+		"serverUpdate": b.serverUpdates.snapshot(),
 	})
+}
+
+func (b *broker) adminUpdateCheck(w http.ResponseWriter, r *http.Request, _ identity) {
+	writeJSON(w, 200, b.serverUpdates.checkNow(r.Context()))
 }
 
 func (b *broker) turnURLs() []string {
@@ -391,12 +406,13 @@ func (b *broker) smtpMode() string {
 func (b *broker) adminConfig(w http.ResponseWriter, _ *http.Request, _ identity) {
 	c := b.config.Compatibility
 	writeJSON(w, 200, map[string]any{
-		"serverVersion": c.ServerVersion, "minimumController": c.MinimumController, "minimumHost": c.MinimumHost, "forceHostUpdate": c.ForceHostUpdate,
+		"serverVersion": c.ServerVersion, "serverUpdate": b.serverUpdates.snapshot(), "minimumController": c.MinimumController, "minimumHost": c.MinimumHost, "forceHostUpdate": c.ForceHostUpdate,
 		"relayOnly": b.config.RelayOnly, "relayDisabled": b.config.RelayDisabled, "adminRequire2FA": !b.config.AdminWithout2FA, "relayVideoBitrate": b.config.RelayVideoBitrate,
 		"maxSession": int64(b.config.MaxSession / time.Second), "turnURLs": b.turnURLs(), "stunURLs": b.stunURLs(),
 		"smtp": b.smtpMode(), "accountLimit": b.config.Accounts.maxAccounts, "deviceLimit": MaxAccountDevices,
 		"wallpaperUploadEnabled": b.config.Accounts.wallpaperUploadAllowed(),
 		"registrationEnabled":    b.config.Accounts.registrationAllowed(),
+		"relayPolicy":            b.config.Accounts.RelayPolicy(),
 		"admins":                 b.config.AdminEmails, "flutterWeb": b.config.FlutterWebDirectory != "", "hostKey": b.config.HostKey != "",
 	})
 }
@@ -771,6 +787,35 @@ func (b *broker) disconnectDeletedAccount(user string) {
 			delete(b.takeovers, key)
 		}
 	}
+}
+
+func (b *broker) adminRelayPolicy(w http.ResponseWriter, r *http.Request, admin identity) {
+	store := b.config.Accounts
+	if store == nil {
+		accountError(w, 404, "服务器未启用账号功能")
+		return
+	}
+	var body RelayPolicy
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
+	decoder.DisallowUnknownFields()
+	control := http.NewResponseController(w)
+	_ = control.SetReadDeadline(time.Now().Add(5 * time.Second))
+	defer control.SetReadDeadline(time.Time{})
+	if decoder.Decode(&body) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
+		accountError(w, 400, "请求格式无效")
+		return
+	}
+	saved, err := store.SetRelayPolicy(body)
+	if err != nil {
+		if errors.Is(err, errInvalidRelayPolicy) {
+			accountError(w, 400, strings.TrimPrefix(err.Error(), errInvalidRelayPolicy.Error()+": "))
+			return
+		}
+		accountError(w, 503, "无法保存中继策略")
+		return
+	}
+	store.audit(AuditEvent{Type: "admin_relay_policy", Actor: admin.User, IP: b.clientIP(r), Detail: fmt.Sprintf("mode=%s accounts=%d", saved.Mode, len(saved.Users))})
+	writeJSON(w, 200, saved)
 }
 
 // stopUserLocked closes every live connection and watcher of the account.

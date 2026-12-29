@@ -3,12 +3,16 @@
 // See LICENSE and NOTICE (GPLv3 section 7(b) attribution). No warranty.
 // Third-party materials retain their own licenses. See THIRD_PARTY.md.
 
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:openremote_ui/openremote_ui.dart';
 
 import '../../strings.dart';
 import 'remote_models.dart';
+import 'session_hint.dart';
+import 'stats_contrast.dart';
 
 const _highRttMs = 150;
 const _highFrameLatencyMs = 100;
@@ -51,16 +55,66 @@ String? sessionChannelLabel(S s, RemoteStats st, {bool compact = false}) {
   };
 }
 
+/// Human-readable label for the main picture's presentation path.
+String sessionDisplayModeLabel(S s, DisplayRenderMode mode) => switch (mode) {
+  DisplayRenderMode.native => s.nativeDisplayActive,
+  DisplayRenderMode.compatibilityFallback => s.compatibilityDisplayFallback,
+};
+
+/// Human-readable label for the local panel refresh rate (preferring real
+/// measured VSync rate over nominal screen max, and annotating nominal max when
+/// the live rate has dropped below it).
+String? sessionRefreshRateLabel(S s, RemoteStats st) {
+  final live = st.liveDisplayHz;
+  final nominal = st.displayHz;
+  if (live != null) {
+    final liveRounded = live.round();
+    if (nominal != null && (nominal - live).abs() >= 5) {
+      return '$liveRounded Hz (${s.refreshRateNominal(nominal.round())})';
+    }
+    return '$liveRounded Hz';
+  }
+  return nominal == null ? null : '${nominal.round()} Hz';
+}
+
+/// Tracks the compatibility-display fallback hint so it dismisses cleanly on
+/// recovery, reconnect, or disposal without disturbing unrelated hints.
+class NativeDisplayNotice {
+  VoidCallback? _remove;
+
+  void dismiss() {
+    _remove?.call();
+    _remove = null;
+  }
+
+  void showFallback(BuildContext context, {VoidCallback? onRetry}) {
+    dismiss();
+    final s = S.of(context);
+    _remove = showSessionHint(
+      context,
+      s.nativeDisplayFallbackNotice,
+      tip: onRetry != null
+          ? s.nativeDisplayFallbackTip
+          : s.nativeDisplayFallbackTipNoRetry,
+      actionLabel: onRetry != null ? s.retry : null,
+      onAction: onRetry,
+      hold: const Duration(seconds: 8),
+    );
+  }
+}
+
 /// The optional on-picture overlay for desktop and phone sessions.
 class SessionNetworkOverlay extends StatelessWidget {
   const SessionNetworkOverlay({
     super.key,
     required this.stats,
     this.showAutoQuality = false,
+    this.picture,
   });
 
   final RemoteStats stats;
   final bool showAutoQuality;
+  final GlobalKey? picture;
 
   @override
   Widget build(BuildContext context) {
@@ -81,18 +135,34 @@ class SessionNetworkOverlay extends StatelessWidget {
     };
     final codec = _compactCodecs(s, stats);
     final quality = showAutoQuality && bitrate == null ? ' ${s.auto}' : '';
-    return IgnorePointer(
-      child: ORStatsOverlay(
+    final shownHz = stats.liveDisplayHz ?? stats.displayHz;
+    final expectedHz = stats.targetFps == null
+        ? null
+        : (stats.displayHz != null
+              ? math.min(stats.targetFps!.toDouble(), stats.displayHz!)
+              : stats.targetFps!.toDouble());
+    final refreshDropped =
+        stats.liveDisplayHz != null &&
+        expectedHz != null &&
+        expectedHz > 60 &&
+        stats.liveDisplayHz! < expectedHz - 8;
+    Widget metrics(bool lightBackground) => ORStatsOverlay(
+        lightBackground: lightBackground,
         since: stats.since,
         lines: [
           (
             text: sessionChannelLabel(s, stats, compact: true) ?? s.measuring,
             warning: false,
           ),
-          (text: '${fps?.round() ?? '—'} fps', warning: false),
+          (
+            text: shownHz == null
+                ? '${fps?.round() ?? '—'} fps'
+                : '${fps?.round() ?? '—'}/${shownHz.round()} fps',
+            warning: refreshDropped,
+          ),
           (
             text: rate,
-            warning: kbps != null && bitrate != null && kbps * 1000 > bitrate,
+            warning: stats.exceedsBitrateLimit,
           ),
           (text: '${rtt ?? '—'} ms', warning: rtt != null && rtt >= _highRttMs),
           (
@@ -114,8 +184,14 @@ class SessionNetworkOverlay extends StatelessWidget {
             warning: false,
           ),
           if (codec != null) (text: codec, warning: false),
+          if (stats.displayMode == DisplayRenderMode.compatibilityFallback)
+            (text: s.compatibilityDisplayShort, warning: true),
         ],
-      ),
+      );
+    return IgnorePointer(
+      child: picture == null
+          ? metrics(!context.or.colors.isDark)
+          : StatsContrast(picture: picture!, builder: metrics),
     );
   }
 }
@@ -228,6 +304,10 @@ void showSessionNetworkPopover(
               (s.encoder, or(st.encoder)),
               (s.capture, or(st.capture)),
               (s.decoder, or(st.decoder)),
+              if (st.displayMode case final mode?)
+                (s.displayMode, sessionDisplayModeLabel(s, mode)),
+              if (sessionRefreshRateLabel(s, st) case final refresh?)
+                (s.refreshRate, refresh),
               (s.frameLatency, sessionFrameLatencyDetail(s, st)),
               ('IP', or(st.address)),
             ],

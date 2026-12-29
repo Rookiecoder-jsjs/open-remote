@@ -7,9 +7,12 @@ FROM golang:1.26-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
+ARG OPENREMOTE_VERSION=""
 COPY cmd ./cmd
 COPY internal ./internal
-RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /open-remote ./cmd/open-remote
+COPY apps/openremote/pubspec.yaml ./apps/openremote/pubspec.yaml
+RUN ver="${OPENREMOTE_VERSION:-$(awk '/^version:/{split($2,v,"+"); print v[1]}' apps/openremote/pubspec.yaml)}" && \
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X main.buildVersion=${ver}" -o /open-remote ./cmd/open-remote
 FROM alpine:3.23
 RUN apk add --no-cache ca-certificates
 RUN install -d -m 0700 -o 65532 -g 65532 /var/lib/open-remote/accounts

@@ -19,10 +19,13 @@ extension RemoteHostSession {
       microphoneFailed(epoch: epoch, error: "no-virtual-device")
       return
     }
-    writer.sendJSON(["kind": "microphone-setup", "epoch": epoch])
+    writer.sendJSON(["kind": "microphone-setup", "epoch": epoch, "stage": "download"])
     microphoneSetup = Task { @MainActor [weak self] in
       do {
-        let device = try await RemoteMicrophoneSetup.prepare()
+        let device = try await RemoteMicrophoneSetup.prepare {
+          guard let self, self.microphoneEpoch == epoch else { return }
+          self.writer.sendJSON(["kind": "microphone-setup", "epoch": epoch, "stage": "install"])
+        }
         guard let self, !Task.isCancelled, self.microphoneEpoch == epoch else { return }
         self.microphoneSetup = nil
         self.playMicrophone(device: device, epoch: epoch)
@@ -52,7 +55,11 @@ extension RemoteHostSession {
   func microphoneFailed(epoch: UInt32, error: String = "virtual-device-failed") {
     guard microphoneEpoch == epoch else { return }
     stopMicrophone()
-    writer.sendJSON(["kind": "microphone-error", "epoch": epoch, "error": error])
+    if error.hasPrefix("mic-") {
+      writer.sendJSON(["kind": "microphone-error", "epoch": epoch, "error": "virtual-device-install-failed", "detail": error])
+    } else {
+      writer.sendJSON(["kind": "microphone-error", "epoch": epoch, "error": error])
+    }
   }
 
   func stopMicrophone() {

@@ -49,6 +49,7 @@ func (s *hostSession) handleDisplayCommand(data []byte) error {
 			s.displayList = screen
 			s.sendDisplay(screen)
 			s.refreshMultiScreen()
+			s.offerStreamModes()
 		}
 	case "display-applied":
 		if s.displayPending != nil && screen.ID == s.displayPending.ID &&
@@ -77,6 +78,7 @@ func (s *hostSession) handleDisplayCommand(data []byte) error {
 			}
 			s.displayPending.Display = screen.Display
 			s.displayList.Current = screen.Display
+			s.offerStreamModes()
 			s.displayMarked = false
 			s.displayApplied = true
 			// A display swap replaces the capture/encoder; clear any prior

@@ -13,7 +13,7 @@
 
 namespace openremote_native::service_pipe {
 
-enum class Issue { None, Absent, NotReady, Transport, Version, Caller, Peer, Rejected, Desktop };
+enum class Issue { None, Absent, NotReady, Transport, Version, Caller, Peer, Rejected, Desktop, DisplayNotReady, DisplayChange };
 
 // Retry only the acquisition step. Even a failed write may have delivered
 // a complete command. Never call exchange again, including on an empty reply.
@@ -42,6 +42,8 @@ inline Issue CheckReply(std::string_view line, int expected_version = 2) {
   if (code == "caller_not_current") return Issue::Caller;
   if (code == "incompatible_version") return Issue::Version;
   if (code == "stopping") return Issue::NotReady;
+  if (code == "display_not_ready") return Issue::DisplayNotReady;
+  if (code == "display_change_failed") return Issue::DisplayChange;
   if (code == "desktop_unavailable") return Issue::Desktop;
   // Older v2 helpers used the same update message for several unrelated
   // failures. Neither that string nor a broken pipe proves a version mismatch.

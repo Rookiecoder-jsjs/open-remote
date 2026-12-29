@@ -118,9 +118,10 @@ func createHostControls(pc *webrtc.PeerConnection, approved sigproto.Message, ev
 			}
 			return
 		}
-		if !(hostio.ValidQualityRequest(m) || hostio.ValidCodecRequest(m) || hostio.ValidVideoFormat(m) ||
+		if !(hostio.ValidStreamControl(m) || hostio.ValidQualityRequest(m) || hostio.ValidCodecRequest(m) || hostio.ValidVideoFormat(m) ||
 			hostio.ValidModeRequest(m) || hostio.ValidSessionRequest(m) ||
 			m.Kind == hostio.AWDLRisk && m.AWDLRisk != nil ||
+			m.Kind == hostio.MediaPause && m.Paused != nil && (approved.Mode == sigproto.ModeControl || approved.Mode == sigproto.ModeView) ||
 			m.Kind == "color-unavailable" && hostio.IsAdvancedColor(m.Codec) ||
 			m.Kind == "observe-startup" || m.Kind == "observe-input" ||
 			m.Kind == hostio.ObserveStreamHealth && (approved.Mode == sigproto.ModeControl || approved.Mode == sigproto.ModeView) ||

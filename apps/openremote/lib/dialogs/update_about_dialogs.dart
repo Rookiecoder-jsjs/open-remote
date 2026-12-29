@@ -6,6 +6,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:openremote_ui/openremote_ui.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -15,6 +16,7 @@ import '../release_updates.dart';
 import '../state.dart';
 import '../strings.dart';
 import 'help_feedback.dart';
+import 'release_notes_markdown.dart';
 
 Future<void> showUpdateDialog(BuildContext context) {
   final state = context.getInheritedWidgetOfExactType<AppScope>()?.notifier;
@@ -88,6 +90,7 @@ class _UpdateDialogState extends State<_UpdateDialog>
     duration: const Duration(seconds: 4),
   );
   bool _downloading = false;
+  String? _openPageNotice;
 
   @override
   void dispose() {
@@ -292,8 +295,8 @@ class _UpdateDialogState extends State<_UpdateDialog>
                             horizontal: compact ? ORSpace.lg : 20,
                             vertical: compact ? ORSpace.md : 18,
                           ),
-                          child: Text(
-                            notes,
+                          child: ReleaseNotesMarkdown(
+                            data: notes,
                             style: t.body.copyWith(
                               color: c.textSecondary,
                               fontSize: 13.5,
@@ -347,6 +350,18 @@ class _UpdateDialogState extends State<_UpdateDialog>
                                     ),
                                   ),
                                 ),
+                              if (external && _openPageNotice != null)
+                                Padding(
+                                  padding: const EdgeInsets.only(
+                                    bottom: ORSpace.sm,
+                                  ),
+                                  child: Text(
+                                    _openPageNotice!,
+                                    style: t.label.copyWith(
+                                      color: c.textSecondary,
+                                    ),
+                                  ),
+                                ),
                               Wrap(
                                 alignment: WrapAlignment.end,
                                 spacing: ORSpace.sm,
@@ -363,9 +378,7 @@ class _UpdateDialogState extends State<_UpdateDialog>
                                       label: updates == null
                                           ? s.restartUpdate
                                           : external
-                                          ? updates.isLinux
-                                                ? s.openReleasePage
-                                                : s.viewOnGitHub
+                                          ? s.openReleasePage
                                           : updates.canInstall
                                           ? updates.isAndroid
                                                 ? s.updateContinue
@@ -379,7 +392,19 @@ class _UpdateDialogState extends State<_UpdateDialog>
                                       onPressed: updates != null
                                           ? external
                                                 ? () => unawaited(
-                                                    updates.openReleasePage(),
+                                                    _openReleasePage(
+                                                      context,
+                                                      updates,
+                                                      onFallbackNotice: (msg) {
+                                                        if (mounted) {
+                                                          setState(
+                                                            () =>
+                                                                _openPageNotice =
+                                                                    msg,
+                                                          );
+                                                        }
+                                                      },
+                                                    ),
                                                   )
                                                 : updates.canInstall
                                                 ? () => unawaited(
@@ -902,6 +927,7 @@ class UpdatePage extends StatefulWidget {
 class _UpdatePageState extends State<UpdatePage> {
   late final _buildInfo =
       widget.updates?.readInstalledBuild() ?? PackageInfo.fromPlatform();
+  String? _openPageNotice;
 
   @override
   void initState() {
@@ -1001,6 +1027,11 @@ class _UpdatePageState extends State<UpdatePage> {
             UpdateStatus.unavailable => s.updateUnavailable,
             _ => s.updateChecking,
           };
+    final notes = release != null
+        ? release.notes.trim()
+        : updates.status == UpdateStatus.current
+        ? (updates.installedRelease?.notes.trim() ?? '')
+        : '';
     final transfer = external ? null : _transferMessage(s, updates);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1017,9 +1048,19 @@ class _UpdatePageState extends State<UpdatePage> {
                   style: t.headline,
                 ),
               Text(message, style: t.headline),
-              if (release != null && release.notes.trim().isNotEmpty) ...[
+              if (notes.isNotEmpty) ...[
                 const SizedBox(height: ORSpace.md),
-                Text(release.notes.trim(), style: t.body),
+                ReleaseNotesMarkdown(
+                  data: notes,
+                  style: t.body.copyWith(height: 1.55),
+                ),
+              ],
+              if (external && _openPageNotice != null) ...[
+                const SizedBox(height: ORSpace.md),
+                Text(
+                  _openPageNotice!,
+                  style: t.label.copyWith(color: c.textSecondary),
+                ),
               ],
               if (transfer != null) ...[
                 const SizedBox(height: ORSpace.lg),
@@ -1052,9 +1093,7 @@ class _UpdatePageState extends State<UpdatePage> {
           const SizedBox(height: ORSpace.xl),
           ORButton(
             label: external
-                ? updates.isLinux
-                      ? s.openReleasePage
-                      : s.viewOnGitHub
+                ? s.openReleasePage
                 : failed
                 ? s.retry
                 : updates.canInstall
@@ -1068,7 +1107,15 @@ class _UpdatePageState extends State<UpdatePage> {
                 : s.checkUpdate,
             onPressed: () {
               if (external) {
-                unawaited(updates.openReleasePage());
+                unawaited(
+                  _openReleasePage(
+                    context,
+                    updates,
+                    onFallbackNotice: (msg) {
+                      if (mounted) setState(() => _openPageNotice = msg);
+                    },
+                  ),
+                );
               } else if (updates.canInstall) {
                 unawaited(updates.install(widget.prepareToQuit));
               } else if (release != null) {
@@ -1086,5 +1133,24 @@ class _UpdatePageState extends State<UpdatePage> {
           ),
       ],
     );
+  }
+}
+
+Future<void> _openReleasePage(
+  BuildContext context,
+  ReleaseUpdates updates, {
+  ValueChanged<String?>? onFallbackNotice,
+}) async {
+  onFallbackNotice?.call(null);
+  final opened = await updates.openReleasePage();
+  if (opened || !context.mounted) return;
+  final uri = updates.releasePageUri;
+  if (uri != null) {
+    await Clipboard.setData(ClipboardData(text: uri.toString()));
+  }
+  if (!context.mounted) return;
+  final message = S.of(context).updateOpenPageFailed;
+  if (showOUToast(context, message) == null) {
+    onFallbackNotice?.call(message);
   }
 }

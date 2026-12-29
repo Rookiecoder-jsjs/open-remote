@@ -20,12 +20,11 @@ func (p *senderPacer) repairFraction() float64 {
 }
 
 func (p *senderPacer) reserveFEC(now time.Time, bytes int) bool {
-	// strategy: T13
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.accrue(now)
 	cost := float64(bytes + 96) // SCTP DATA, DTLS and UDP/IP allowance
-	if p.closed || p.audio.Len() > 0 || p.repairCredit < cost {
+	if p.closed || p.audio.Len() > 0 || p.repairCredit < cost || !p.videoLimit.take(now, cost) {
 		p.fecSkipped++
 		return false
 	}
@@ -37,7 +36,6 @@ func (p *senderPacer) reserveFEC(now time.Time, bytes int) bool {
 
 // Use one clock for local reference loss and remote PLI/FIR requests.
 func (p *senderPacer) allowKey(now time.Time) bool {
-	// strategy: T14
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	// Expire a stranded keyRequested flag if the encoder dropped a ForceKeyFrame.
@@ -46,7 +44,7 @@ func (p *senderPacer) allowKey(now time.Time) bool {
 	}
 	// Do not reset the encoder for duplicate FIR/PLI, an already queued
 	// random-access picture or an outstanding retransmission.
-	if p.keyRequested || p.keyCost() > 0 || !p.needIDR[0] && p.repairs.Len() > 0 {
+	if p.keyRequested || p.keyCost() > 0 {
 		return false
 	}
 	// Keep the cooldown below the viewer's 500 ms PLI retry cadence so 1 ms
@@ -55,6 +53,15 @@ func (p *senderPacer) allowKey(now time.Time) bool {
 	if p.recovering() || now.Sub(p.lastKeyRequest) < interval {
 		return false
 	}
+	if !p.needIDR[0] && p.repairs.Len() > 0 {
+		// A viewer that lost its reference retries after 500 ms. Keep
+		// one request until repairs drain, short of that next retry.
+		if p.direct && !now.Before(p.deferredKeyUntil) {
+			p.deferredKeyUntil = now.Add(450 * time.Millisecond)
+		}
+		return false
+	}
+	p.deferredKeyUntil = time.Time{}
 	p.lastKeyRequest = now
 	p.keyRequested = true
 	return true
@@ -71,10 +78,12 @@ func (p *measuredPacer) resetEvidence(now time.Time) {
 		q.lastPressure = time.Time{}
 		q.queueRise, q.relayProof, q.trialAck = time.Time{}, time.Time{}, time.Time{}
 		q.relayRecovery, q.keyRequested = false, false
+		q.rejectedKeyCost = 0
+		q.burstLimited = false
 		q.ackBps = 0
 		q.padding.count = 0
 		q.padding.last = time.Time{}
-		q.lastKeyRequest = time.Time{}
+		q.lastKeyRequest, q.deferredKeyUntil = time.Time{}, time.Time{}
 		q.credit, q.repairCredit, q.repairShare, q.keyCredit = 0, 0, 0, 0
 		q.lossPermille, q.lossBP = 0, 0
 		q.lastTick = now

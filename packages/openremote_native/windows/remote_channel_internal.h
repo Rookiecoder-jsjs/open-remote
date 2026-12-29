@@ -63,7 +63,9 @@ std::wstring CodecsArgument(bool hevc, bool av1 = false);
 
 bool Spawn(const std::wstring& arguments, Process* out);
 // Call on the platform thread. The callback runs there after the user's setup.
-void InstallVirtualMicrophone(std::function<void(const char*)> completion);
+void InstallVirtualMicrophone(std::function<void(const char*)> completion, std::wstring zip = {},
+                              std::function<void()> on_install = {}, bool repair = false);
+std::string MicrophoneInstallProgress();
 // The same for the virtual controller driver. Call from any thread.
 void InstallGamepadDriver(std::function<void(const char*)> completion);
 bool ReadExactly(HANDLE pipe, uint8_t* data, size_t count);

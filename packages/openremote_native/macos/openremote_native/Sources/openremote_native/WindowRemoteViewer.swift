@@ -720,8 +720,12 @@ final class WindowRemoteViewer {
     lock.unlock()
     guard matches else { return }
     var event = command
-    event["targetWindow"] = windowID
-    event["windowEpoch"] = epoch
+    let kind = command["kind"] as? String ?? ""
+    let atPointer = command["atPointer"] as? Bool == true
+    if kind != "move-relative" && !atPointer {
+      event["targetWindow"] = windowID
+      event["windowEpoch"] = epoch
+    }
     sendInput?(event)
   }
 
@@ -803,6 +807,9 @@ final class DetachedSessionChrome {
       png: data, logicalWidth: lw, logicalHeight: lh, hotX: hx, hotY: hy
     ) {
       activeCursor = cursor
+      notifyCursorChanged()
+    } else if activeCursor != nil {
+      activeCursor = nil
       notifyCursorChanged()
     }
   }

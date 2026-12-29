@@ -13,8 +13,8 @@ enum _SessionPanel {
   stream,
   streamResolution,
   codec,
+  localDecode,
   bitrate,
-  customBitrate,
   resolution,
   refreshRate,
   displayScale,
@@ -49,8 +49,7 @@ enum _SessionPanel {
   };
 
   _SessionPanel get parent => switch (this) {
-    streamResolution || codec || bitrate => stream,
-    customBitrate => bitrate,
+    streamResolution || codec || localDecode || bitrate => stream,
     virtualDisplayCreate || resolution || refreshRate || displayScale => display,
     peripheralsKeyboard || peripheralsMouse || peripheralsGamepad => peripherals,
     gamepadTest || gamepadControls => peripheralsGamepad,
@@ -66,8 +65,8 @@ enum _SessionPanel {
     stream => s.quality,
     streamResolution => s.streamResolution,
     codec => s.videoCodec,
+    localDecode => s.localDecoding,
     bitrate => s.bitrate,
-    customBitrate => s.customBitrateLimit,
     resolution => mac ? s.desktopResolution : s.currentResolution,
     refreshRate => s.displayRefreshRate,
     displayScale => s.systemScaling,
@@ -393,6 +392,15 @@ class _OperationsSheet extends StatelessWidget {
     final canChangeMode = canManageDisplays &&
         (currentDisplay?.virtual == true || !stats.usesColorStream);
     final inputs = session._mobileInputs.value;
+    final devices = session._peripherals.value;
+    final mouse = session._immersiveMouse;
+    // Some platforms confirm capture without listing a named mouse.
+    final canToggleLock = mouse.canToggle && (mouse.shortcutPaused || mouse.isEffectivelyLocked);
+    final mouseStatus = mouse.shortcutPaused
+        ? s.immersiveMousePaused
+        : mouse.isEffectivelyLocked
+        ? s.immersiveMouseLocked
+        : s.immersiveMouseNotLocked;
     final latency = stats.rtt == null ? '—' : '${stats.rtt} ms';
     String size(Size? value) => value == null
         ? '—'
@@ -552,15 +560,18 @@ class _OperationsSheet extends StatelessWidget {
       ValueChanged<bool>? changed, {
       IconData? icon,
       String? detail,
+      VoidCallback? onUnavailableTap,
     }) => Semantics(
       toggled: value,
-      enabled: changed != null,
+      enabled: changed != null || onUnavailableTap != null,
       child: row(
         title,
         icon: icon,
         detail: detail,
-        enabled: changed != null,
-        onTap: changed == null ? null : () => changed(!value),
+        enabled: changed != null || onUnavailableTap != null,
+        onTap: changed != null
+            ? () => changed(!value)
+            : onUnavailableTap,
         trailing: ExcludeSemantics(
           child: IgnorePointer(
             child: ORSwitch(value: value, onChanged: changed, useGlass: false),
@@ -647,12 +658,10 @@ class _OperationsSheet extends StatelessWidget {
     void security(VoidCallback action) => session._changeSecurity(action);
     final microphoneEnabled =
         session._micAvailable && controlsEnabled && !session._micChanging;
-    final bitrates = mobileBitratesMbps.where((rate) => rate * 1000000 <= stats.maxBitrate);
-    final bitrate = m.bitrateMbps;
-    final streamChoices = streamResolutionChoices(desktopSize, stats.extendedSizes);
+    final bitrate = m.bitrateBps;
+    final streamChoices = streamResolutionChoices(desktopSize, stats.extendedSizes, modes: stats.streamModes);
     final streamLimit = effectiveStreamResolution(m.streamLimit, streamChoices);
     final autoResolution = streamResolutionLabel(null, s, current: stats.size);
-    final autoBitrate = s.automaticBitrate(automaticBitrateLimit(stats.maxBitrate));
     final hdr = stats.colorMode == 'hdr';
     final clipboardEnabled =
         session._clipboard?.syncAvailable == true && controlsEnabled;
@@ -830,6 +839,17 @@ class _OperationsSheet extends StatelessWidget {
                 ? (value) => m.updateOptions(() => m.touchMode = value)
                 : null,
           ),
+          if (m.touchMode && session._hostSupportsNativeTouch) ...[
+            const _GlassDivider(indent: _inset),
+            toggle(
+              s.nativeMultiTouch,
+              m.nativeTouch,
+              controlsEnabled
+                  ? (value) => m.updateOptions(() => m.nativeTouch = value)
+                  : null,
+              detail: s.nativeMultiTouchHint,
+            ),
+          ],
           if (!m.touchMode) ...[
             choice<bool>(
               m.drawCursorLocally,
@@ -1026,7 +1046,7 @@ class _OperationsSheet extends StatelessWidget {
           ),
           row(
             s.bitrate,
-            detail: bitrate == null ? autoBitrate : s.bitrateLimit(bitrate),
+            detail: bitrate == null ? s.auto : s.bitrateLimit(bitrateMbps(bitrate)),
             enabled: session._qualityReady,
             onTap: () => open(_SessionPanel.bitrate),
           ),
@@ -1036,65 +1056,102 @@ class _OperationsSheet extends StatelessWidget {
             enabled: !hdr && stats.codecOptions.isNotEmpty,
             onTap: () => open(_SessionPanel.codec),
           ),
+          if (VideoChoice.supportsSoftwareDecode)
+            row(
+              s.localDecoding,
+              text: session._softwareDecode
+                  ? s.softwareDecodeTag
+                  : s.hardwareDecoding,
+              enabled:
+                  (!session._live || session._phase == RemotePhase.streaming) &&
+                  !displays.busy,
+              onTap: () => open(_SessionPanel.localDecode),
+            ),
         ]),
         if (session._phase == RemotePhase.streaming &&
             (stats.codecOptions.isNotEmpty || session._trueColorHardware != null))
           ...[
             group([
               Semantics(
-                liveRegion: true,
-                child: row(
-                  s.normalColor,
-                  selected: !hdr && stats.colorMode == 'normal',
-                  detail: colorDetail('normal'),
-                  enabled: !hdr,
-                  onTap: !hdr && stats.usesColorStream
-                      ? () => session._setVideoCodec('normal')
-                      : null,
-                ),
-              ),
-              Semantics(
                 key: const ValueKey('phone-true-color-row'),
                 liveRegion: true,
-                child: row(
-                  '${s.trueColor} 4:4:4',
-                  selected: !hdr && stats.colorMode == 'rgb',
-                  detail: colorDetail(
-                    'h265-444',
-                    unavailable: hdr
-                        ? s.turnOffHdrForTrueColor
-                        : !stats.codecOptions.containsKey('h265-444')
-                        ? session._trueColorUnavailable(s)
+                child: () {
+                  final tcActive = !hdr && stats.colorMode == 'rgb';
+                  final tcAvailable =
+                      !hdr &&
+                      (tcActive
+                          ? stats.canSelectCodec('normal')
+                          : stats.canSelectCodec('h265-444'));
+                  return toggle(
+                    '${s.trueColor} 4:4:4',
+                    tcActive,
+                    tcAvailable
+                        ? (on) => session._setVideoCodec(
+                            on ? 'h265-444' : 'normal',
+                            feedbackColor: 'h265-444',
+                          )
                         : null,
-                  ),
-                  enabled: !hdr,
-                  onTap: !hdr
-                      ? () => session._setVideoCodec('h265-444')
-                      : null,
-                ),
+                    detail: colorDetail(
+                      'h265-444',
+                      unavailable: tcAvailable
+                          ? null
+                          : colorUnavailableDetail(
+                              feature: ColorFeature.hevc444,
+                              hdrActive: hdr,
+                              viewer: stats.viewerColorDiagnostics,
+                              host: stats.hostColorDiagnostics,
+                              zh: s.isZh,
+                              fallback: session._trueColorUnavailable(s),
+                            ),
+                    ),
+                  );
+                }(),
+              ),
+              Semantics(
+                key: const ValueKey('phone-hdr-row'),
+                liveRegion: true,
+                child: () {
+                  final hdrAvailable =
+                      hdr
+                          ? stats.canSelectCodec(stats.sdrColor)
+                          : stats.canSelectCodec('h265-hdr');
+                  return toggle(
+                    'HDR',
+                    hdr,
+                    hdrAvailable
+                        ? (on) => session._setVideoCodec(
+                            on ? 'h265-hdr' : stats.sdrColor,
+                            feedbackColor: 'h265-hdr',
+                          )
+                        : null,
+                    detail: colorDetail(
+                      'h265-hdr',
+                      unavailable: hdrAvailable
+                          ? null
+                          : colorUnavailableDetail(
+                              feature: ColorFeature.hevcHdr,
+                              hdrActive: false,
+                              viewer: stats.viewerColorDiagnostics,
+                              host: stats.hostColorDiagnostics,
+                              zh: s.isZh,
+                              fallback: s.hdrUnavailable,
+                            ),
+                    ),
+                  );
+                }(),
               ),
             ]),
             group([
-              Semantics(
-                liveRegion: true,
-                child: toggle(
-                  'HDR',
-                  hdr,
-                  stats.canSelectCodec(
-                    hdr ? stats.sdrColor : 'h265-hdr',
-                  )
-                      ? (on) => session._setVideoCodec(
-                          on ? 'h265-hdr' : stats.sdrColor,
-                          feedbackColor: 'h265-hdr',
-                        )
-                      : null,
-                  detail: colorDetail(
-                    'h265-hdr',
-                    unavailable: stats.codecOptions.containsKey('h265-hdr')
-                        ? null
-                        : s.hdrUnavailable,
-                  ),
-                ),
+              row(
+                s.codecAndDisplayCapabilities,
+                onTap: () {
+                  if (side) {
+                    session._closeSidePanel();
+                  } else {
+                    Navigator.pop(context);
+                  }
+                  unawaited(session._openVideoCapabilitiesPage());
+                },
               ),
             ]),
           ],
@@ -1109,10 +1166,14 @@ class _OperationsSheet extends StatelessWidget {
       ],
       _SessionPanel.streamResolution => [
         group([
-          for (final limit in [null, ...streamChoices])
+          for (final limit in [null, ...streamMenuChoices(desktopSize, stats)])
             row(
               limit == null ? autoResolution : resolutionLabel(limit),
               selected: streamLimit == limit,
+              enabled: limit == null || streamSelectable(limit, stats),
+              detail: limit == null ? null : streamDisabledReason(limit, stats, s),
+              trailing: limit != null && experimentalStreamSize(limit)
+                  ? ORTag(label: s.experimentalStreamTag) : null,
               onTap: () {
                 m.updateOptions(() => m.streamLimit = limit);
                 open(panel.parent);
@@ -1123,57 +1184,94 @@ class _OperationsSheet extends StatelessWidget {
       _SessionPanel.codec => [
         group([
           for (final codec in stats.codecMenuChoices)
-            row(
-              videoEncoderLabel(codec, s),
-              selected: !stats.usesColorStream && stats.codecPreference == codec,
-              detail: stats.codecUnsupported(codec) ? s.unsupportedOnRemote : null,
-              trailing: stats.softwareCodecs.contains(splitVideoChoice(codec).$1) ||
-                      stats.codecEncoders.isEmpty && stats.codecOptions[codec] == true
-                  ? Padding(
-                      padding: const EdgeInsets.only(right: ORSpace.sm),
-                      child: stats.softwareCodecs.contains(splitVideoChoice(codec).$1)
-                          ? ORTag(label: s.softwareDecodeTag)
-                          : ORTag(label: s.hardwareEncoderTag, accent: true),
-                    )
-                  : null,
-              onTap:
-                  !hdr && stats.canSelectCodec(codec) && session._qualityChange == null
-                  ? () {
-                      session._setVideoCodec(codec);
-                      open(panel.parent);
-                    }
-                  : stats.codecUnsupported(codec)
-                  ? () => session._showError(s.codecUnsupported(videoCodecLabel(codec, s)))
-                  : null,
-            ),
+            () {
+              final unsupported = stats.codecUnsupported(codec);
+              final selectable =
+                  !hdr &&
+                  stats.canSelectCodec(codec) &&
+                  session._qualityChange == null;
+              final base = splitVideoChoice(codec).$1;
+              return row(
+                videoEncoderLabel(codec, s),
+                selected: !stats.usesColorStream && stats.codecPreference == codec,
+                enabled: selectable,
+                detail: unsupported
+                    ? shortMenuUnavailableReason(
+                        capability: VideoCapability.fromCodec(base),
+                        hdrActive: hdr,
+                        viewer: stats.viewerColorDiagnostics,
+                        host: stats.hostColorDiagnostics,
+                        zh: s.isZh,
+                        fallback: s.unsupportedOnRemote,
+                      )
+                    : null,
+                trailing: unsupported
+                    ? null
+                    : stats.softwareCodecs.contains(base) ||
+                            stats.codecEncoders.isEmpty &&
+                                stats.codecOptions[codec] == true
+                        ? Padding(
+                            padding: const EdgeInsets.only(right: ORSpace.sm),
+                            child: stats.softwareCodecs.contains(base)
+                                ? ORTag(label: s.softwareDecodeTag)
+                                : ORTag(label: s.hardwareEncoderTag, accent: true),
+                          )
+                        : null,
+                onTap: selectable
+                    ? () {
+                        session._setVideoCodec(codec);
+                        open(panel.parent);
+                      }
+                    : null,
+              );
+            }(),
+        ]),
+      ],
+      _SessionPanel.localDecode => [
+        group([
+          row(
+            s.hardwareDecodeRecommended,
+            selected: !session._softwareDecode,
+            onTap: () {
+              session._setSoftwareDecode(false);
+              open(panel.parent);
+            },
+          ),
+          row(
+            s.softwareDecodeCpu,
+            detail: s.softwareDecodeHint,
+            selected: session._softwareDecode,
+            onTap: () {
+              session._setSoftwareDecode(true);
+              open(panel.parent);
+            },
+          ),
         ]),
       ],
       _SessionPanel.bitrate => [
         group([
-          for (final rate in [null, ...quickBitratesMbps.where(bitrates.contains)])
-            row(
-              rate == null ? autoBitrate : s.bitrateLimit(rate),
-              selected: bitrate == rate,
-              onTap: () {
-                m.updateOptions(() => m.bitrateMbps = rate);
-                open(panel.parent);
-              },
-            ),
-          if (bitrates.any((rate) => !quickBitratesMbps.contains(rate)))
-            row(s.customBitrateLimit, onTap: () => open(_SessionPanel.customBitrate)),
-        ]),
-      ],
-      _SessionPanel.customBitrate => [
-        group([
-          for (final rate in bitrates)
-            row(
-              '$rate Mbps',
-              selected: bitrate == rate,
-              onTap: () {
-                m.updateOptions(() => m.bitrateMbps = rate);
-                open(_SessionPanel.stream);
-              },
-            ),
+          row(
+            s.auto,
+            selected: bitrate == null,
+            onTap: () {
+              m.updateOptions(() => m.bitrateBps = null);
+              open(panel.parent);
+            },
+          ),
+          row(
+            s.custom,
+            selected: bitrate != null,
+            onTap: () async {
+              final selected = await showBitrateDialog(
+                context,
+                maximum: stats.maxBitrate,
+                current: bitrate,
+              );
+              if (selected == null || !context.mounted || !session.mounted) return;
+              m.updateOptions(() => m.bitrateBps = selected);
+              open(panel.parent);
+            },
+          ),
         ]),
       ],
       _SessionPanel.resolution => [
@@ -1345,7 +1443,7 @@ class _OperationsSheet extends StatelessWidget {
           destination(
             _SessionPanel.peripheralsMouse,
             Icons.mouse_outlined,
-            value: session._peripherals.value.primaryMouseName ?? s.noneConnected,
+            value: devices.primaryMouseName ?? (canToggleLock ? mouseStatus : s.noneConnected),
           ),
           destination(
             _SessionPanel.peripheralsGamepad,
@@ -1373,6 +1471,7 @@ class _OperationsSheet extends StatelessWidget {
             icon: Icons.mic_none_outlined,
             detail: session._micInstalling
                 ? s.micInstallOnHost(
+                    downloading: session._micDownloading,
                     windows: session._remote?.platform == 'windows',
                     linux: session._remote?.platform == 'linux',
                   )
@@ -1536,18 +1635,21 @@ class _OperationsSheet extends StatelessWidget {
       ],
       _SessionPanel.peripheralsMouse => [
         group([
-          if (session._peripherals.value.hasMouse)
-            for (final mouse in session._peripherals.value.mice)
+          if (devices.hasMouse || canToggleLock) ...[
+            for (final name in devices.hasMouse ? devices.mice.map((m) => m.name) : [s.mouse])
               row(
-                mouse.name,
+                name,
                 icon: Icons.mouse_outlined,
-                text: session._mobileInput.immersiveMouse
-                    ? (session._immersiveMouse.shortcutPaused
-                          ? s.immersiveMousePaused
-                          : s.immersiveMouseLocked)
-                    : null,
-              )
-          else
+                text: session._mobileInput.immersiveMouse ? mouseStatus : null,
+              ),
+            if (canToggleLock)
+              row(
+                mouse.shortcutPaused ? s.immersiveMouseResumeAction : s.immersiveMousePauseAction,
+                icon: mouse.shortcutPaused ? Icons.lock_outline_rounded : Icons.lock_open_rounded,
+                isAction: true,
+                onTap: session._togglePointerCapture,
+              ),
+          ] else
             Padding(
               key: const ValueKey('peripherals-mouse-empty'),
               padding: const EdgeInsets.symmetric(
@@ -1769,10 +1871,7 @@ class _OperationsSheet extends StatelessWidget {
             enabled: controlsEnabled && session.widget.onFiles != null,
             onTap: session.widget.onFiles == null
                 ? null
-                : () => unawaited(session.widget.onFiles!(
-                    context,
-                    session._relayOnly || stats.route == 'relay',
-                  )),
+                : () => unawaited(session._openFiles(context, side: side)),
           ),
           destination(
             _SessionPanel.network,
@@ -1831,6 +1930,10 @@ class _OperationsSheet extends StatelessWidget {
           networkRow(s.resolution, size(hudStats.size)),
           if (hudStats.encoder case final encoder?) networkRow(s.encoder, encoder),
           if (hudStats.decoder case final decoder?) networkRow(s.decoder, decoder),
+          if (hudStats.displayMode case final mode?)
+            networkRow(s.displayMode, sessionDisplayModeLabel(s, mode)),
+          if (sessionRefreshRateLabel(s, hudStats) case final refresh?)
+            networkRow(s.refreshRate, refresh),
         ]),
       ],
       _SessionPanel.toolbar => [
@@ -1876,6 +1979,12 @@ class _OperationsSheet extends StatelessWidget {
             icon: Icons.touch_app_outlined,
             detail: s.touchControlsHelp,
           ),
+          if (session._hostSupportsNativeTouch)
+            row(
+              s.nativeMultiTouch,
+              icon: Icons.pan_tool_alt_outlined,
+              detail: s.nativeTouchControlsHelp,
+            ),
           row(
             s.mousePointer,
             icon: Icons.mouse_outlined,
@@ -1996,67 +2105,59 @@ class _OperationsSheet extends StatelessWidget {
         : side
         ? const BorderRadius.horizontal(left: Radius.circular(ORRadius.xl))
         : const BorderRadius.vertical(top: Radius.circular(ORRadius.xl + 4));
-    return PopScope(
-      canPop: side || panel == _SessionPanel.controls,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!side && !didPop) open(panel.parent);
-      },
-      child: ClipRRect(
-        borderRadius: radius,
-        child: BackdropFilter(
-          filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-          child: Material(
-            color: Color(side ? 0x991E1E22 : 0xD8222226),
-            shape: side
-                ? RoundedRectangleBorder(
-                    borderRadius: radius,
-                    side: BorderSide(
-                      color: Colors.white.withValues(alpha: 0.12),
-                    ),
-                  )
-                : null,
-            child: SizedBox(
-              key: side ? const ValueKey("operations-side") : null,
-              width: side
-                  ? (MediaQuery.sizeOf(context).width * 0.75).clamp(
-                      185.0,
-                      tablet ? 360.0 : 310.0,
-                    )
-                  : double.infinity,
-              child: ConstrainedBox(
-                constraints: side
-                    ? const BoxConstraints()
-                    : BoxConstraints(
-                        maxHeight: MediaQuery.sizeOf(context).height * 0.72,
+    final nativeBlur = ORNativeBlurScope.isActive(context);
+    final panelMaterial = Material(
+      color: Color(
+        side ? (nativeBlur ? 0x991E1E22 : 0xCC1E1E22) : 0xD8222226,
+      ),
+      shape: side
+          ? RoundedRectangleBorder(
+              borderRadius: radius,
+              side: BorderSide(color: Colors.white.withValues(alpha: 0.12)),
+            )
+          : null,
+      child: SizedBox(
+        key: side ? const ValueKey("operations-side") : null,
+        width: side
+            ? (MediaQuery.sizeOf(context).width * 0.75).clamp(
+                185.0,
+                tablet ? 360.0 : 310.0,
+              )
+            : double.infinity,
+        child: ConstrainedBox(
+          constraints: side
+              ? const BoxConstraints()
+              : BoxConstraints(
+                  maxHeight: MediaQuery.sizeOf(context).height * 0.72,
+                ),
+          child: SafeArea(
+            top: side,
+            bottom: side || !tablet,
+            left: false,
+            right: false,
+            child: _SessionPanelTransition(
+              panel: panel,
+              visible: !side || session._sidePanel,
+              resize: !side,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (isControls && !side)
+                    Container(
+                      width: 36,
+                      height: 5,
+                      margin: const EdgeInsets.only(top: ORSpace.sm),
+                      decoration: BoxDecoration(
+                        color: Colors.white24,
+                        borderRadius: BorderRadius.circular(3),
                       ),
-                child: SafeArea(
-                  top: side,
-                  bottom: side || !tablet,
-                  left: false,
-                  right: false,
-                  child: _SessionPanelTransition(
-                    panel: panel,
-                    visible: !side || session._sidePanel,
-                    resize: !side,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        if (isControls && !side)
-                          Container(
-                            width: 36,
-                            height: 5,
-                            margin: const EdgeInsets.only(top: ORSpace.sm),
-                            decoration: BoxDecoration(
-                              color: Colors.white24,
-                              borderRadius: BorderRadius.circular(3),
-                            ),
-                          ),
-                        if (!isControls) ...[
-                          SizedBox(
-                            height: 48,
-                            child: Row(
-                              children: [
-                                ORIconButton(
+                    ),
+                  if (!isControls) ...[
+                    SizedBox(
+                      height: 48,
+                      child: Row(
+                        children: [
+                          ORIconButton(
                                   tooltip: s.back,
                                   onPressed: () => open(panel.parent),
                                   icon: Icons.arrow_back_rounded,
@@ -2111,9 +2212,27 @@ class _OperationsSheet extends StatelessWidget {
                 ),
               ),
             ),
-          ),
-        ),
+          );
+    // Always keep Flutter's BackdropFilter so Flutter-drawn stage controls
+    // (floating pointer buttons, scroll strip, virtual keys) beneath the panel
+    // are frosted too, while transparent hole pixels pass through cleanly to
+    // the SurfaceFlinger hardware blur layer over the video underlay.
+    Widget panelCard = ClipRRect(
+      borderRadius: radius,
+      child: BackdropFilter(
+        filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
+        child: panelMaterial,
       ),
+    );
+    if (nativeBlur) {
+      panelCard = ORNativeBlurRegion(borderRadius: radius, child: panelCard);
+    }
+    return PopScope(
+      canPop: side || panel == _SessionPanel.controls,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!side && !didPop) open(panel.parent);
+      },
+      child: panelCard,
     );
   }
 }

@@ -12,6 +12,28 @@ import 'package:openremote_app/pages/session/session_ipc_transport.dart';
 import 'package:openremote_app/pages/session/session_multiscreen.dart';
 
 void main() {
+  test('host encoder restrictions propagate and clear on a fresh answer', () {
+    const size = Size(7680, 4320);
+    for (final reason in StreamBlockReason.values) {
+      final blocked = const RemoteStats().applyStreamOptions({
+        'streamBlocks': [
+          {'width': 7680, 'height': 4320, 'reason': reason.name},
+        ],
+      });
+      final received = remoteStatsFromJson(remoteStatsToJson(blocked));
+      expect(received.streamBlocks[size], reason);
+      expect(received.streamModes, isEmpty);
+      expect(streamSelectable(size, received), isFalse);
+      final refreshed = received.applyStreamOptions({
+        'streamModes': [
+          {'width': 7680, 'height': 4320, 'fps': 30},
+        ],
+      });
+      expect(refreshed.streamBlocks, isEmpty);
+      expect(streamSelectable(size, refreshed), isTrue);
+    }
+  });
+
   group('SessionIpcEnvelope', () {
     test('serializes and rejects wrong version or missing fields', () {
       const env = SessionIpcEnvelope(

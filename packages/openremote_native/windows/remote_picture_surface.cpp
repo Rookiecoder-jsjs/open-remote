@@ -61,6 +61,7 @@ struct PictureSurface::Window {
   std::mutex mutex;
   HWND handle = nullptr;
   bool visible = false;  // Flutter gave it a place.
+  bool cutouts = false;  // The texture shows through the clipped region.
   bool shown = false;    // It has a picture and is on the screen.
   bool closed = false;
   std::function<void()> changed;  // Platform thread only.
@@ -353,6 +354,7 @@ void PictureSurface::PutWindow(const RECT& bounds, const std::vector<RECT>& excl
   const int width = bounds.right - bounds.left, height = bounds.bottom - bounds.top;
   HRGN visible = ::CreateRectRgn(0, 0, width, height);
   if (!visible) return hide();
+  bool cutouts = false;
   for (const auto& box : exclusions) {
     RECT overlap{};
     if (!::IntersectRect(&overlap, &bounds, &box)) continue;
@@ -360,6 +362,7 @@ void PictureSurface::PutWindow(const RECT& bounds, const std::vector<RECT>& excl
                                 overlap.right - bounds.left, overlap.bottom - bounds.top);
     if (hole) {
       ::CombineRgn(visible, visible, hole, RGN_DIFF);
+      cutouts = true;
       ::DeleteObject(hole);
     }
   }
@@ -371,13 +374,14 @@ void PictureSurface::PutWindow(const RECT& bounds, const std::vector<RECT>& excl
   if (!::SetWindowPos(handle, HWND_TOP, bounds.left, bounds.top, width, height, SWP_NOACTIVATE | SWP_NOOWNERZORDER)) {
     return hide();
   }
-  bool appeared = false;
+  bool appeared = false, exposed = false;
   {
     std::lock_guard<std::mutex> lock(window_->mutex);
     appeared = !std::exchange(window_->visible, true);
+    exposed = !std::exchange(window_->cutouts, cutouts) && cutouts;
   }
   // The chain stretches with the window: moving and resizing need no redraw.
-  if (appeared && window_->changed) window_->changed();
+  if ((appeared || exposed) && window_->changed) window_->changed();
 }
 
 void PictureSurface::Close() {
@@ -393,12 +397,15 @@ void PictureSurface::Close() {
 }
 
 PictureSurface::Place PictureSurface::place() const {
+  bool covered;
   {
     std::lock_guard<std::mutex> lock(window_->mutex);
     if (window_->closed || !window_->visible || !window_->handle) return Place::kNone;
+    covered = window_->shown && !window_->cutouts;
   }
   const HWND parent = parent_;
-  return !::IsWindowVisible(parent) || ::IsIconic(::GetAncestor(parent, GA_ROOT)) ? Place::kMinimized : Place::kWindow;
+  if (!::IsWindowVisible(parent) || ::IsIconic(::GetAncestor(parent, GA_ROOT))) return Place::kMinimized;
+  return covered ? Place::kWindow : Place::kWindowWithTexture;
 }
 
 PictureSurface::Ready PictureSurface::WaitReady() {

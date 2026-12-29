@@ -37,24 +37,31 @@ final class InputInjector {
     switch kind {
     case "move": move(to: resolvePoint())
     case "move-relative":
-      let dx = min(1200, max(-1200, (input["dx"] as? NSNumber)?.intValue ?? 0))
-      let dy = min(1200, max(-1200, (input["dy"] as? NSNumber)?.intValue ?? 0))
-      guard dx != 0 || dy != 0 else { return }
+      let rawDx = (input["dx"] as? NSNumber)?.intValue ?? 0
+      let rawDy = (input["dy"] as? NSNumber)?.intValue ?? 0
+      guard let (dx, dy) = RelativeCursorGeometry.clampDelta(dx: rawDx, dy: rawDy) else { return }
       let origin = currentPosition
-      move(to: CGPoint(x: origin.x + CGFloat(dx), y: origin.y + CGFloat(dy)), delta: (dx, dy))
+      let targetPos = RelativeCursorGeometry.nextPosition(
+        origin: origin,
+        dx: dx,
+        dy: dy,
+        displays: Self.onlineDisplayBounds(),
+        fallback: CGDisplayBounds(display)
+      )
+      move(to: targetPos, delta: (dx, dy))
     case "click":
       let button = (input["button"] as? NSNumber)?.intValue ?? 0
       if (0...4).contains(button) {
         mouse(button, down: input["down"] as? Bool == true, at: atPointer ? currentPosition : resolvePoint())
       }
     case "wheel":
-      let pt = resolvePoint()
+      let pt = atPointer ? currentPosition : resolvePoint()
       if !atPointer { move(to: pt) }
       let dy = (input["dy"] as? NSNumber)?.int32Value ?? 0
       let dx = (input["dx"] as? NSNumber)?.int32Value ?? 0
       let event = CGEvent(
         scrollWheelEvent2Source: source, units: .pixel, wheelCount: 2, wheel1: -dy, wheel2: -dx, wheel3: 0)
-      if !atPointer { event?.location = pt }
+      event?.location = pt
       event?.flags = modifiers
       InjectedInput.mark(event)
       event?.post(tap: .cghidEventTap)
@@ -91,6 +98,14 @@ final class InputInjector {
 
   private var currentPosition: CGPoint {
     CGEvent(source: nil)?.location ?? lastPosition
+  }
+
+  private static func onlineDisplayBounds() -> [CGRect] {
+    var count: UInt32 = 0
+    guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return [] }
+    var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+    guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return [] }
+    return ids.prefix(Int(count)).map { CGDisplayBounds($0) }
   }
 
   private func move(to position: CGPoint, delta: (Int, Int)? = nil) {

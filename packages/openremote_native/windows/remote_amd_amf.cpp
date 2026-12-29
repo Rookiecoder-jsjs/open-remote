@@ -45,10 +45,11 @@ void CloseComponent(amf::AMFComponentPtr& component) {
 }  // namespace
 
 struct AmdAmfEncoder::Impl {
-  explicit Impl(bool hevc) : properties(AmfProperties(hevc)), hevc(hevc) {}
+  explicit Impl(bool hevc, uint8_t color) : properties(AmfProperties(hevc)), hevc(hevc), color(color) {}
 
   const AmfCodec& properties;
   bool hevc;
+  uint8_t color = 0;
   AmfSession session;
   amf::AMFComponentPtr encoder;
   AmfRate h264_rate;
@@ -102,16 +103,43 @@ struct AmdAmfEncoder::Impl {
     component->SetProperty(AMF_VIDEO_ENCODER_HEVC_FILLER_DATA_ENABLE, false);
     component->SetProperty(AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_SKIP_FRAME_ENABLE, false);
     component->SetProperty(AMF_VIDEO_ENCODER_HEVC_QUERY_TIMEOUT, static_cast<amf_int64>(20));
-    // The pictures are BT.709 limited range (GpuNv12). Left alone, the driver
-    // tags them BT.601, and every viewer that follows the tags shows wrong colours.
-    component->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE, static_cast<amf_int64>(AMF_VIDEO_CONVERTER_COLOR_PROFILE_709));
-    component->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC, static_cast<amf_int64>(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
-    component->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES, static_cast<amf_int64>(AMF_COLOR_PRIMARIES_BT709));
-    component->SetProperty(AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE, static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_STUDIO));
-    return component->Init(amf::AMF_SURFACE_NV12, width, height) == AMF_OK &&
+    const bool hdr = color == 2;
+    if (hdr) {
+      if (component->SetProperty(AMF_VIDEO_ENCODER_HEVC_PROFILE,
+                                 static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10)) != AMF_OK ||
+          component->SetProperty(AMF_VIDEO_ENCODER_HEVC_COLOR_BIT_DEPTH,
+                                 static_cast<amf_int64>(AMF_COLOR_BIT_DEPTH_10)) != AMF_OK) {
+        return false;
+      }
+      component->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE,
+                             static_cast<amf_int64>(AMF_VIDEO_CONVERTER_COLOR_PROFILE_2020));
+      component->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC,
+                             static_cast<amf_int64>(AMF_COLOR_TRANSFER_CHARACTERISTIC_SMPTE2084));
+      component->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES,
+                             static_cast<amf_int64>(AMF_COLOR_PRIMARIES_BT2020));
+      component->SetProperty(AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE,
+                             static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_STUDIO));
+    } else {
+      // The pictures are BT.709 limited range (GpuNv12). Left alone, the driver
+      // tags them BT.601, and every viewer that follows the tags shows wrong colours.
+      component->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PROFILE,
+                             static_cast<amf_int64>(AMF_VIDEO_CONVERTER_COLOR_PROFILE_709));
+      component->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_TRANSFER_CHARACTERISTIC,
+                             static_cast<amf_int64>(AMF_COLOR_TRANSFER_CHARACTERISTIC_BT709));
+      component->SetProperty(AMF_VIDEO_ENCODER_HEVC_OUTPUT_COLOR_PRIMARIES,
+                             static_cast<amf_int64>(AMF_COLOR_PRIMARIES_BT709));
+      component->SetProperty(AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE,
+                             static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_NOMINAL_RANGE_STUDIO));
+    }
+    const auto surface_fmt = hdr ? amf::AMF_SURFACE_P010 : amf::AMF_SURFACE_NV12;
+    return component->Init(surface_fmt, width, height) == AMF_OK &&
            PropertyMatches(component, AMF_VIDEO_ENCODER_HEVC_USAGE, AMF_VIDEO_ENCODER_HEVC_USAGE_ULTRA_LOW_LATENCY) &&
            PropertyMatches(component, AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET, AMF_VIDEO_ENCODER_HEVC_QUALITY_PRESET_SPEED) &&
            PropertyMatches(component, AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD, rate_control) &&
+           (!hdr || (PropertyMatches(component, AMF_VIDEO_ENCODER_HEVC_PROFILE,
+                                     static_cast<amf_int64>(AMF_VIDEO_ENCODER_HEVC_PROFILE_MAIN_10)) &&
+                     PropertyMatches(component, AMF_VIDEO_ENCODER_HEVC_COLOR_BIT_DEPTH,
+                                     static_cast<amf_int64>(AMF_COLOR_BIT_DEPTH_10)))) &&
            (rate_control == kCbr || (PropertyMatches(component, kTarget, rate) &&
                                     PropertyMatches(component, kPeak, rate) &&
                                     PropertyMatches(component, kVbv, VbvBits(rate))));
@@ -119,7 +147,6 @@ struct AmdAmfEncoder::Impl {
 
   bool OpenComponent(amf::AMFFactory* factory, int rate,
                      AMF_VIDEO_ENCODER_HEVC_RATE_CONTROL_METHOD_ENUM rate_control, bool fallback) {
-    // strategy: W6
     CloseComponent(encoder);
     mode = rate_control;
     if (factory->CreateComponent(session.context, AMFVideoEncoder_HEVC, &encoder) != AMF_OK || !encoder ||
@@ -165,8 +192,9 @@ struct AmdAmfEncoder::Impl {
   }
 };
 
-std::unique_ptr<AmdAmfEncoder> AmdAmfEncoder::Open(ID3D11Device* device, int width, int height, int fps, int bitrate, bool hevc, FILE* log) {
-  auto state = std::make_unique<Impl>(hevc);
+std::unique_ptr<AmdAmfEncoder> AmdAmfEncoder::Open(ID3D11Device* device, int width, int height, int fps, int bitrate, bool hevc, FILE* log, uint8_t color) {
+  if (color == 1 || (color != 0 && !hevc)) return nullptr;
+  auto state = std::make_unique<Impl>(hevc, color);
   const auto& p = state->properties;
   if (!state->session.Open(device)) return nullptr;
   if (hevc) {
@@ -225,7 +253,6 @@ bool AmdAmfEncoder::Encode(ID3D11Texture2D* texture, int64_t pts, int64_t durati
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(120);
   do {
     amf::AMFDataPtr data;
-    // strategy: W7
     result = impl_->encoder->QueryOutput(&data);
     if (result == AMF_OK && data) {
       amf::AMFBufferPtr buffer(data);

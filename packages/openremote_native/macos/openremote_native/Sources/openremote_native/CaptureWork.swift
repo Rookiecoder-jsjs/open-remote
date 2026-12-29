@@ -20,7 +20,6 @@ final class CaptureWork {
   init(_ queue: DispatchQueue) { self.queue = queue }
 
   func async(_ work: @escaping () -> Void) {
-    // strategy: H5
     lock.lock()
     items.append(work)
     lock.unlock()

@@ -279,11 +279,8 @@ void main() {
     await tester.pump(const Duration(seconds:2));
     await tester.pumpAndSettle();
     expect(find.text('The network dropped and did not recover within 60 seconds'), findsOneWidget);
-    await tester.tap(find.text('Details'));
-    await tester.pumpAndSettle();
-    expect(find.byType(SelectableText), findsOneWidget);
-    await tester.tap(find.text('Close'));
-    await tester.pumpAndSettle();
+    expect(find.text('Details'), findsNothing);
+    expect(find.text(dns), findsNothing);
     void leave() {
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);

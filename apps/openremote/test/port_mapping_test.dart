@@ -181,7 +181,7 @@ void main() {
     await tester.enterText(fields.at(2), '3000');
     await submit();
     await _waitFor(tester, () => requestedPorts.length == 1);
-    expect(find.text('等待确认'), findsOneWidget);
+    expect(find.text('正在启用'), findsOneWidget);
     firstApproval.complete();
     await _waitFor(tester, () => find.text('已启用').evaluate().length == 1);
     expect(tester.widget<ORSwitch>(toggle.first).value, isTrue);

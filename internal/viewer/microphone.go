@@ -19,7 +19,11 @@ func (s *viewerSession) bindMicrophoneControl(peer *webrtc.PeerConnection, dc *w
 		var result hostio.MicrophoneMessage
 		if data.IsString && len(data.Data) <= 256 && json.Unmarshal(data.Data, &result) == nil && result.ValidResult() {
 			s.mediaOutput.withActive(peer, func() {
-				s.out.event(Event{Kind: result.Kind, Epoch: result.Epoch, Error: result.Error})
+				reason := result.Error
+				if result.Detail != "" {
+					reason = result.Detail
+				}
+				s.out.event(Event{Kind: result.Kind, Epoch: result.Epoch, Error: reason, Stage: result.Stage})
 			})
 		}
 	})

@@ -183,6 +183,9 @@ func (s *hostSession) tickColor() error {
 }
 
 func (s *hostSession) handleColorFrame(frame hostio.Frame) error {
+	if s.mediaPaused && s.codecChange == nil {
+		return nil
+	}
 	format, _, ok := hostio.ParseColorPixels(frame.Data)
 	if !ok || s.color == nil {
 		return nil

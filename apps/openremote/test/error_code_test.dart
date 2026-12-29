@@ -10,7 +10,7 @@ import 'package:openremote_app/pages/session/remote_stats_tracker.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-  test('host failures read as words and keep the raw text for details', () {
+  test('host failures use readable messages on the session cover', () {
     for (final (raw, shown) in const [
       ('No interactive desktop is available', '被控端没有可用的桌面，请先在电脑上登录'),
       ('DuplicateOutput 0x80070005', '被控端无法采集屏幕画面'),

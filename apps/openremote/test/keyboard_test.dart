@@ -171,6 +171,35 @@ void main() {
       debugDefaultTargetPlatformOverride = null;
     });
 
+    test('Ctrl+Alt+Enter / Control+Option+Return matches togglePointerLock on all desktop OSes', () {
+      for (final platform in [
+        TargetPlatform.macOS,
+        TargetPlatform.windows,
+        TargetPlatform.linux,
+      ]) {
+        debugDefaultTargetPlatformOverride = platform;
+        final p = _pipe();
+        p.handle('ControlLeft', down: true);
+        p.handle('AltLeft', down: true);
+        final action = p.handle('Enter', down: true);
+        expect(action is RunLocal && action.shortcut == LocalShortcut.togglePointerLock, isTrue);
+        expect(p.handle('Enter', down: true, repeat: true), isA<DropKey>());
+        expect(p.handle('Enter', down: false), isA<DropKey>());
+      }
+      debugDefaultTargetPlatformOverride = null;
+    });
+
+    test('systemMods matches local shortcut even when modifiers were held before focus', () {
+      final p = _pipe();
+      final action = p.handle(
+        'Enter',
+        down: true,
+        systemMods: KeyMods.ctrl | KeyMods.alt,
+      );
+      expect(action is RunLocal && action.shortcut == LocalShortcut.togglePointerLock, isTrue);
+      expect(p.handle('Enter', down: false), isA<DropKey>());
+    });
+
     test('keys of shortcuts without a feature go to the remote', () {
       final p = _pipe();
       p.handle('ControlLeft', down: true);

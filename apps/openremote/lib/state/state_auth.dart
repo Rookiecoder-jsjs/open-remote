@@ -164,6 +164,8 @@ extension AppStateAuth on AppState {
     _pushOnline = false;
     client.startPresence(
       software: software,
+      onTakeover: ORRemote.supported ? requestAccountTakeover : null,
+      onTakeoverEnded: cancelAccountTakeover,
       onDeviceUpdate: software?.canUpdate == true
           ? (job) => unawaited(_remoteUpdater.receive(job))
           : null,

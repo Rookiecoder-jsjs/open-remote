@@ -12,6 +12,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart'
     show debugDefaultTargetPlatformOverride;
 import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -299,7 +300,7 @@ void main() {
   });
 
   testWidgets(
-    'iOS UpdatePage shows new version + GitHub button without downloading, and current when up to date',
+    'iOS UpdatePage renders Markdown notes and unified 前往发布页 without downloading',
     (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(390, 844);
@@ -328,7 +329,7 @@ void main() {
                     'tag_name': 'v0.2.0',
                     'prerelease': false,
                     'draft': false,
-                    'body': 'iOS changelog entry',
+                    'body': '## 更新内容\n- **iOS** changelog entry',
                     'assets': <Object>[],
                   },
                 ]),
@@ -367,19 +368,19 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(UpdatePage), findsOneWidget);
       expect(find.text('发现新版本 v0.2.0'), findsOneWidget);
-      expect(find.text('iOS changelog entry'), findsOneWidget);
-      expect(find.text('前往 GitHub 查看'), findsOneWidget);
+      expect(find.text('更新内容'), findsOneWidget);
+      expect(
+        find.textContaining('iOS changelog entry', findRichText: true),
+        findsOneWidget,
+      );
+      const expectedUrl =
+          'https://github.com/pepedd864/open-remote-releases/releases/tag/v0.2.0';
+      expect(find.text('前往发布页'), findsOneWidget);
       expect(find.byType(LinearProgressIndicator), findsNothing);
 
-      await tester.tap(find.text('前往 GitHub 查看'));
+      await tester.tap(find.text('前往发布页'));
       await tester.pump();
-      expect(
-        opened,
-        Uri.https(
-          'github.com',
-          '/pepedd864/open-remote-releases/releases/tag/v0.2.0',
-        ),
-      );
+      expect(opened, Uri.parse(expectedUrl));
       expect(assetRequests, 0);
       expect(updates.transfer, UpdateTransfer.idle);
     },
@@ -441,19 +442,38 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('当前没有可用更新。'), findsOneWidget);
-      expect(find.text('前往 GitHub 查看'), findsNothing);
+      expect(find.text('Same version'), findsOneWidget);
+      expect(find.text('前往发布页'), findsNothing);
       expect(find.byType(LinearProgressIndicator), findsNothing);
     },
   );
 
   testWidgets(
-    'Linux non-x86_64 update dialog shows 前往发布页 and opens release page',
+    'Linux non-x86_64 update dialog shows release URL, copies on fallback, and opens release page',
     (tester) async {
       final before = AppState.demoMode;
       AppState.demoMode = false;
       addTearDown(() => AppState.demoMode = before);
 
+      final copied = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copied.add((call.arguments as Map)['text'] as String);
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+
       Uri? opened;
+      var allowOpen = false;
       final appearance = ORAppearance();
       final updates = ReleaseUpdates(
         platform: TargetPlatform.linux,
@@ -476,7 +496,7 @@ void main() {
                   'tag_name': 'v0.2.0',
                   'prerelease': false,
                   'draft': false,
-                  'body': 'Linux release notes',
+                  'body': '### Linux\n- Support `arm64`',
                   'assets': [
                     {'name': 'open-remote-linux-x64.deb'},
                   ],
@@ -488,7 +508,7 @@ void main() {
         ),
         openExternalUrl: (uri) async {
           opened = uri;
-          return true;
+          return allowOpen;
         },
       );
       final state = AppState(appearance: appearance, updates: updates);
@@ -519,17 +539,28 @@ void main() {
       await tester.tap(find.text('Show update'));
       await tester.pumpAndSettle();
 
+      const expectedUrl =
+          'https://github.com/pepedd864/open-remote-releases/releases/tag/v0.2.0';
       expect(find.text('发现新版本 v0.2.0'), findsOneWidget);
+      expect(find.text('Linux'), findsOneWidget);
+      expect(
+        find.textContaining('Support arm64', findRichText: true),
+        findsOneWidget,
+      );
       expect(find.text('前往发布页'), findsOneWidget);
+
       await tester.tap(find.text('前往发布页'));
       await tester.pump();
-      expect(
-        opened,
-        Uri.https(
-          'github.com',
-          '/pepedd864/open-remote-releases/releases/tag/v0.2.0',
-        ),
-      );
+      expect(opened, Uri.parse(expectedUrl));
+      expect(copied, [expectedUrl]);
+      expect(find.textContaining('已复制更新地址'), findsOneWidget);
+
+      allowOpen = true;
+      await tester.tap(find.text('前往发布页'));
+      await tester.pump();
+      expect(opened, Uri.parse(expectedUrl));
+      expect(copied, [expectedUrl]);
+      await tester.pump(const Duration(seconds: 3));
     },
   );
 
@@ -616,6 +647,91 @@ void main() {
 
       expect(find.textContaining('未安装图形授权工具'), findsOneWidget);
       expect(find.text('打开安装包位置'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'LocalUpdateNotice without Overlay renders iOS Markdown notes and inline copy fallback',
+    (tester) async {
+      final copied = <String>[];
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copied.add((call.arguments as Map)['text'] as String);
+          }
+          return null;
+        },
+      );
+      addTearDown(
+        () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+          SystemChannels.platform,
+          null,
+        ),
+      );
+
+      final appearance = ORAppearance();
+      final updates = ReleaseUpdates(
+        platform: TargetPlatform.iOS,
+        installedBuild: () async => PackageInfo(
+          appName: 'OpenRemote',
+          packageName: 'org.openremote.app',
+          version: '0.1.0',
+          buildNumber: '1',
+        ),
+        client: UnsignedFeed(
+          MockClient(
+            (_) async => http.Response.bytes(
+              utf8.encode(
+                jsonEncode({
+                  'min_version': '0.2.0',
+                  'releases': [
+                    {
+                      'tag_name': 'v0.2.0',
+                      'prerelease': false,
+                      'draft': false,
+                      'body': '## 必须升级\n- 修复 **关键问题**',
+                      'assets': <Object>[],
+                    },
+                  ],
+                }),
+              ),
+              200,
+            ),
+          ),
+        ),
+        openExternalUrl: (_) async => false,
+      );
+      final state = AppState(appearance: appearance, updates: updates);
+      addTearDown(() {
+        state.dispose();
+        appearance.dispose();
+      });
+
+      await tester.pumpWidget(
+        MaterialApp(
+          locale: const Locale('zh'),
+          supportedLocales: const [Locale('zh'), Locale('en')],
+          localizationsDelegates: GlobalMaterialLocalizations.delegates,
+          theme: ORTheme.build(brightness: Brightness.light),
+          builder: (_, child) => LocalUpdateNotice(state: state, child: child!),
+          home: const Text('Home'),
+        ),
+      );
+      await updates.check();
+      await tester.pumpAndSettle();
+
+      const expectedUrl =
+          'https://github.com/pepedd864/open-remote-releases/releases/tag/v0.2.0';
+      expect(find.text('Home'), findsNothing);
+      expect(find.text('必须升级'), findsOneWidget);
+      expect(find.text('前往发布页'), findsOneWidget);
+
+      await tester.tap(find.text('前往发布页'));
+      await tester.pumpAndSettle();
+      expect(copied, [expectedUrl]);
+      expect(find.textContaining('已复制更新地址'), findsOneWidget);
+      expect(tester.takeException(), isNull);
     },
   );
 }
